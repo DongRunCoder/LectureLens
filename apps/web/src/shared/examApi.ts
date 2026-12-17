@@ -1,0 +1,164 @@
+import type { CoreEndpoint } from './desktop';
+import type { DocumentItem } from './reviewApi';
+
+export interface ExamItem {
+  id: string;
+  course_id: string;
+  document_id: string;
+  doc_type?: string;
+  question_no: string;
+  topic_tags: string[];
+  question_type: string;
+  weight_score: number;
+  extracted_stem: string;
+  source_ref: string;
+}
+
+export interface HeatmapTopic {
+  topic: string;
+  exam_weight: number;
+  past_exam_hits: number;
+  homework_hits: number;
+  lecture_cue_hits: number;
+  confused_hits: number;
+  mastery_score: number;
+  mastery_status: 'weak' | 'learning' | 'mastered';
+  manual_override: '' | 'force_mastered' | 'force_weak';
+  adaptive_priority: number;
+  action_tag: 'focus_now' | 'reinforce' | 'mastered_skip';
+  attempts: number;
+  wrong_count: number;
+  consecutive_correct: number;
+  error_patterns: string[];
+  source_refs: string[];
+}
+
+export interface ProfessorProfile {
+  style_summary_zh: string;
+  type_breakdown: Record<string, number>;
+  top_focus_topics: string[];
+  advice_zh: string;
+  generated_ai: boolean;
+}
+
+export interface HeatmapReport {
+  topics: HeatmapTopic[];
+  professor_profile: ProfessorProfile;
+  mastered_count: number;
+  weak_count: number;
+  learning_count: number;
+}
+
+export interface MockQuestion {
+  id: string;
+  question_no: string;
+  question_type: string;
+  topic_tags: string[];
+  difficulty: string;
+  prompt_en: string;
+  prompt_zh: string;
+  targeted_pitfall?: string;
+  source_refs: string[];
+}
+
+export interface MockRubric {
+  question_id: string;
+  answer_summary: string;
+  steps_bilingual: string[];
+  common_mistakes: string[];
+}
+
+export interface PracticeAttempt {
+  id: string;
+  course_id: string;
+  mock_exam_id: string;
+  question_id: string;
+  topic_tags: string[];
+  user_answer: string;
+  grading_mode: 'self' | 'ai';
+  outcome: 'mastered' | 'partial' | 'wrong';
+  score: number;
+  error_pattern: string;
+  ai_feedback: string;
+  created_at: string;
+}
+
+export interface MockExamView {
+  id: string;
+  course_id: string;
+  title: string;
+  mode: 'weakness_sprint' | 'full_mock';
+  skipped_mastered_topics: string[];
+  targeted_weak_topics: string[];
+  questions: MockQuestion[];
+  rubric: MockRubric[];
+  attempts: PracticeAttempt[];
+  created_at: string;
+}
+
+export interface ExamDashboard {
+  documents: DocumentItem[];
+  exam_items: ExamItem[];
+  heatmap: HeatmapReport;
+  mock_exams: MockExamView[];
+}
+
+async function examReq<T>(ep: CoreEndpoint, path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`${ep.baseUrl}${path}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${ep.token}`,
+      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : {};
+  if (!res.ok) {
+    throw new Error(data?.error?.message ?? `请求失败（HTTP ${res.status}）`);
+  }
+  return data as T;
+}
+
+export const fetchExamDashboard = (ep: CoreEndpoint, courseId: string) =>
+  examReq<ExamDashboard>(ep, `/api/v1/courses/${courseId}/exam/dashboard`);
+
+export const analyzeCourseExam = (ep: CoreEndpoint, courseId: string) =>
+  examReq<HeatmapReport>(ep, `/api/v1/courses/${courseId}/exam/analyze`, { method: 'POST' });
+
+export const generateMockExam = (
+  ep: CoreEndpoint,
+  courseId: string,
+  body: { title?: string; mode: 'weakness_sprint' | 'full_mock'; question_count: number },
+) => examReq<MockExamView>(ep, `/api/v1/courses/${courseId}/exam/mock`, { method: 'POST', body: JSON.stringify(body) });
+
+export const submitMockAttempt = (
+  ep: CoreEndpoint,
+  mockExamId: string,
+  body: {
+    question_id: string;
+    grading_mode: 'self' | 'ai';
+    outcome?: 'mastered' | 'partial' | 'wrong';
+    user_answer?: string;
+    error_pattern?: string;
+  },
+) => examReq<{ attempt: PracticeAttempt; heatmap: HeatmapReport }>(ep, `/api/v1/mock-exams/${mockExamId}/submit`, {
+  method: 'POST',
+  body: JSON.stringify(body),
+});
+
+export const generateVariantDrill = (ep: CoreEndpoint, mockExamId: string, questionId: string, errorPattern = '') =>
+  examReq<{ question: MockQuestion; rubric: MockRubric }>(ep, `/api/v1/mock-exams/${mockExamId}/variant`, {
+    method: 'POST',
+    body: JSON.stringify({ question_id: questionId, error_pattern: errorPattern }),
+  });
+
+export const patchTopicMastery = (
+  ep: CoreEndpoint,
+  courseId: string,
+  topic: string,
+  action: 'force_mastered' | 'force_weak' | 'reset',
+) => examReq<{ heatmap: HeatmapReport }>(ep, `/api/v1/courses/${courseId}/mastery`, {
+  method: 'PATCH',
+  body: JSON.stringify({ topic, action }),
+});

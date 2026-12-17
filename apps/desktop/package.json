@@ -1,0 +1,16 @@
+{
+  "name": "@lecture-lens/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "electron": "^35.2.0",
+    "typescript": "7.0.2"
+  }
+}

@@ -1,137 +1,93 @@
-name: Native Executa Release
+name: LectureLens Release
 
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Existing v<package-version> tag to release (for example v0.1.0)'
-        required: true
-        type: string
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: native-release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      tag: ${{ steps.prepare.outputs.tag }}
-      source-commit: ${{ steps.prepare.outputs.source-commit }}
-      skip: ${{ steps.prepare.outputs.skip }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag || github.ref_name }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '26.13.0'
-          cache: npm
-      - run: npm ci
-      - name: Resolve tag and verify any existing public assets
-        id: prepare
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: node scripts/release.mjs prepare "$RELEASE_TAG"
-
-  build:
-    needs: prepare
-    if: needs.prepare.outputs.skip != 'true'
+  build-artifacts:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - os: windows-latest
+            target: windows-x64
+            ext: .exe
+          - os: macos-latest
             target: darwin-arm64
-          - runner: macos-15-intel
-            target: darwin-x86_64
-          - runner: windows-2025
-            target: windows-x86_64
-    runs-on: ${{ matrix.runner }}
+            ext: ''
+          - os: ubuntu-latest
+            target: linux-x64
+            ext: ''
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    env:
-      UV_PYTHON: '3.13'
-      NATIVE_TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.source-commit }}
-          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '26.13.0'
-          cache: npm
-      - uses: actions/setup-go@v7
-        with:
-          go-version: '1.27.3'
-          cache: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: '0.11.7'
-          enable-cache: false
-      - run: npm ci
-      - run: npm run check:contracts
-      - run: npm run test:go
-      - run: npm run test:packaging
-      - name: Detect and assert native runner, then build archive
-        run: npm run package:native
-      - name: Extract fresh archive and execute initialize, describe and mock sampling
-        run: npm run smoke:archive
-      - name: Transfer this native archive and its checksums
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-${{ matrix.target }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 7
-      - name: Preserve extracted-binary transcript
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: smoke-${{ matrix.target }}
-          path: |
-            evidence/archive-smoke-*.json
-            .tools/archive-smoke-*/protocol*.json*
-          include-hidden-files: true
-          if-no-files-found: warn
-          retention-days: 14
 
-  release:
-    needs: [prepare, build]
-    if: needs.prepare.outputs.skip != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
         with:
-          ref: ${{ needs.prepare.outputs.source-commit }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@v7
+          node-version: '22'
+          cache: npm
+
+      - uses: actions/setup-go@v5
         with:
-          node-version: '26.13.0'
-          package-manager-cache: false
+          go-version-file: services/go-core/go.mod
+          cache-dependency-path: services/go-core/go.sum
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+
       - run: npm ci
-      - uses: actions/download-artifact@v8
+      - run: uv sync --extra dev --directory services/py-worker
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+
+      - name: Stage release bundle
+        shell: bash
+        run: |
+          mkdir -p "release-out/lecture-lens-${{ matrix.target }}"
+          cp ".tools/bin/lecture-lens-core${{ matrix.ext }}" "release-out/lecture-lens-${{ matrix.target }}/"
+          cp -r apps/web/dist "release-out/lecture-lens-${{ matrix.target }}/web-dist"
+          cp -r apps/desktop/dist "release-out/lecture-lens-${{ matrix.target }}/desktop-dist"
+          cp services/py-worker/pyproject.toml "release-out/lecture-lens-${{ matrix.target }}/"
+          cp -r services/py-worker/app "release-out/lecture-lens-${{ matrix.target }}/py-worker-app"
+          tar -czf "release-out/lecture-lens-${{ matrix.target }}.tar.gz" -C release-out "lecture-lens-${{ matrix.target }}"
+          sha256sum "release-out/lecture-lens-${{ matrix.target }}.tar.gz" > "release-out/lecture-lens-${{ matrix.target }}.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
         with:
-          pattern: native-*
-          path: dist
+          name: release-${{ matrix.target }}
+          path: |
+            release-out/*.tar.gz
+            release-out/*.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build-artifacts
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist-release
           merge-multiple: true
-      - name: Validate all three packages, upload a draft, verify downloads, then publish
-        env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: node scripts/release.mjs publish "$RELEASE_TAG" dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-release/*

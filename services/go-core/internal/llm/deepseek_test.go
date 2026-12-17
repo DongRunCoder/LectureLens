@@ -1,0 +1,103 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	"github.com/dongruncoder/lecture-lens/go-core/internal/db"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
+)
+
+func TestDeepSeekBalanceCacheAndErrors(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user/balance" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") == "Bearer bad-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"secret internal leak"}`))
+			return
+		}
+		hits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"is_available": true,
+			"balance_infos": []map[string]string{
+				{"currency": "CNY", "total_balance": "42.50", "granted_balance": "10.00", "topped_up_balance": "32.50"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewDeepSeekClient(srv.URL, nil)
+	ctx := context.Background()
+
+	first, err := client.FetchBalance(ctx, "sk-valid-1", false)
+	if err != nil || !first.Available || first.Cached || len(first.Balances) != 1 || first.Balances[0].TotalBalance != "42.50" {
+		t.Fatalf("unexpected first balance: %+v err=%v", first, err)
+	}
+	second, err := client.FetchBalance(ctx, "sk-valid-1", false)
+	if err != nil || !second.Cached || hits.Load() != 1 {
+		t.Fatalf("expected cached balance with 1 upstream hit, got cached=%v hits=%d", second.Cached, hits.Load())
+	}
+	third, err := client.FetchBalance(ctx, "sk-valid-1", true)
+	if err != nil || third.Cached || hits.Load() != 2 {
+		t.Fatalf("expected force refresh with 2 upstream hits, got cached=%v hits=%d", third.Cached, hits.Load())
+	}
+
+	_, err = client.FetchBalance(ctx, "bad-key", false)
+	var perr *ProviderError
+	if !errors.As(err, &perr) || perr.Code != "invalid_api_key" {
+		t.Fatalf("expected sanitized invalid_api_key error, got %v", err)
+	}
+}
+
+func TestDeepSeekChatCompletionLogsUsageAndCacheHit(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "llm.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+	r := repo.New(store)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "deepseek-chat",
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": "中文意译：海森矩阵是正定的。"}},
+			},
+			"usage": map[string]any{
+				"prompt_tokens":           2000,
+				"prompt_cache_hit_tokens": 1600,
+				"completion_tokens":       150,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewDeepSeekClient(srv.URL, r)
+	resp, err := client.ChatComplete(context.Background(), "sk-valid", ChatRequest{
+		Model:      "deepseek-chat",
+		FeatureTag: "live_translate",
+		CourseID:   "course-ml",
+		Messages:   []ChatMessage{{Role: "user", Content: "The Hessian matrix is positive definite."}},
+	})
+	if err != nil {
+		t.Fatalf("ChatComplete failed: %v", err)
+	}
+	if resp.CacheHitTokens != 1600 || resp.EstimatedCost <= 0 {
+		t.Fatalf("unexpected response usage: %+v", resp)
+	}
+
+	summary, err := r.GetUsageSummary(context.Background(), "course-ml")
+	if err != nil || summary.Today.Requests != 1 || summary.Today.CacheHitTokens != 1600 {
+		t.Fatalf("usage was not recorded cleanly: %+v err=%v", summary, err)
+	}
+}

@@ -8,9 +8,14 @@ dist/
 playwright-report/
 test-results/
 coverage/
+.venv/
+__pycache__/
+*.pyc
 **/credentials.json
 .env
 .env.*
 !.env.example
 *.log
 !evidence/*.log
+/.agent_design.md
+/.agent_progress.md

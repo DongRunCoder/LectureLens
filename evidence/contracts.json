@@ -1,9 +1,0 @@
-{
-  "passed": true,
-  "toolId": "mini-notes-summarizer",
-  "version": "0.1.1",
-  "schema": 2,
-  "bundleEntry": "bundle/index.html",
-  "samplingCapability": true,
-  "localSamplingAclCompatibility": true
-}

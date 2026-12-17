@@ -1,0 +1,29 @@
+[project]
+name = "lecture-lens-worker"
+version = "0.1.0"
+description = "Lightweight local document, OCR/vision and offline ASR worker for LectureLens"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "python-pptx>=1.0.0",
+    "pymupdf>=1.25.0",
+    "sympy>=1.13.0",
+    "numpy>=2.1.0",
+]
+
+[project.optional-dependencies]
+ocr = [
+    "rapidocr-onnxruntime>=1.4.0",
+]
+asr = [
+    "faster-whisper>=1.1.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "httpx>=0.28.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

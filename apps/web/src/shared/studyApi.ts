@@ -1,0 +1,112 @@
+import type { CoreEndpoint } from './desktop';
+import type { GlossaryTerm } from './liveApi';
+import type { DocumentItem } from './reviewApi';
+
+export interface SnapshotItem {
+  id: string;
+  lecture_id: string;
+  timestamp_ms: number;
+  image_path: string;
+  ocr_markdown: string;
+  parse_source: string;
+  created_at: string;
+}
+
+export interface PreclassPrepResult {
+  document_id: string;
+  overview_zh: string;
+  core_concepts: string[];
+  watch_questions: string[];
+  injected_terms: GlossaryTerm[];
+  generated_ai: boolean;
+}
+
+export interface KnowledgeHit {
+  kind: 'slide' | 'transcript';
+  citation: string;
+  title: string;
+  snippet: string;
+  page_no?: number;
+  lecture_id?: string;
+  timestamp_ms?: number;
+}
+
+export interface GroundedQAResult {
+  question: string;
+  answer_zh: string;
+  citations: KnowledgeHit[];
+  generated_ai: boolean;
+}
+
+export interface EmailDraftResult {
+  mode: 'email' | 'office_hour';
+  subject: string;
+  body_en: string;
+  notes_zh: string;
+  source_count: number;
+  generated_ai: boolean;
+}
+
+async function studyReq<T>(ep: CoreEndpoint, path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`${ep.baseUrl}${path}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${ep.token}`,
+      ...(init.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+      ...(init.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : {};
+  if (!res.ok) {
+    throw new Error(data?.error?.message ?? `请求失败（HTTP ${res.status}）`);
+  }
+  return data as T;
+}
+
+export const listCourseDocuments = (ep: CoreEndpoint, courseId: string, docType = 'slides') =>
+  studyReq<{ documents: DocumentItem[] }>(
+    ep,
+    `/api/v1/courses/${courseId}/documents${docType ? `?doc_type=${encodeURIComponent(docType)}` : ''}`,
+  ).then(r => r.documents);
+
+export const listLectureSnapshots = (ep: CoreEndpoint, lectureId: string) =>
+  studyReq<{ snapshots: SnapshotItem[] }>(ep, `/api/v1/lectures/${lectureId}/snapshots`).then(r => r.snapshots);
+
+export const uploadLectureSnapshot = (ep: CoreEndpoint, lectureId: string, blob: Blob, timestampMs: number, fileName = 'board.png') => {
+  const form = new FormData();
+  form.append('timestamp_ms', String(Math.max(0, Math.round(timestampMs))));
+  form.append('image', blob, fileName);
+  return studyReq<SnapshotItem>(ep, `/api/v1/lectures/${lectureId}/snapshots`, { method: 'POST', body: form });
+};
+
+export const runPreclassPrep = (ep: CoreEndpoint, courseId: string, documentId: string) =>
+  studyReq<PreclassPrepResult>(ep, `/api/v1/courses/${courseId}/preclass-prep`, {
+    method: 'POST',
+    body: JSON.stringify({ document_id: documentId }),
+  });
+
+export const askGroundedQuestion = (ep: CoreEndpoint, courseId: string, question: string) =>
+  studyReq<GroundedQAResult>(ep, `/api/v1/courses/${courseId}/qa`, {
+    method: 'POST',
+    body: JSON.stringify({ question }),
+  });
+
+export const draftProfessorEmail = (
+  ep: CoreEndpoint,
+  courseId: string,
+  body: { lecture_id?: string; mode: 'email' | 'office_hour'; student_name?: string },
+) => studyReq<EmailDraftResult>(ep, `/api/v1/courses/${courseId}/email-draft`, { method: 'POST', body: JSON.stringify(body) });
+
+export const fetchCheatSheet = (ep: CoreEndpoint, courseId: string) =>
+  studyReq<{ markdown: string }>(ep, `/api/v1/courses/${courseId}/export/cheatsheet`);
+
+export async function fetchAnkiCsvText(ep: CoreEndpoint, courseId: string): Promise<string> {
+  const res = await fetch(`${ep.baseUrl}/api/v1/courses/${courseId}/export/anki.csv`, {
+    headers: { Authorization: `Bearer ${ep.token}` },
+  });
+  if (!res.ok) {
+    throw new Error('导出 Anki 闪卡失败');
+  }
+  return res.text();
+}

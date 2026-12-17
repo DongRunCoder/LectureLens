@@ -1,7 +1,57 @@
-import { runPreview } from './preview.mjs';
+import { spawn } from 'node:child_process';
+import { resolve } from 'node:path';
+import { ROOT, buildEnv, run, stopChildTree } from './lib.mjs';
 
-try { await runPreview(); }
-catch {
-  console.error('Invalid preview options. Run npm run dev:preview -- --help.');
-  process.exitCode = 1;
+async function waitForVite(url, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(800) });
+      if (res.ok) return;
+    } catch {
+      // Wait for Vite startup.
+    }
+    await new Promise(r => setTimeout(r, 200));
+  }
+  throw new Error(`Vite dev server did not become ready at ${url}`);
+}
+
+const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+const electronBin = resolve(ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'electron.cmd' : 'electron');
+
+await run(process.execPath, [resolve(ROOT, 'scripts/build-go.mjs')]);
+await run(npmCmd, ['--workspace', 'apps/desktop', 'run', 'build'], { shell: process.platform === 'win32' });
+
+const vite = spawn(npmCmd, ['--workspace', 'apps/web', 'run', 'dev'], {
+  cwd: ROOT,
+  env: buildEnv(),
+  stdio: 'inherit',
+  shell: process.platform === 'win32',
+});
+
+let electron;
+let stopping = false;
+const shutdown = async () => {
+  if (stopping) return;
+  stopping = true;
+  await Promise.allSettled([stopChildTree(electron), stopChildTree(vite)]);
+};
+
+process.once('SIGINT', () => void shutdown().finally(() => process.exit(0)));
+process.once('SIGTERM', () => void shutdown().finally(() => process.exit(0)));
+
+try {
+  const devUrl = 'http://127.0.0.1:5173';
+  await waitForVite(devUrl);
+  const electronEnv = buildEnv({ LECTURE_LENS_DEV_URL: devUrl });
+  delete electronEnv.ELECTRON_RUN_AS_NODE;
+  electron = spawn(electronBin, [resolve(ROOT, 'apps/desktop')], {
+    cwd: ROOT,
+    env: electronEnv,
+    stdio: 'inherit',
+    shell: process.platform === 'win32',
+  });
+  await new Promise(resolveExit => electron.once('exit', resolveExit));
+} finally {
+  await shutdown();
 }

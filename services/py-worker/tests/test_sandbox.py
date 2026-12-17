@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import importlib.util
+
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+from app.sandbox import run_sandboxed_python, validate_code_ast
+
+
+def test_sandbox_blocks_security_escapes() -> None:
+    malicious_cases = [
+        ("import os\nprint(os.listdir('.'))", "forbidden_import"),
+        ("from subprocess import Popen", "forbidden_import"),
+        ("open('/etc/passwd').read()", "forbidden_builtin"),
+        ("eval('1+1')", "forbidden_builtin"),
+        ("().__class__.__base__.__subclasses__()", "forbidden_dunder"),
+        ("getattr(int, '__class__')", "forbidden_builtin"),
+    ]
+    for code, expected_err in malicious_cases:
+        ok, err_code, _ = validate_code_ast(code)
+        assert not ok, f"expected blocked: {code}"
+        assert err_code == expected_err
+
+
+def test_sandbox_enforces_timeout() -> None:
+    res = run_sandboxed_python("x = 0\nwhile True:\n    x += 1\n", timeout_sec=0.6)
+    assert not res.passed
+    assert res.error_code == "timeout"
+
+
+def test_sandbox_math_and_quantitative_verification() -> None:
+    code = (
+        "import math\n"
+        "cf = [-100, 40, 50, 60]\n"
+        "r = 0.10\n"
+        "npv = sum(c / ((1 + r) ** t) for t, c in enumerate(cf))\n"
+        "assert abs(npv - 22.7648384673) < 1e-4\n"
+        "print(f'NPV={npv:.4f}')\n"
+    )
+    res = run_sandboxed_python(code)
+    assert res.passed, res.stderr
+    assert "NPV=22.7648" in res.stdout
+
+
+def test_sandbox_sympy_and_numpy_if_installed() -> None:
+    if importlib.util.find_spec("sympy") is not None:
+        res = run_sandboxed_python(
+            "import sympy as sp\n"
+            "x = sp.Symbol('x')\n"
+            "d = sp.diff(x**3 + 2*x, x)\n"
+            "assert sp.simplify(d - (3*x**2 + 2)) == 0\n"
+            "print(d)\n"
+        )
+        assert res.passed, res.stderr
+        assert "3*x**2 + 2" in res.stdout
+
+    if importlib.util.find_spec("numpy") is not None:
+        res = run_sandboxed_python(
+            "import numpy as np\n"
+            "A = np.array([[2.0, 0.0], [0.0, 5.0]])\n"
+            "eigs = sorted(np.linalg.eigvals(A).real.tolist())\n"
+            "assert eigs == [2.0, 5.0]\n"
+            "print(eigs)\n"
+        )
+        assert res.passed, res.stderr
+        assert "[2.0, 5.0]" in res.stdout
+
+
+def test_sandbox_http_endpoint_requires_auth_and_runs() -> None:
+    app = create_app(token="sbx-secret")
+    client = TestClient(app)
+
+    unauth = client.post("/v1/sandbox/exec", json={"code": "print(1+1)"})
+    assert unauth.status_code == 401
+
+    resp = client.post(
+        "/v1/sandbox/exec",
+        headers={"Authorization": "Bearer sbx-secret"},
+        json={"code": "import math\nprint(math.factorial(6))"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["passed"] is True
+    assert body["stdout"] == "720"

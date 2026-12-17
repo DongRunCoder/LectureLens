@@ -1,0 +1,91 @@
+package llm
+
+import "strings"
+
+// ModelRate defines estimated pricing per 1,000,000 tokens.
+type ModelRate struct {
+	InputCacheHitPer1M  float64
+	InputCacheMissPer1M float64
+	OutputPer1M         float64
+	Currency            string
+}
+
+var defaultRates = map[string]ModelRate{
+	// Reference public DeepSeek API rates (USD per 1M tokens).
+	"deepseek-chat": {
+		InputCacheHitPer1M:  0.07,
+		InputCacheMissPer1M: 0.27,
+		OutputPer1M:         1.10,
+		Currency:            "USD",
+	},
+	"deepseek-reasoner": {
+		InputCacheHitPer1M:  0.14,
+		InputCacheMissPer1M: 0.55,
+		OutputPer1M:         2.19,
+		Currency:            "USD",
+	},
+	// Reference Alibaba Cloud DashScope Qwen-VL rates (USD equivalent per 1M tokens).
+	"qwen-vl-plus": {
+		InputCacheHitPer1M:  0.21,
+		InputCacheMissPer1M: 0.21,
+		OutputPer1M:         0.63,
+		Currency:            "USD",
+	},
+	"qwen-vl-max": {
+		InputCacheHitPer1M:  0.42,
+		InputCacheMissPer1M: 0.42,
+		OutputPer1M:         1.26,
+		Currency:            "USD",
+	},
+	// Reference Cloud Embedding rates (USD per 1M input tokens).
+	"text-embedding-v3": {
+		InputCacheHitPer1M:  0.07,
+		InputCacheMissPer1M: 0.07,
+		OutputPer1M:         0,
+		Currency:            "USD",
+	},
+	"text-embedding-v4": {
+		InputCacheHitPer1M:  0.07,
+		InputCacheMissPer1M: 0.07,
+		OutputPer1M:         0,
+		Currency:            "USD",
+	},
+	"text-embedding-3-small": {
+		InputCacheHitPer1M:  0.02,
+		InputCacheMissPer1M: 0.02,
+		OutputPer1M:         0,
+		Currency:            "USD",
+	},
+}
+
+func EstimateCost(model string, promptTokens, cacheHitTokens, completionTokens int64) (float64, string) {
+	key := strings.ToLower(strings.TrimSpace(model))
+	rate, ok := defaultRates[key]
+	if !ok {
+		switch {
+		case strings.HasPrefix(key, "deepseek-reasoner"):
+			rate = defaultRates["deepseek-reasoner"]
+		case strings.HasPrefix(key, "deepseek"):
+			rate = defaultRates["deepseek-chat"]
+		case strings.HasPrefix(key, "qwen") && strings.Contains(key, "max"):
+			rate = defaultRates["qwen-vl-max"]
+		case strings.HasPrefix(key, "qwen"):
+			rate = defaultRates["qwen-vl-plus"]
+		case strings.Contains(key, "embedding"):
+			rate = defaultRates["text-embedding-v3"]
+		default:
+			rate = defaultRates["deepseek-chat"]
+		}
+	}
+	if cacheHitTokens < 0 {
+		cacheHitTokens = 0
+	}
+	if cacheHitTokens > promptTokens {
+		cacheHitTokens = promptTokens
+	}
+	missTokens := promptTokens - cacheHitTokens
+	cost := (float64(cacheHitTokens)*rate.InputCacheHitPer1M +
+		float64(missTokens)*rate.InputCacheMissPer1M +
+		float64(completionTokens)*rate.OutputPer1M) / 1_000_000.0
+	return cost, rate.Currency
+}

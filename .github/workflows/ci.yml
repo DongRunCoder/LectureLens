@@ -1,7 +1,8 @@
-name: CI
+name: LectureLens CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -12,54 +13,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  windows:
-    runs-on: windows-2025
-    timeout-minutes: 30
-    env:
-      UV_PYTHON: '3.13'
-      NATIVE_TARGET: windows-x86_64
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+
+      - uses: actions/setup-node@v4
         with:
-          node-version: '26.13.0'
+          node-version: '22'
           cache: npm
-      - uses: actions/setup-go@v7
+
+      - uses: actions/setup-go@v5
         with:
-          go-version: '1.27.3'
-          cache: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+          go-version-file: services/go-core/go.mod
+          cache-dependency-path: services/go-core/go.sum
+
+      - uses: astral-sh/setup-uv@v5
         with:
-          version: '0.11.7'
-          enable-cache: false
-      - run: npm ci
-      - run: npm run doctor
-      - run: npm run check:contracts
-      - run: npm test
-      - run: npm run test:security
-      - run: npm run test:preview
-      - run: npm run build
-      - run: npm run validate
-      - run: npm run test:go
-      - run: npm run verify:harness
-      - run: npm run test:session
-      - run: npm run test:protocol
-      - run: npm run test:sampling
-      - run: npm run test:packaging
-      - run: npm run package:native
-      - run: npm run smoke:archive
-      - name: Preserve verification evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: windows-ci-evidence
-          path: |
-            evidence/
-            dist/
-            .tools/archive-smoke-*/protocol*.json*
-            .tools/session-recovery-*/report.json
-          include-hidden-files: true
-          if-no-files-found: warn
-          retention-days: 14
+          python-version: '3.12'
+
+      - name: Install JS workspace dependencies
+        run: npm ci
+
+      - name: Sync Python worker dependencies
+        run: uv sync --extra dev --directory services/py-worker
+
+      - name: Typecheck Web & Electron Desktop
+        run: npm run typecheck
+
+      - name: Build Web, Electron Main & Go Core
+        run: npm run build
+
+      - name: Run full test suite (Go + Python + Web + Desktop + 3-Process Smoke)
+        run: npm test

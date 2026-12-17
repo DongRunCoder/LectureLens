@@ -1,0 +1,186 @@
+import type { CoreEndpoint } from './desktop';
+
+export interface SystemStatus {
+  version: string;
+  db: { ok: boolean; journal_mode: string; fts5_enabled: boolean; schema_version: number };
+  worker: { state: string; port?: number; pid?: number; capabilities?: Record<string, boolean>; last_error?: string };
+  providers: {
+    deepseek: boolean;
+    vision: boolean;
+    cloud_asr: boolean;
+    embedding?: boolean;
+    embedding_via_qwen?: boolean;
+    canvas_token?: boolean;
+    embedding_base_url?: string;
+    embedding_model?: string;
+    canvas_base_url?: string;
+  };
+  recovered_lectures?: number;
+  checked_at: string;
+}
+
+export interface Course {
+  id: string;
+  code: string;
+  title: string;
+  term: string;
+  skill_id?: string;
+  canvas_course_id?: string;
+  canvas_synced_at?: string;
+  lecture_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Lecture {
+  id: string;
+  course_id: string;
+  title: string;
+  source_type: string;
+  status: string;
+  duration_ms: number;
+  bookmark_count: number;
+  confused_count: number;
+  created_at: string;
+}
+
+export type BookmarkTag = 'confused' | 'important' | 'ddl' | 'idea';
+
+export interface Bookmark {
+  id: string;
+  lecture_id: string;
+  tag: BookmarkTag;
+  timestamp_ms: number;
+  note: string;
+  resolved: boolean;
+  created_at: string;
+}
+
+export interface JobRecord {
+  id: string;
+  job_type: string;
+  target_id: string;
+  state: string;
+  progress_current: number;
+  progress_total: number;
+}
+
+export interface UsageTotals {
+  requests: number;
+  prompt_tokens: number;
+  cache_hit_tokens: number;
+  completion_tokens: number;
+  reasoning_tokens: number;
+  audio_seconds: number;
+  estimated_cost: number;
+  cache_hit_rate: number;
+}
+
+export interface BreakdownItem {
+  key: string;
+  requests: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+  estimated_cost: number;
+  currency: string;
+}
+
+export interface UsageLogRow {
+  id: string;
+  provider: string;
+  model: string;
+  feature_tag: string;
+  prompt_tokens: number;
+  cache_hit_tokens: number;
+  completion_tokens: number;
+  reasoning_tokens: number;
+  estimated_cost: number;
+  currency: string;
+  latency_ms: number;
+  status: string;
+  created_at: string;
+}
+
+export interface UsageSummary {
+  today: UsageTotals;
+  month: UsageTotals;
+  all_time: UsageTotals;
+  by_provider: BreakdownItem[];
+  by_feature: BreakdownItem[];
+  recent: UsageLogRow[];
+}
+
+export interface BalanceInfo {
+  currency: string;
+  total_balance: string;
+  granted_balance: string;
+  topped_up_balance: string;
+}
+
+export interface UsageBalanceResponse {
+  deepseek: {
+    configured: boolean;
+    live_balance_supported: boolean;
+    balance?: { is_available: boolean; balance_infos: BalanceInfo[]; fetched_at: string; cached: boolean };
+    error_code?: string;
+    error_message?: string;
+  };
+  qwen: {
+    configured: boolean;
+    live_balance_supported: boolean;
+    console_url: string;
+    notice: string;
+  };
+}
+
+async function request<T>(ep: CoreEndpoint, path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`${ep.baseUrl}${path}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${ep.token}`,
+      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : {};
+  if (!res.ok) {
+    throw new Error(data?.error?.message ?? `请求失败（HTTP ${res.status}）`);
+  }
+  return data as T;
+}
+
+export const fetchSystemStatus = (ep: CoreEndpoint) => request<SystemStatus>(ep, '/api/v1/system/status');
+export const listCourses = (ep: CoreEndpoint) => request<{ courses: Course[] }>(ep, '/api/v1/courses').then(r => r.courses);
+export const createCourse = (ep: CoreEndpoint, body: { code: string; title: string; term: string }) =>
+  request<Course>(ep, '/api/v1/courses', { method: 'POST', body: JSON.stringify(body) });
+export const deleteCourse = (ep: CoreEndpoint, id: string) => request(ep, `/api/v1/courses/${id}`, { method: 'DELETE' });
+
+export const listLectures = (ep: CoreEndpoint, courseId: string) =>
+  request<{ lectures: Lecture[] }>(ep, `/api/v1/courses/${courseId}/lectures`).then(r => r.lectures);
+export const createLecture = (ep: CoreEndpoint, courseId: string, body: { title: string; source_type?: string }) =>
+  request<Lecture>(ep, `/api/v1/courses/${courseId}/lectures`, { method: 'POST', body: JSON.stringify(body) });
+export const deleteLecture = (ep: CoreEndpoint, id: string) => request(ep, `/api/v1/lectures/${id}`, { method: 'DELETE' });
+
+export const listBookmarks = (ep: CoreEndpoint, lectureId: string) =>
+  request<{ bookmarks: Bookmark[] }>(ep, `/api/v1/lectures/${lectureId}/bookmarks`).then(r => r.bookmarks);
+export const createBookmark = (
+  ep: CoreEndpoint,
+  lectureId: string,
+  body: { tag: BookmarkTag; timestamp_ms: number; note: string },
+) => request<Bookmark>(ep, `/api/v1/lectures/${lectureId}/bookmarks`, { method: 'POST', body: JSON.stringify(body) });
+export const setBookmarkResolved = (ep: CoreEndpoint, id: string, resolved: boolean) =>
+  request(ep, `/api/v1/bookmarks/${id}`, { method: 'PATCH', body: JSON.stringify({ resolved }) });
+export const deleteBookmark = (ep: CoreEndpoint, id: string) => request(ep, `/api/v1/bookmarks/${id}`, { method: 'DELETE' });
+
+export const listIncompleteJobs = (ep: CoreEndpoint) =>
+  request<{ jobs: JobRecord[] }>(ep, '/api/v1/jobs/incomplete').then(r => r.jobs);
+export const fetchUsageSummary = (ep: CoreEndpoint, courseId = '') =>
+  request<UsageSummary>(ep, `/api/v1/usage/summary${courseId ? `?course_id=${encodeURIComponent(courseId)}` : ''}`);
+export const fetchUsageBalance = (ep: CoreEndpoint, force = false) =>
+  request<UsageBalanceResponse>(ep, `/api/v1/usage/balance${force ? '?force=true' : ''}`);
+export const testProviderConnection = (ep: CoreEndpoint, provider: 'deepseek') =>
+  request<{ ok: boolean; error_message?: string }>(ep, '/api/v1/providers/test', {
+    method: 'POST',
+    body: JSON.stringify({ provider }),
+  });
