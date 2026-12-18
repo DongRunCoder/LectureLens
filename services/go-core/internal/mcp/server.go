@@ -170,7 +170,7 @@ func (s *Server) HandleRequest(ctx context.Context, req RPCRequest) *RPCResponse
 				},
 				"serverInfo": map[string]any{
 					"name":    "lecturelens-mcp",
-					"version": "0.2.0",
+					"version": "0.2.1",
 				},
 			},
 		}

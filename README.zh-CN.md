@@ -7,6 +7,7 @@
 [English](./README.md) | **简体中文**
 
 [![CI](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml/badge.svg)](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 ![Stack](https://img.shields.io/badge/Stack-Electron%20%7C%20React%2019%20%7C%20Go%20%7C%20Python-blue)
 ![AI](https://img.shields.io/badge/Models-DeepSeek%20%7C%20SiliconFlow%20%7C%20DashScope-6f42c1)
 ![Protocol](https://img.shields.io/badge/MCP-Codex%20CLI%20%26%20Canvas%20LMS-0ea5e9)
@@ -132,3 +133,9 @@ codex mcp add lecturelens -- "<路径>/lecture-lens-core" --mcp-stdio --data-dir
 - **本地优先存储**：全部录音分片、课件、笔记、向量与轨迹均保存在本机 SQLite（`WAL + FTS5`）。
 - **钥匙串加密 + 三层防误填脱敏**：密钥仅存 OS 钥匙串；非密钥配置栏自动拦截误粘贴的 `sk-...`；所有错误横幅、容灾记录与用量表自动脱敏。
 - **回环鉴权与沙盒隔离**：Go Core 仅监听 `127.0.0.1` 并强制校验单次启动随机 Bearer Token 与 Origin 白名单；CodeAct 运行在 AST 受限 Python 沙盒并设 5 秒超时强杀。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。© 2026 DongRunCoder.

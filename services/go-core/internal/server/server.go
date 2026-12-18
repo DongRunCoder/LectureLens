@@ -26,7 +26,7 @@ import (
 	"github.com/dongruncoder/lecture-lens/go-core/internal/worker"
 )
 
-const Version = "0.2.0"
+const Version = "0.2.1"
 
 type Dependencies struct {
 	Store             *db.Store

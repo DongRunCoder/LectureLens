@@ -1,6 +1,7 @@
 {
   "name": "lecture-lens",
-  "version": "0.2.0",
+  "version": "0.2.1",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "description": "Local-first AI desktop lecture companion & self-evolving exam coach for international students (Electron + React 19 + Go + Python + DeepSeek + Agentic RAG + CodeAct + FSRS + Codex MCP)",

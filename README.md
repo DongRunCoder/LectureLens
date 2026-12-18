@@ -7,6 +7,7 @@
 **English** | [简体中文](./README.zh-CN.md)
 
 [![CI](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml/badge.svg)](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 ![Stack](https://img.shields.io/badge/Stack-Electron%20%7C%20React%2019%20%7C%20Go%20%7C%20Python-blue)
 ![AI](https://img.shields.io/badge/Models-DeepSeek%20%7C%20SiliconFlow%20%7C%20DashScope-6f42c1)
 ![Protocol](https://img.shields.io/badge/MCP-Codex%20CLI%20%26%20Canvas%20LMS-0ea5e9)
@@ -132,3 +133,9 @@ You can copy the exact ready-to-run command and `config.toml` block from the in-
 - **Local-First Storage**: All audio chunks, slides, notes, embeddings, and traces stay on your device in SQLite (`WAL + FTS5`).
 - **OS-Encrypted Secrets + Scrubbing Guard**: Keys live in OS Keychain (`safeStorage`), non-secret config fields reject accidentally pasted tokens, and all error messages/logs/usage tables mask `sk-...` / `Bearer ...` patterns.
 - **Loopback Auth & Sandboxed Execution**: Go Core binds strictly to `127.0.0.1` with a per-launch random Bearer token and Origin allowlist; CodeAct executes inside an AST-restricted Python sandbox with a 5-second hard timeout.
+
+---
+
+## License
+
+Released under the [MIT License](./LICENSE). © 2026 DongRunCoder.

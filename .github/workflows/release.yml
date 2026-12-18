@@ -64,8 +64,13 @@ jobs:
           cp -r apps/desktop/dist "release-out/lecture-lens-${{ matrix.target }}/desktop-dist"
           cp services/py-worker/pyproject.toml "release-out/lecture-lens-${{ matrix.target }}/"
           cp -r services/py-worker/app "release-out/lecture-lens-${{ matrix.target }}/py-worker-app"
+          cp LICENSE README.md README.zh-CN.md "release-out/lecture-lens-${{ matrix.target }}/"
           tar -czf "release-out/lecture-lens-${{ matrix.target }}.tar.gz" -C release-out "lecture-lens-${{ matrix.target }}"
-          sha256sum "release-out/lecture-lens-${{ matrix.target }}.tar.gz" > "release-out/lecture-lens-${{ matrix.target }}.tar.gz.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "release-out/lecture-lens-${{ matrix.target }}.tar.gz" > "release-out/lecture-lens-${{ matrix.target }}.tar.gz.sha256"
+          else
+            shasum -a 256 "release-out/lecture-lens-${{ matrix.target }}.tar.gz" > "release-out/lecture-lens-${{ matrix.target }}.tar.gz.sha256"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
