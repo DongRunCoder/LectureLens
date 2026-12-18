@@ -1,60 +1,134 @@
+<div align="center">
+
 # LectureLens
 
-> 面向留学生的原生桌面端 AI 课堂学习助手（Electron + React 19/TS + Go Core + Python Worker + DeepSeek 双模型）
+**Local-First AI Lecture Companion & Self-Evolving Exam Coach for International Students**
 
-> 原 Anna App 笔试提交基线已完整归档于本地分支 `archive/anna-demo` 及历史标签 `v0.1.0` / `v0.1.1`。
+**English** | [简体中文](./README.zh-CN.md)
 
-## 核心能力（已完成 Phase 0 → Phase 10 全栈 Agentic + RSI 闭环）
+[![CI](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml/badge.svg)](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml)
+![Stack](https://img.shields.io/badge/Stack-Electron%20%7C%20React%2019%20%7C%20Go%20%7C%20Python-blue)
+![AI](https://img.shields.io/badge/Models-DeepSeek%20%7C%20SiliconFlow%20%7C%20DashScope-6f42c1)
+![Protocol](https://img.shields.io/badge/MCP-Codex%20CLI%20%26%20Canvas%20LMS-0ea5e9)
+![Storage](https://img.shields.io/badge/Storage-Local--First%20SQLite%20WAL%2BFTS5-10b981)
 
-- **课前预热与热词注入**：上传课件自动生成 3 分钟中文导读，并抽取专业英文术语表自动注入课程热词库，提升上课语音识别与翻译准确率。
-- **课中低打扰听课**：
-  - 主工作台 + 置顶透明悬浮字幕条双窗口 SSE 实时同步；
-  - 麦克风 / 系统内录（Zoom / Panopto / 网课）/ 混合采集，每 5 秒原子落盘至本地音频保险箱后再转写（断网/闪退零丢失，启动自动恢复）；
-  - 云端流式 ASR（Deepgram）→ 本地 `faster-whisper` → 离线分片队列三级兜底，支持 `.vtt / .srt` 字幕与录音文件一键导入；
-  - 全局快捷键：`Ctrl/Cmd+Shift+L`（显隐悬浮条）、`Alt+1/2/3`（`❓/⭐/📝` 绑定真实录音时间戳）、`Alt+M`（最近 2~5 分钟「刚才没听懂」双端救场卡）、`Alt+S`（黑板截屏 OCR 挂时间轴）；
-  - 5 分钟实时滚动大纲与口头考点 / DDL 行政雷达。
-- **课后 PPT 二次精修**：PPTX/PDF 分层解析（魔数 + Zip-Slip/Zip-Bomb + ≤300 页防护；纯文本极速提取 → 扫描/公式页按需 Qwen-VL / 本地 RapidOCR 兜底）、SHA-256 去重、单调 DP 音画对齐、DeepSeek 防幻觉 Diff Guard（`raw_text` 永久不可篡改、改动 >45% 或置信度 <0.7 黄标提示 + 独立 Diff-Guard Critic Agent 复核、一键还原原声词）、前 5 秒原声变速回听与隐私音频自动清理开关。
-- **期中/期末考点预测与自进化刷题教练**：
-  - 作业/往年真题增量抽取 `exam_items` + 四维全溯源考点热力图（往年真题 40% + 作业 30% + 课堂口头考点 20% + 个人 `❓` 10%）；
-  - **FSRS v4.5-lite 遗忘曲线 + 知识掌握度自进化闭环**：支持一键自评与 DeepSeek 自动批改，薄弱冲刺严格跳过已掌握项，已掌握但临近遗忘拐点自动抬升复习优先级。
-- **面向理工科 / CS / 商科定量的 Multi-Agent 学习系统（v2 新增）**：
-  - **自主式跨语言 Agentic RAG + 课程前置知识图谱（Hybrid + GraphRAG）**：云端 Embedding（默认兼容阿里云百炼并复用 Qwen Key + 任意 OpenAI 兼容端点，无 Key 时自动降级为中英学术扩展 + FTS5）+ 纯 Go RRF 融合 + 概念前置依赖图（DAG）根因溯源 + 确定性零伪造引用核验护栏；
-  - **多 Agent 协作 + CodeAct Python 隔离计算沙盒**：Python Worker 四层纵深防护沙盒（AST 纯计算白名单 + 禁网禁 IO + 5 秒超时强杀，内置 `SymPy` / `NumPy`），支撑出题自动验算打回重写与学生公式/数值符号等效校验；
-  - **学科可插拔 Skills 架构（`SKILL.md`）**：内置 CS 算法系统、数学分析线代概率、商科定量金融计量、通用学术 4 套 Skill，支持自定义 `SKILL.md` 与按需渐进披露及工具白名单隔离；
-  - **苏格拉底多轮辅导 Agent + 长期认知记忆**：L0→L3 四级渐进脚手架防剧透引导、长对话自动上下文压缩（Context Compaction）、跨课学习画像记忆与 FSRS 双向回写；
-  - **跨课程公共知识点与学习性价比引擎（Study ROI，v3 新增）**：三层跨课概念对齐（STEM/CS/商科定量同源词表 + 云端语义聚类 + DeepSeek 符号对照卡）、量化 Study ROI 排序（多课权重 × FSRS 紧迫度 × DAG 解锁度 ÷ 迁移耗时）、「以熟带生」知识迁移捷径卡与兄弟课程软同步先验；
-  - **有界可验证 RSI 递归自我进化引擎（Bounded & Eval-Gated RSI，v3 新增）**：自动采集失败 Trace、用户人工核验精修差异与 FSRS 高频错因，通过 Reflector → Mutator → Eval Gate（安全零退化红线 + 帕累托增益 + 最多 3 代 / \$0.05 预算熔断）迭代 `SKILL.md`、跨语言双语规则（0-Token 实时提准 RAG）与 CodeAct 验算宏，支持 HITL 人工审批晋升与任意版本一键回滚；
-  - **双向 MCP 协议引擎（Codex + Canvas LMS）**：Go Core 支持 `--mcp-stdio` 与 `POST /mcp`（暴露 8 大课程/错因/图谱/跨课 ROI 工具并附 Codex 一键配置向导）；Canvas LMS 支持 HTTPS 只读 PAT 直连同步与内置 3 门课 Demo Canvas 沙盒一键演示；
-  - **AgentOps 轨迹追踪（Trace Inspector）+ 双层自动化评测台（Eval Harness）**：全量 Agent 调用树瀑布流可视化、8 项 0-Token 离线回归基准（已接入 CI）+ 按需 DeepSeek Judge 评分 + 跨版本/Skill 历史差值对比面板。
-- **溯源问答、教授邮件、考前导出与 API 成本账本**：教授邮件 / Office Hour 提纲、一页纸 Cheat Sheet / Anki CSV、DeepSeek 官方余额查询（0 Token 连通性测试）+ 全链路 Token / Prefix Cache 命中率 / 费用账本。
+</div>
 
-## 架构概览
+**LectureLens** is a native desktop AI study workbench built for non-native English university students taking STEM, CS, and Quantitative Finance courses. It covers the entire academic loop — **live bilingual lecture captions**, **post-class PPT/PDF transcript repair & LaTeX OCR**, **verified Agentic RAG & Socratic tutoring**, **FSRS adaptive exam prep with CodeAct math verification**, and **cross-course Study ROI discovery** — while keeping all lecture recordings, slides, and API keys 100% local and encrypted on your machine.
+
+> **Project history**: The legacy demo baseline is archived on branch `archive/anna-demo` (`v0.1.0` / `v0.1.1`).
+
+---
+
+## Core Capabilities
+
+### 1. Full Lecture-to-Exam Learning Loop
+
+| Stage | What LectureLens Does |
+| :--- | :--- |
+| **Pre-Class Prep** | Upload `.pdf` / `.pptx` decks to generate a 3-minute bilingual study preview and auto-inject domain terminology into the course ASR hotword glossary. |
+| **In-Class Live Mode** | Main workbench + always-on-top transparent bilingual caption bar synced via SSE. Captures mic / system audio (Zoom, Teams, Panopto) into a crash-safe 5-second local audio vault (`Deepgram → local faster-whisper → offline queue`), plus 5-minute rolling outlines, Exam-Cue / DDL radar, `Alt+M` live catch-up cards, and `Alt+S` blackboard OCR. |
+| **Post-Class Slide Repair** | Parses `.pdf` & `.pptx` (text, tables, speaker notes, scanned pages & dense LaTeX formulas via 4-worker parallel Vision OCR with hallucination auto-failover & SHA-256 deduplication). Aligns lecture audio to slides via monotonic DP and repairs accent-misheard terms with **Diff-Guard** (immutable `raw_text`, Critic Agent audit, one-click revert). |
+| **Self-Evolving Exam Coach** | Extracts homework, past exams (including 100% scanned PDFs), and multi-week study guides into a 4D Exam Heatmap. Generates all-English mock exams (**MCQ + True/False + Calculation/Proof** with Chinese-English glossary hints), verifies solutions in a **CodeAct SymPy/NumPy sandbox**, grades answers with AI, and evolves mastery via **FSRS v4.5-lite** spaced repetition. |
+
+### 2. Multi-Agent & Local-First Engineering Highlights
+
+- **3-Tier Multi-Provider Failover (BYOK)**:
+  - **Chat / Reasoning**: DeepSeek Official (`deepseek-chat` / `deepseek-reasoner`) → SiliconFlow (`DeepSeek-R1` bounded 45s → `DeepSeek-V3`) → Alibaba Cloud DashScope (`deepseek-v3` / `deepseek-r1`) → offline fallback.
+  - **Vision / OCR**: DeepSeek Official (`deepseek-flash`) → SiliconFlow (`DeepSeek-OCR` → `Qwen2.5-VL-72B`) → DashScope (`qwen-vl-plus`) → local RapidOCR / text-only, with automatic VLM degeneration/hallucination detection.
+  - **Cloud Embeddings**: SiliconFlow (`BAAI/bge-m3`, 1024-dim) / DashScope (`text-embedding-v3`) / custom OpenAI-compatible endpoint → zero-cost bilingual FTS5 fallback.
+- **Agentic Hybrid RAG & Concept Graph (GraphRAG)**: Fuses cloud vector cosine similarity with SQLite FTS5 via RRF, traces prerequisite concept DAGs, executes bounded ReAct tool calls with mandatory grounded synthesis, and enforces a deterministic zero-fabrication citation verifier (`[Slide N · File.pdf]`).
+- **CodeAct Python Verification Sandbox**: 4-layer isolated Python sandbox (AST pure-compute allowlist, no network/file I/O, 5-second hard kill, `SymPy` + `NumPy`) that catches LLM math hallucinations, triggers self-healing critic refinement, and verifies student symbolic/numeric answer equivalence.
+- **Socratic Tutor & Long-Term Cognitive Memory**: L0→L3 non-spoiling progressive hints, automatic context compaction, persistent bilingual study preferences, and two-way FSRS mastery sync.
+- **Cross-Course Study ROI Engine**: Aligns shared mathematical/algorithmic concepts across courses (e.g., RL ↔ ML ↔ Algorithms ↔ Quant Finance), ranks highest-leverage study topics by ROI, and bridges notation differences.
+- **Bounded & Eval-Gated RSI Self-Evolution**: Collects real failure traces, user repair diffs, and FSRS error patterns to iteratively refine discipline `SKILL.md` profiles, bilingual rules, and CodeAct macros behind a Hard Safety Floor, budget cap, HITL approval, and one-click rollback.
+- **Bidirectional MCP (Codex CLI + Canvas LMS)**: Exposes 8 read-only study/RAG/ROI tools over `--mcp-stdio` and `POST /mcp` for external coding agents like **Codex CLI**, plus read-only Canvas LMS sync (with a built-in 3-course demo sandbox).
+- **AgentOps Observability & Cost Control**: Built-in Trace Inspector, 8 offline CI benchmarks + live LLM-as-a-Judge eval suite with run comparison, one-click cheat sheet / Anki CSV / professor email & Office Hour script exports, real-time DeepSeek balance lookup, and per-feature token/cache/cost ledger.
+
+---
+
+## Architecture
 
 ```text
-apps/desktop/          Electron 安全桌面壳（contextIsolation/sandbox、双窗口、全局快捷键、OS 钥匙串、系统内录与截屏 IPC）
-apps/web/              React 19 + TypeScript + Vite 双入口前端（主工作台 + 置顶悬浮字幕条）
-services/go-core/      纯 Go 核心服务（CGO_ENABLED=0 + modernc.org/sqlite WAL+FTS5 v4 + Token/Origin 鉴权 + 全部业务引擎）
-services/py-worker/    Python 轻量 Worker（uv 管理，python-pptx / PyMuPDF / SymPy / NumPy / AST 计算沙盒 / 可选 Qwen-VL & RapidOCR & faster-whisper）
-scripts/               构建、开发启动与三进程联合烟测脚本
-.github/workflows/     Windows / macOS / Linux 三平台 CI 与 Release 流水线
+apps/desktop/          Electron shell (contextIsolation/sandbox, dual windows, shortcuts, OS Keychain, loopback audio & screenshot IPC)
+apps/web/              React 19 + TypeScript + Vite dual-entry UI (main workbench + floating caption overlay)
+services/go-core/      Pure-Go core backend (CGO_ENABLED=0, SQLite WAL + FTS5 v4, Token/Origin auth, RAG/Exam/FSRS/Cross-Course/RSI/MCP)
+services/py-worker/    Python worker (uv, PyMuPDF, python-pptx, parallel Vision OCR, SymPy/NumPy AST sandbox, optional RapidOCR & faster-whisper)
+scripts/               Build, dev launcher, and three-process end-to-end smoke scripts
+.github/workflows/     Cross-platform CI (Windows / macOS / Linux) and release workflows
 ```
 
-## 快速开发与验证
+---
 
-```powershell
-# 1. 安装前端与桌面端依赖
+## Quick Start
+
+### Prerequisites
+- **Node.js** 20+
+- **Go** 1.24+
+- **uv** (Python 3.11+ environment manager)
+
+### Install, Test & Run
+
+```bash
+# 1. Install frontend & desktop dependencies
 npm install
 
-# 2. 同步 Python Worker 依赖（可选安装离线扩展：--extra ocr --extra asr）
+# 2. Sync Python worker dependencies (optional offline extras: --extra ocr --extra asr)
 uv sync --extra dev --directory services/py-worker
 
-# 3. 构建全部组件（Web + Electron Main + Go Core）
+# 3. Build all components (Web + Electron Main + Go Core)
 npm run build
 
-# 4. 运行全量类型检查与测试（Go + Python + Web + Desktop Sidecar + 三进程联合烟测）
+# 4. Run full typecheck & automated test suite (Go + Python + Web + Desktop + 3-process Smoke)
 npm run typecheck
 npm test
 
-# 5. 一键启动桌面开发模式
+# 5. Launch the desktop app in dev mode
 npm run dev
 ```
+
+---
+
+## Model & Provider Setup (BYOK)
+
+All API keys are entered inside **Settings** in the desktop app, encrypted via your OS Keychain (Windows DPAPI / macOS Keychain / Linux Secret Service), protected by a 3-layer misplacement & log-scrubbing guard, and **never written in plaintext to disk or SQLite**.
+
+| Provider | Role in 3-Tier Chain | Notes |
+| :--- | :--- | :--- |
+| **DeepSeek Official** *(Recommended)* | Tier 1 Chat, Reasoning & Vision OCR | Supports 0-Token live balance & connectivity check |
+| **SiliconFlow (硅基流动)** *(Recommended)* | Tier 2 Chat/R1/OCR failover + `BAAI/bge-m3` Embeddings | 1-click presets, 0-Token catalog connectivity probe |
+| **Alibaba Cloud DashScope (百炼)** *(Optional)* | Tier 3 Chat/OCR/Embedding fallback | Compatible API Key only (no AK/SK required) |
+| **Cloud ASR / Canvas LMS** *(Optional)* | Real-time cloud transcription / read-only LMS sync | Graceful local offline queue & demo sandbox included |
+
+> **Zero-Key Offline Mode**: LectureLens starts and runs cleanly even with **no API keys configured** (FTS5 bilingual search, PDF/PPTX parsing, SymPy CodeAct sandbox, FSRS tracking, CheatSheet/Anki export, and offline evals all work locally).
+
+---
+
+## Global Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl/Cmd + Shift + L` | Toggle always-on-top transparent bilingual caption bar |
+| `Alt + 1` / `Alt + 2` / `Alt + 3` | Drop timestamped bookmark (`❓ Confused` / `⭐ Important` / `📝 DDL`) |
+| `Alt + M` | Generate 2–5 min "Catch Me Up" bilingual recap card |
+| `Alt + S` | Capture screen/blackboard snapshot with instant LaTeX OCR |
+
+---
+
+## Codex CLI MCP Integration
+
+Connect **Codex CLI** directly to your local LectureLens knowledge base (read-only over `stdio`):
+
+```bash
+codex mcp add lecturelens -- "<path-to>/lecture-lens-core" --mcp-stdio --data-dir "<your-lecturelens-data-dir>"
+```
+
+You can copy the exact ready-to-run command and `config.toml` block from the in-app **MCP / Integrations** panel.
+
+---
+
+## Security & Privacy
+
+- **Local-First Storage**: All audio chunks, slides, notes, embeddings, and traces stay on your device in SQLite (`WAL + FTS5`).
+- **OS-Encrypted Secrets + Scrubbing Guard**: Keys live in OS Keychain (`safeStorage`), non-secret config fields reject accidentally pasted tokens, and all error messages/logs/usage tables mask `sk-...` / `Bearer ...` patterns.
+- **Loopback Auth & Sandboxed Execution**: Go Core binds strictly to `127.0.0.1` with a per-launch random Bearer token and Origin allowlist; CodeAct executes inside an AST-restricted Python sandbox with a 5-second hard timeout.

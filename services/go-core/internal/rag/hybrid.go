@@ -14,10 +14,19 @@ import (
 )
 
 type Engine struct {
-	store    *db.Store
-	repo     *repo.Repository
-	deepseek *llm.DeepSeekClient
-	embedder *EmbeddingClient
+	store              *db.Store
+	repo               *repo.Repository
+	deepseek           *llm.DeepSeekClient
+	embedder           *EmbeddingClient
+	embedChainResolver EmbeddingChainResolver
+}
+
+func (e *Engine) SetEmbeddingChainResolver(fn EmbeddingChainResolver) {
+	e.embedChainResolver = fn
+}
+
+func (e *Engine) Embedder() *EmbeddingClient {
+	return e.embedder
 }
 
 func NewEngine(store *db.Store, r *repo.Repository, ds *llm.DeepSeekClient) *Engine {
@@ -83,6 +92,24 @@ var bilingualSTEMGlossary = []struct {
 	{"回归", "OLS regression estimator Gauss-Markov"},
 	{"微积分", "derivative integral Taylor series L'Hopital"},
 	{"矩阵求逆", "matrix inverse determinant singular rank"},
+	{"强化学习", "reinforcement learning agent environment reward policy"},
+	{"马尔可夫决策过程", "Markov decision process MDP transition kernel"},
+	{"马尔可夫", "Markov decision process transition probability"},
+	{"折扣因子", "discount factor gamma discounted return"},
+	{"贝尔曼", "Bellman optimality expectation equation backup"},
+	{"值迭代", "value iteration contraction mapping Bellman"},
+	{"策略迭代", "policy iteration policy evaluation improvement"},
+	{"蒙特卡洛", "Monte Carlo first-visit every-visit episode return"},
+	{"时序差分", "temporal difference TD learning SARSA Q-learning"},
+	{"策略梯度", "policy gradient REINFORCE baseline actor-critic"},
+	{"函数逼近", "value function approximation linear feature weight"},
+	{"多臂老虎机", "multi-armed bandits UCB exploration exploitation regret"},
+	{"探索与利用", "exploration exploitation epsilon-greedy UCB"},
+	{"状态价值", "state-value function expected return"},
+	{"动作价值", "action-value function Q-value"},
+	{"最优策略", "optimal policy Bellman optimality"},
+	{"异策略", "off-policy Q-learning importance sampling"},
+	{"同策略", "on-policy SARSA"},
 }
 
 func (e *Engine) HybridSearch(ctx context.Context, courseID, query string, limit int, opts SearchOptions) (SearchResult, error) {
@@ -126,8 +153,8 @@ func (e *Engine) HybridSearch(ctx context.Context, courseID, query string, limit
 		}
 	}
 
-	// 1. Primary FTS5 lexical search.
-	ftsHits, _ := e.repo.SearchCourseKnowledge(ctx, courseID, q, limit*2)
+	// 1. Primary FTS5 lexical search (over-fetch candidate pool so demoting repeated Beamer Overview slides surfaces substantive pages).
+	ftsHits, _ := e.repo.SearchCourseKnowledge(ctx, courseID, q, max(40, limit*6))
 	for i, h := range ftsHits {
 		upsert(h, "", i+1, 0, "fts_only")
 	}
@@ -145,16 +172,21 @@ func (e *Engine) HybridSearch(ctx context.Context, courseID, query string, limit
 		}
 	}
 
-	// 3. Dense Vector Cosine Search (Cloud Embedding API or precomputed vector) + RRF fusion.
+	// 3. Dense Vector Cosine Search (Cloud Embedding API with automatic failover or precomputed vector) + RRF fusion.
 	qVec := opts.QueryVector
 	model := opts.EmbeddingModel
 	if strings.TrimSpace(model) == "" {
 		model = "text-embedding-v3"
 	}
-	if len(qVec) == 0 && strings.TrimSpace(opts.EmbeddingKey) != "" {
-		if e.hasCourseEmbeddings(ctx, courseID, model) {
-			if embRes, err := e.embedder.EmbedTexts(ctx, opts.EmbeddingKey, opts.EmbeddingBaseURL, model, courseID, []string{q}); err == nil && len(embRes.Vectors) > 0 {
+	if len(qVec) == 0 {
+		for _, target := range e.buildEmbeddingTargets(opts.EmbeddingKey, opts.EmbeddingBaseURL, model) {
+			if !e.hasCourseEmbeddings(ctx, courseID, target.Model) {
+				continue
+			}
+			if embRes, err := e.embedder.EmbedTexts(ctx, target.APIKey, target.BaseURL, target.Model, courseID, []string{q}); err == nil && len(embRes.Vectors) > 0 {
 				qVec = embRes.Vectors[0]
+				model = target.Model
+				break
 			}
 		}
 	}
@@ -171,7 +203,11 @@ func (e *Engine) HybridSearch(ctx context.Context, courseID, query string, limit
 
 	out := make([]HybridHit, 0, len(fused))
 	for _, a := range fused {
-		a.hit.RRFScore = math.Round(a.hit.RRFScore*10000) / 10000
+		score := a.hit.RRFScore
+		if isLowValueOverviewSlide(a.hit) {
+			score *= 0.38
+		}
+		a.hit.RRFScore = math.Round(score*10000) / 10000
 		out = append(out, a.hit)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -198,6 +234,34 @@ func (e *Engine) hasCourseEmbeddings(ctx context.Context, courseID, model string
 	err := e.store.DB().QueryRowContext(ctx,
 		`SELECT COUNT(1) FROM knowledge_embeddings WHERE course_id = ? AND model = ?`, courseID, model).Scan(&cnt)
 	return err == nil && cnt > 0
+}
+
+// isLowValueOverviewSlide gently demotes repeated Beamer Table-of-Contents / Overview divider slides
+// so substantive formula and derivation slides rank ahead of short outline pages in BM25/RRF search.
+func isLowValueOverviewSlide(hit HybridHit) bool {
+	if hit.Kind != "slide" {
+		return false
+	}
+	trimmed := strings.TrimSpace(hit.Snippet)
+	if trimmed == "" {
+		return false
+	}
+	firstLine := trimmed
+	if idx := strings.IndexAny(trimmed, "\r\n"); idx >= 0 {
+		firstLine = strings.TrimSpace(trimmed[:idx])
+	}
+	lowerHead := strings.ToLower(firstLine)
+	isToCHead := lowerHead == "overview" || lowerHead == "outline" || lowerHead == "agenda" ||
+		lowerHead == "contents" || lowerHead == "table of contents" ||
+		strings.HasPrefix(lowerHead, "overview ") || strings.HasPrefix(lowerHead, "outline ")
+	if !isToCHead {
+		return false
+	}
+	// If the slide somehow contains real equations, keep its full rank.
+	if strings.ContainsAny(trimmed, "=∑∫∇") {
+		return false
+	}
+	return true
 }
 
 func (e *Engine) vectorSearch(ctx context.Context, courseID, model string, qVec []float32, limit int) []vecMatch {

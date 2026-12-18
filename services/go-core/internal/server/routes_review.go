@@ -15,7 +15,6 @@ import (
 	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repair"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 type WorkerHeaderCaller interface {
@@ -135,10 +134,7 @@ func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 			CompletionTokens int64  `json:"completion_tokens"`
 		} `json:"vision_usages"`
 	}
-	headers := map[string]string{}
-	if vKey, ok := s.deps.Vault.Get(secrets.ProviderVision); ok && strings.TrimSpace(vKey) != "" {
-		headers["X-Vision-Api-Key"] = vKey
-	}
+	headers := s.ocrHeaders()
 	payload := map[string]any{
 		"file_path":       filePath,
 		"vision_base_url": os.Getenv("LECTURE_LENS_VISION_BASE_URL"),
@@ -182,7 +178,7 @@ func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 	}
 	extractedCount := 0
 	if docType == "homework" || docType == "past_exam" || docType == "study_guide" {
-		dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+		dsKey, _ := s.resolveChatKey()
 		if items, err := s.examEngine().ExtractDocumentItems(r.Context(), courseID, doc, savedPages, dsKey); err == nil {
 			extractedCount = len(items)
 		}
@@ -278,7 +274,7 @@ func (s *Server) handleRunLectureRepair(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "missing_document_id", "请先上传并选择要对齐的课件 PPT/PDF。")
 		return
 	}
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	pipe := repair.NewPipeline(s.deps.Repo, s.deps.DeepSeek)
 	res, err := pipe.RunLectureRepair(r.Context(), lecID, strings.TrimSpace(body.DocumentID), dsKey)
 	if err != nil {

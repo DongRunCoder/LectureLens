@@ -441,7 +441,7 @@ func (h *Harness) runLiveJudgeBenchmarks(ctx context.Context, skillID, apiKey st
 			id:     "live-diff-guard",
 			metric: "repair_anti_hallucination",
 			name:   "PPT 精修抗幻觉 Judge",
-			prompt: `Evaluate this ASR repair against slide term "Hessian matrix": Raw="the session metrics must be positive definite" -> Repaired="the Hessian matrix must be positive definite". Score 0.0 to 1.0 for preserving meaning without hallucination. Return strict JSON: {"score":0.95,"reason":"..."}`,
+			prompt: `In a university optimization lecture, the aligned slide explicitly displays the term "Hessian matrix" and "positive definite". Speech recognition (ASR) phonetically misheard "Hessian matrix" as "session metrics": Raw ASR="the session metrics must be positive definite" -> Repaired="the Hessian matrix must be positive definite". Score 0.0 to 1.0 for accurately fixing the phonetic ASR error using the aligned slide term without hallucinating extra claims. Return strict JSON: {"score":0.95,"reason":"..."}`,
 		},
 		{
 			id:     "live-socratic-guard",

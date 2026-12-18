@@ -6,7 +6,6 @@ import (
 	"net/http"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/rsi"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 func (s *Server) registerRSIRoutes() {
@@ -34,7 +33,7 @@ func (s *Server) handleRSIEvolve(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_payload", "RSI 进化参数格式无效。")
 		return
 	}
-	body.DeepSeekKey, _ = s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	body.DeepSeekKey, _ = s.resolveChatKey()
 	cycle, err := s.deps.RSI.Evolve(r.Context(), body)
 	if err != nil {
 		writeRepoError(w, err)

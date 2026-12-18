@@ -7,7 +7,6 @@ import (
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/agent"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/memory"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 func (s *Server) registerTutorAndMemoryRoutes() {
@@ -132,7 +131,7 @@ func (s *Server) handleSendTutorTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.SessionID = r.PathValue("sessionId")
-	body.DeepSeekKey, _ = s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	body.DeepSeekKey, _ = s.resolveChatKey()
 	body.EmbeddingKey, body.EmbeddingBaseURL, body.EmbeddingModel, _ = s.deps.Vault.ResolveEmbeddingConfig()
 	resp, err := s.deps.Tutor.SendTurn(r.Context(), body)
 	if err != nil {

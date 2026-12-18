@@ -13,7 +13,6 @@ import (
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/study"
 )
 
@@ -110,10 +109,7 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 				CompletionTokens int64  `json:"completion_tokens"`
 			} `json:"usage"`
 		}
-		headers := map[string]string{}
-		if vKey, ok := s.deps.Vault.Get(secrets.ProviderVision); ok && strings.TrimSpace(vKey) != "" {
-			headers["X-Vision-Api-Key"] = vKey
-		}
+		headers := s.ocrHeaders()
 		payload := map[string]any{
 			"image_path":      filePath,
 			"vision_base_url": os.Getenv("LECTURE_LENS_VISION_BASE_URL"),
@@ -197,7 +193,7 @@ func (s *Server) handlePreclassPrep(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_document_id", "请先上传并选择要预习的课件。")
 		return
 	}
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	res, err := s.studyAssistant().GeneratePreclassPrep(r.Context(), courseID, strings.TrimSpace(body.DocumentID), dsKey)
 	if err != nil {
 		writeRepoError(w, err)
@@ -216,7 +212,7 @@ func (s *Server) handleGroundedQA(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_question", "请输入你想检索和提问的课程问题。")
 		return
 	}
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	res, err := s.studyAssistant().AnswerGroundedQuestion(r.Context(), courseID, body.Question, dsKey)
 	if err != nil {
 		writeRepoError(w, err)
@@ -234,7 +230,7 @@ func (s *Server) handleDraftEmail(w http.ResponseWriter, r *http.Request) {
 		StudentName string `json:"student_name"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	res, err := s.studyAssistant().DraftProfessorEmail(r.Context(), courseID, body.LectureID, body.Mode, body.StudentName, dsKey)
 	if err != nil {
 		writeRepoError(w, err)

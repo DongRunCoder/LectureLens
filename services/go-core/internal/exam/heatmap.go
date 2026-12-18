@@ -298,7 +298,7 @@ func (e *Engine) AnalyzeAndSave(ctx context.Context, courseID, deepseekKey strin
 		})
 		resp, err := e.deepseek.ChatComplete(ctx, deepseekKey, llm.ChatRequest{
 			Model: "deepseek-reasoner", FeatureTag: "exam_profile_reasoner",
-			CourseID: courseID, MaxTokens: 900, JSONMode: true,
+			CourseID: courseID, MaxTokens: 2400, JSONMode: true,
 			Messages: []llm.ChatMessage{
 				{
 					Role: "system",

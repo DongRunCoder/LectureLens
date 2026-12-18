@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-
-	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 func (s *Server) registerIntelRoutes() {
@@ -32,7 +30,7 @@ func (s *Server) runCatchup(w http.ResponseWriter, r *http.Request, lectureID st
 		writeRepoError(w, err)
 		return
 	}
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	result := s.deps.DeepSeek.Catchup(r.Context(), dsKey, lec.CourseID, lec.ID, body.WindowMinutes, segments)
 	if s.deps.Hub != nil {
 		s.deps.Hub.Publish("catchup", result)
@@ -65,7 +63,7 @@ func (s *Server) handleLectureIntel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	useAI := r.URL.Query().Get("use_ai") == "true"
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	result := s.deps.DeepSeek.BuildOutlineAndRadar(r.Context(), dsKey, lec.CourseID, lec.ID, segments, useAI)
 	writeJSON(w, http.StatusOK, result)
 }

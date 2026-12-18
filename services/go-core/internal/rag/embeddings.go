@@ -38,6 +38,37 @@ type EmbedResult struct {
 	Model        string
 }
 
+type EmbeddingRouteTarget struct {
+	Provider string
+	Label    string
+	BaseURL  string
+	APIKey   string
+	Model    string
+}
+
+type EmbeddingChainResolver func() []EmbeddingRouteTarget
+
+func detectEmbedProvider(baseURL string) (string, string) {
+	low := strings.ToLower(baseURL)
+	switch {
+	case strings.Contains(low, "siliconflow"):
+		return "siliconflow", "硅基流动"
+	case strings.Contains(low, "dashscope"):
+		return "qwen", "阿里云百炼"
+	default:
+		return "embedding", "自定义 Embedding"
+	}
+}
+
+func maxEmbeddingRunesForModel(model string) int {
+	low := strings.ToLower(strings.TrimSpace(model))
+	// 512-token models (e.g. bge-large-zh-v1.5 / bge-large-en-v1.5 / bce-embedding) need shorter chunks to avoid HTTP 400/413.
+	if strings.Contains(low, "bge-large") || strings.Contains(low, "bge-base") || strings.Contains(low, "bge-small") || strings.Contains(low, "bce-embedding") {
+		return 460
+	}
+	return 1200
+}
+
 func (c *EmbeddingClient) EmbedTexts(ctx context.Context, apiKey, baseURL, model, courseID string, inputs []string) (EmbedResult, error) {
 	if strings.TrimSpace(apiKey) == "" {
 		return EmbedResult{}, fmt.Errorf("missing embedding api key")
@@ -55,6 +86,7 @@ func (c *EmbeddingClient) EmbedTexts(ctx context.Context, apiKey, baseURL, model
 	if strings.TrimSpace(model) == "" {
 		model = "text-embedding-v3"
 	}
+	provCode, provLabel := detectEmbedProvider(endpoint)
 
 	payload, _ := json.Marshal(map[string]any{
 		"model": model,
@@ -70,20 +102,25 @@ func (c *EmbeddingClient) EmbedTexts(ctx context.Context, apiKey, baseURL, model
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return EmbedResult{}, err
+		return EmbedResult{}, fmt.Errorf("%s 网络请求失败：%v", provLabel, err)
 	}
 	defer resp.Body.Close()
 	latency := time.Since(start).Milliseconds()
 
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		detail := llm.ExtractUpstreamError(errBody)
+		safeModel := llm.ScrubSecrets(model)
 		if c.repo != nil {
 			_, _ = c.repo.RecordUsage(context.Background(), repo.UsageLog{
-				Provider: "embedding", Model: model, FeatureTag: "rag_embed",
+				Provider: provCode, Model: safeModel, FeatureTag: "rag_embed",
 				CourseID: courseID, LatencyMS: latency, Status: fmt.Sprintf("http_%d", resp.StatusCode),
 			})
 		}
-		return EmbedResult{}, fmt.Errorf("embedding api failed with http %d", resp.StatusCode)
+		if detail != "" {
+			return EmbedResult{}, fmt.Errorf("%s(%s) HTTP %d: %s", provLabel, safeModel, resp.StatusCode, detail)
+		}
+		return EmbedResult{}, fmt.Errorf("%s(%s) HTTP %d", provLabel, safeModel, resp.StatusCode)
 	}
 
 	var parsed struct {
@@ -98,7 +135,7 @@ func (c *EmbeddingClient) EmbedTexts(ctx context.Context, apiKey, baseURL, model
 		} `json:"usage"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024*1024)).Decode(&parsed); err != nil {
-		return EmbedResult{}, err
+		return EmbedResult{}, fmt.Errorf("%s 响应解析失败：%v", provLabel, err)
 	}
 	vecs := make([][]float32, len(inputs))
 	for _, item := range parsed.Data {
@@ -117,7 +154,7 @@ func (c *EmbeddingClient) EmbedTexts(ctx context.Context, apiKey, baseURL, model
 	cost, currency := llm.EstimateCost(usedModel, tokens, 0, 0)
 	if c.repo != nil {
 		_, _ = c.repo.RecordUsage(context.Background(), repo.UsageLog{
-			Provider: "embedding", Model: usedModel, FeatureTag: "rag_embed",
+			Provider: provCode, Model: usedModel, FeatureTag: "rag_embed",
 			CourseID: courseID, PromptTokens: tokens, EstimatedCost: cost,
 			Currency: currency, LatencyMS: latency, Status: "ok",
 		})
@@ -179,13 +216,54 @@ type indexCandidate struct {
 }
 
 type IndexReport struct {
-	CourseID       string `json:"course_id"`
-	Model          string `json:"model"`
-	TotalItems     int    `json:"total_items"`
-	EmbeddedNew    int    `json:"embedded_new"`
-	SkippedCached  int    `json:"skipped_cached"`
-	PromptTokens   int64  `json:"prompt_tokens"`
-	DegradedReason string `json:"degraded_reason,omitempty"`
+	CourseID       string   `json:"course_id"`
+	Provider       string   `json:"provider,omitempty"`
+	Model          string   `json:"model"`
+	TotalItems     int      `json:"total_items"`
+	EmbeddedNew    int      `json:"embedded_new"`
+	SkippedCached  int      `json:"skipped_cached"`
+	PromptTokens   int64    `json:"prompt_tokens"`
+	FailoverLog    []string `json:"failover_log,omitempty"`
+	DegradedReason string   `json:"degraded_reason,omitempty"`
+}
+
+func (e *Engine) buildEmbeddingTargets(apiKey, baseURL, model string) []EmbeddingRouteTarget {
+	targets := make([]EmbeddingRouteTarget, 0, 3)
+	seen := map[string]bool{}
+	add := func(t EmbeddingRouteTarget) {
+		if strings.TrimSpace(t.APIKey) == "" {
+			return
+		}
+		b := strings.TrimRight(strings.TrimSpace(t.BaseURL), "/")
+		if b == "" {
+			b = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+		}
+		m := strings.TrimSpace(t.Model)
+		if m == "" {
+			m = "text-embedding-v3"
+		}
+		sig := strings.ToLower(b + "|" + m)
+		if seen[sig] {
+			return
+		}
+		seen[sig] = true
+		if t.Provider == "" {
+			t.Provider, t.Label = detectEmbedProvider(b)
+		}
+		t.BaseURL = b
+		t.Model = m
+		targets = append(targets, t)
+	}
+	if strings.TrimSpace(apiKey) != "" {
+		prov, lbl := detectEmbedProvider(baseURL)
+		add(EmbeddingRouteTarget{Provider: prov, Label: lbl, BaseURL: baseURL, APIKey: apiKey, Model: model})
+	}
+	if e.embedChainResolver != nil {
+		for _, t := range e.embedChainResolver() {
+			add(t)
+		}
+	}
+	return targets
 }
 
 func (e *Engine) IndexCourse(ctx context.Context, courseID, apiKey, baseURL, model string) (IndexReport, error) {
@@ -200,12 +278,37 @@ func (e *Engine) IndexCourse(ctx context.Context, courseID, apiKey, baseURL, mod
 	if len(candidates) == 0 {
 		return rep, nil
 	}
-	if strings.TrimSpace(apiKey) == "" {
-		rep.DegradedReason = "未配置云端 Embedding / Qwen Key，已保持 FTS5 + 跨语言词典/LLM 查询扩展模式。"
+	targets := e.buildEmbeddingTargets(apiKey, baseURL, model)
+	if len(targets) == 0 {
+		rep.DegradedReason = "未配置硅基流动 / 阿里云百炼 / 独立 Embedding Key，已保持 FTS5 + 跨语言词典/LLM 查询扩展模式。"
 		return rep, nil
 	}
 
-	existing := e.loadExistingHashes(ctx, courseID, model)
+	failoverLog := make([]string, 0, len(targets))
+	for _, target := range targets {
+		tryRep, ok, failErr := e.indexCourseWithTarget(ctx, courseID, candidates, target)
+		if ok {
+			tryRep.FailoverLog = failoverLog
+			return tryRep, nil
+		}
+		if failErr != nil {
+			failoverLog = append(failoverLog, llm.ScrubSecrets(fmt.Sprintf("%s(%s): %v", target.Label, target.Model, failErr)))
+		}
+	}
+
+	rep.FailoverLog = failoverLog
+	rep.DegradedReason = fmt.Sprintf("云端 Embedding 全部受阻（%s），已保留已缓存向量与 FTS5 兜底。", strings.Join(failoverLog, " → "))
+	return rep, nil
+}
+
+func (e *Engine) indexCourseWithTarget(ctx context.Context, courseID string, candidates []indexCandidate, target EmbeddingRouteTarget) (IndexReport, bool, error) {
+	rep := IndexReport{
+		CourseID:   courseID,
+		Provider:   target.Provider,
+		Model:      target.Model,
+		TotalItems: len(candidates),
+	}
+	existing := e.loadExistingHashes(ctx, courseID, target.Model)
 	pending := make([]indexCandidate, 0, len(candidates))
 	for _, c := range candidates {
 		if existing[c.SourceType+":"+c.SourceID] == c.Hash {
@@ -215,21 +318,21 @@ func (e *Engine) IndexCourse(ctx context.Context, courseID, apiKey, baseURL, mod
 		pending = append(pending, c)
 	}
 	if len(pending) == 0 {
-		return rep, nil
+		return rep, true, nil
 	}
 
 	const batchSize = 12
+	maxRunes := maxEmbeddingRunesForModel(target.Model)
 	for start := 0; start < len(pending); start += batchSize {
 		end := min(len(pending), start+batchSize)
 		batch := pending[start:end]
 		texts := make([]string, len(batch))
 		for i, c := range batch {
-			texts[i] = truncateRunes(c.Text, 1200)
+			texts[i] = truncateRunes(c.Text, maxRunes)
 		}
-		res, err := e.embedder.EmbedTexts(ctx, apiKey, baseURL, model, courseID, texts)
+		res, err := e.embedder.EmbedTexts(ctx, target.APIKey, target.BaseURL, target.Model, courseID, texts)
 		if err != nil {
-			rep.DegradedReason = fmt.Sprintf("云端 Embedding 调用受阻（%v），已保留已缓存向量与 FTS5 兜底。", err)
-			return rep, nil
+			return rep, false, err
 		}
 		rep.PromptTokens += res.PromptTokens
 		now := time.Now().UTC().Format(time.RFC3339)
@@ -239,7 +342,7 @@ func (e *Engine) IndexCourse(ctx context.Context, courseID, apiKey, baseURL, mod
 					continue
 				}
 				vecBlob := EncodeVector(res.Vectors[i])
-				id := c.SourceType + ":" + c.SourceID + ":" + model
+				id := c.SourceType + ":" + c.SourceID + ":" + target.Model
 				_, err := tx.ExecContext(ctx, `
 					INSERT INTO knowledge_embeddings
 					(id, course_id, source_type, source_id, citation, title, content_text, content_sha256, model, dimensions, vector_blob, page_no, lecture_id, timestamp_ms, created_at)
@@ -253,7 +356,7 @@ func (e *Engine) IndexCourse(ctx context.Context, courseID, apiKey, baseURL, mod
 						vector_blob = excluded.vector_blob,
 						created_at = excluded.created_at`,
 					id, courseID, c.SourceType, c.SourceID, c.Citation, c.Title,
-					truncateRunes(c.Text, 800), c.Hash, model, len(res.Vectors[i]),
+					truncateRunes(c.Text, 800), c.Hash, target.Model, len(res.Vectors[i]),
 					vecBlob, c.PageNo, c.LectureID, c.TimestampMS, now)
 				if err != nil {
 					return err
@@ -262,10 +365,10 @@ func (e *Engine) IndexCourse(ctx context.Context, courseID, apiKey, baseURL, mod
 			}
 			return nil
 		}); err != nil {
-			return rep, err
+			return rep, false, err
 		}
 	}
-	return rep, nil
+	return rep, true, nil
 }
 
 func (e *Engine) UpsertPrecomputedEmbedding(

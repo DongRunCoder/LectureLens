@@ -7,7 +7,6 @@ import (
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/exam"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 func (s *Server) registerExamRoutes() {
@@ -80,7 +79,7 @@ func (s *Server) handleExtractExamDoc(w http.ResponseWriter, r *http.Request) {
 		writeRepoError(w, err)
 		return
 	}
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	items, err := s.examEngine().ExtractDocumentItems(r.Context(), courseID, doc, pages, dsKey)
 	if err != nil {
 		writeRepoError(w, err)
@@ -92,7 +91,7 @@ func (s *Server) handleExtractExamDoc(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAnalyzeExam(w http.ResponseWriter, r *http.Request) {
 	courseID := r.PathValue("courseId")
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	report, err := s.examEngine().AnalyzeAndSave(r.Context(), courseID, dsKey)
 	if err != nil {
 		writeRepoError(w, err)
@@ -105,13 +104,16 @@ func (s *Server) handleGenerateMockExam(w http.ResponseWriter, r *http.Request) 
 	courseID := r.PathValue("courseId")
 	r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
 	var body struct {
-		Title         string `json:"title"`
-		Mode          string `json:"mode"` // weakness_sprint | full_mock
-		QuestionCount int    `json:"question_count"`
+		Title         string                  `json:"title"`
+		Mode          string                  `json:"mode"` // weakness_sprint | full_mock
+		QuestionCount int                     `json:"question_count"`
+		Format        exam.MockFormatOptions  `json:"format"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
-	view, err := s.examEngine().GenerateAdaptiveMockExam(r.Context(), courseID, body.Title, body.Mode, body.QuestionCount, dsKey)
+	dsKey, _ := s.resolveChatKey()
+	view, err := s.examEngine().GenerateAdaptiveMockExamWithOptions(
+		r.Context(), courseID, body.Title, body.Mode, body.QuestionCount, body.Format, dsKey,
+	)
 	if err != nil {
 		writeRepoError(w, err)
 		return
@@ -133,7 +135,7 @@ func (s *Server) handleSubmitMockAttempt(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_payload", "请提供有效的题目 ID 与作答反馈。")
 		return
 	}
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	attempt, evolved, err := s.examEngine().SubmitAndEvolve(
 		r.Context(), mockID, body.QuestionID, body.GradingMode, body.Outcome, body.UserAnswer, body.ErrorPattern, dsKey,
 	)
@@ -160,7 +162,7 @@ func (s *Server) handleGenerateVariant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_payload", "请提供有效的错题 ID。")
 		return
 	}
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	q, rb, err := s.examEngine().GenerateVariantDrill(r.Context(), mockID, body.QuestionID, body.ErrorPattern, dsKey)
 	if err != nil {
 		writeRepoError(w, err)

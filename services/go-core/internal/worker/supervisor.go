@@ -264,7 +264,11 @@ func (s *Supervisor) PostJSONWithHeaders(ctx context.Context, path string, paylo
 		}
 	}
 
-	longClient := &http.Client{Timeout: 90 * time.Second}
+	timeout := 90 * time.Second
+	if path == "/v1/documents/parse" {
+		timeout = 180 * time.Second
+	}
+	longClient := &http.Client{Timeout: timeout}
 	resp, err := longClient.Do(req)
 	if err != nil {
 		return &WorkerError{Status: http.StatusBadGateway, Code: "worker_unreachable", Message: "无法连接本地 Python Worker。"}

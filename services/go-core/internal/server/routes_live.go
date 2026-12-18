@@ -240,7 +240,7 @@ func (s *Server) processAudioChunk(ctx context.Context, lec repo.Lecture, chunk 
 }
 
 func (s *Server) translateAndBroadcast(ctx context.Context, lec repo.Lecture, glossary []repo.GlossaryTerm, prevSegs []repo.TranscriptSegment, segments []repo.TranscriptSegment) {
-	dsKey, ok := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, ok := s.resolveChatKey()
 	if !ok || strings.TrimSpace(dsKey) == "" {
 		return
 	}

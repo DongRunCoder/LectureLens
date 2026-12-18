@@ -113,6 +113,8 @@ def create_app(
     def parse_doc_endpoint(
         payload: ParseDocumentPayload,
         x_vision_api_key: str | None = Header(default=None),
+        x_deepseek_api_key: str | None = Header(default=None),
+        x_siliconflow_api_key: str | None = Header(default=None),
     ) -> dict[str, object]:
         try:
             return parse_document(
@@ -121,6 +123,8 @@ def create_app(
                 vision_api_key=x_vision_api_key or "",
                 vision_base_url=payload.vision_base_url,
                 vision_model=payload.vision_model,
+                deepseek_api_key=x_deepseek_api_key or "",
+                siliconflow_api_key=x_siliconflow_api_key or "",
             )
         except DocumentValidationError as exc:
             raise HTTPException(
@@ -137,6 +141,8 @@ def create_app(
     def ocr_image_endpoint(
         payload: OCRImagePayload,
         x_vision_api_key: str | None = Header(default=None),
+        x_deepseek_api_key: str | None = Header(default=None),
+        x_siliconflow_api_key: str | None = Header(default=None),
     ) -> dict[str, object]:
         from pathlib import Path
 
@@ -163,13 +169,18 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"code": "unsupported_image", "message": "仅支持 PNG / JPEG / WebP 图片。"},
             )
-        md, parse_source, usage = enhancer.enhance_image(
-            image_bytes=raw,
-            mime_type=mime,
-            vision_api_key=x_vision_api_key or "",
-            vision_base_url=payload.vision_base_url,
-            vision_model=payload.vision_model,
-        )
+        kwargs: dict[str, object] = {
+            "image_bytes": raw,
+            "mime_type": mime,
+            "vision_api_key": x_vision_api_key or "",
+            "vision_base_url": payload.vision_base_url,
+            "vision_model": payload.vision_model,
+        }
+        if x_deepseek_api_key:
+            kwargs["deepseek_api_key"] = x_deepseek_api_key
+        if x_siliconflow_api_key:
+            kwargs["siliconflow_api_key"] = x_siliconflow_api_key
+        md, parse_source, usage = enhancer.enhance_image(**kwargs)  # type: ignore[arg-type]
         return {"ocr_markdown": md, "parse_source": parse_source, "usage": usage}
 
     @app.post("/v1/sandbox/exec", dependencies=[Depends(verify_bearer)])

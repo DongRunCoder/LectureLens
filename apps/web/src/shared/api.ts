@@ -6,14 +6,19 @@ export interface SystemStatus {
   worker: { state: string; port?: number; pid?: number; capabilities?: Record<string, boolean>; last_error?: string };
   providers: {
     deepseek: boolean;
+    siliconflow?: boolean;
     vision: boolean;
     cloud_asr: boolean;
     embedding?: boolean;
     embedding_via_qwen?: boolean;
+    embedding_via_siliconflow?: boolean;
     canvas_token?: boolean;
     embedding_base_url?: string;
     embedding_model?: string;
     canvas_base_url?: string;
+    chat_chain?: string[];
+    ocr_chain?: string[];
+    embedding_chain?: string[];
   };
   recovered_lectures?: number;
   checked_at: string;
@@ -179,8 +184,26 @@ export const fetchUsageSummary = (ep: CoreEndpoint, courseId = '') =>
   request<UsageSummary>(ep, `/api/v1/usage/summary${courseId ? `?course_id=${encodeURIComponent(courseId)}` : ''}`);
 export const fetchUsageBalance = (ep: CoreEndpoint, force = false) =>
   request<UsageBalanceResponse>(ep, `/api/v1/usage/balance${force ? '?force=true' : ''}`);
-export const testProviderConnection = (ep: CoreEndpoint, provider: 'deepseek') =>
-  request<{ ok: boolean; error_message?: string }>(ep, '/api/v1/providers/test', {
+export interface ProviderTestResult {
+  ok: boolean;
+  provider?: string;
+  model?: string;
+  base_url?: string;
+  latency_ms?: number;
+  dimensions?: number;
+  detail?: string;
+  fallback_used?: boolean;
+  attempts?: string[];
+  balance?: { is_available: boolean; balance_infos: BalanceInfo[]; fetched_at: string; cached: boolean };
+  error_code?: string;
+  error_message?: string;
+}
+
+export const testProviderConnection = (
+  ep: CoreEndpoint,
+  provider: 'deepseek' | 'siliconflow' | 'qwen' | 'embedding',
+) =>
+  request<ProviderTestResult>(ep, '/api/v1/providers/test', {
     method: 'POST',
     body: JSON.stringify({ provider }),
   });

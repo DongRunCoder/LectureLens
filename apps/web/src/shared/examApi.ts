@@ -57,8 +57,17 @@ export interface MockQuestion {
   difficulty: string;
   prompt_en: string;
   prompt_zh: string;
+  options?: string[];
+  glossary_hints?: string[];
   targeted_pitfall?: string;
   source_refs: string[];
+}
+
+export interface MockFormatOptions {
+  multiple_choice?: number;
+  true_false?: number;
+  long_question?: number;
+  mixed_final?: boolean;
 }
 
 export interface MockRubric {
@@ -88,6 +97,7 @@ export interface MockExamView {
   course_id: string;
   title: string;
   mode: 'weakness_sprint' | 'full_mock';
+  generated_ai?: boolean;
   skipped_mastered_topics: string[];
   targeted_weak_topics: string[];
   questions: MockQuestion[];
@@ -129,7 +139,7 @@ export const analyzeCourseExam = (ep: CoreEndpoint, courseId: string) =>
 export const generateMockExam = (
   ep: CoreEndpoint,
   courseId: string,
-  body: { title?: string; mode: 'weakness_sprint' | 'full_mock'; question_count: number },
+  body: { title?: string; mode: 'weakness_sprint' | 'full_mock'; question_count: number; format?: MockFormatOptions },
 ) => examReq<MockExamView>(ep, `/api/v1/courses/${courseId}/exam/mock`, { method: 'POST', body: JSON.stringify(body) });
 
 export const submitMockAttempt = (

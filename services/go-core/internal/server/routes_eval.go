@@ -3,8 +3,6 @@ package server
 import (
 	"encoding/json"
 	"net/http"
-
-	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 func (s *Server) registerEvalRoutes() {
@@ -24,7 +22,7 @@ func (s *Server) handleRunEval(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_payload", "评测参数格式无效。")
 		return
 	}
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	run, err := s.deps.Eval.RunSuite(r.Context(), body.Mode, body.Label, body.SkillID, dsKey)
 	if err != nil {
 		writeRepoError(w, err)

@@ -28,6 +28,7 @@ export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
   const [docType, setDocType] = useState<'past_exam' | 'homework' | 'study_guide'>('past_exam');
   const [yearTerm, setYearTerm] = useState('2025 Fall Midterm');
   const [mode, setMode] = useState<'weakness_sprint' | 'full_mock'>('weakness_sprint');
+  const [mixedFinal, setMixedFinal] = useState(false);
   const [questionCount, setQuestionCount] = useState(4);
 
   const [busy, setBusy] = useState(false);
@@ -102,7 +103,11 @@ export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
     setError(null);
     setNotice(null);
     try {
-      const created = await generateMockExam(endpoint, courseId, { mode, question_count: questionCount });
+      const created = await generateMockExam(endpoint, courseId, {
+        mode,
+        question_count: questionCount,
+        format: mixedFinal ? { mixed_final: true } : undefined,
+      });
       setNotice(
         created.skipped_mastered_topics.length > 0
           ? `已生成「${created.title}」，自动跳过 ${created.skipped_mastered_topics.length} 个已掌握考点，主攻高频易错薄弱点。`
@@ -220,6 +225,10 @@ export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
                 <select aria-label="模拟卷出题模式" value={mode} onChange={e => setMode(e.target.value as typeof mode)}>
                   <option value="weakness_sprint">🎯 薄弱项靶向冲刺（跳过已掌握）</option>
                   <option value="full_mock">📝 全真模拟（≤10%已掌握防遗忘）</option>
+                </select>
+                <select aria-label="模拟卷题型组合" value={mixedFinal ? 'mixed' : 'adaptive'} onChange={e => setMixedFinal(e.target.value === 'mixed')}>
+                  <option value="adaptive">默认题型（按历年分布）</option>
+                  <option value="mixed">🇬🇧 全英文期末组合（选择+判断+大题）</option>
                 </select>
                 <select aria-label="模拟卷题量" value={questionCount} onChange={e => setQuestionCount(Number(e.target.value))}>
                   <option value={3}>3 题速刷</option>

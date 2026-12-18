@@ -5,7 +5,6 @@ import (
 	"net/http"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/agent"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 func (s *Server) registerVerifierRoutes() {
@@ -44,7 +43,7 @@ func (s *Server) handleVerifyQuestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.CourseID = r.PathValue("courseId")
-	body.DeepSeekKey, _ = s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	body.DeepSeekKey, _ = s.resolveChatKey()
 	rep, err := s.deps.Verifier.VerifyQuestionWithCodeAct(r.Context(), body)
 	if err != nil {
 		writeRepoError(w, err)
@@ -61,7 +60,7 @@ func (s *Server) handleVerifyStudentAnswer(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	body.CourseID = r.PathValue("courseId")
-	body.DeepSeekKey, _ = s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	body.DeepSeekKey, _ = s.resolveChatKey()
 	res, err := s.deps.Verifier.VerifyStudentQuantitativeAnswer(r.Context(), body)
 	if err != nil {
 		writeRepoError(w, err)
@@ -78,7 +77,7 @@ func (s *Server) handleDiffGuardCritic(w http.ResponseWriter, r *http.Request) {
 		writeRepoError(w, err)
 		return
 	}
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	rep, err := s.deps.Verifier.CritiqueDiffGuardRepair(r.Context(), lec.CourseID, lectureID, segmentID, dsKey)
 	if err != nil {
 		writeRepoError(w, err)

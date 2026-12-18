@@ -6,7 +6,6 @@ import (
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/agent"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/rag"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 func (s *Server) registerRAGRoutes() {
@@ -40,7 +39,7 @@ func (s *Server) handleRAGSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	embKey, embBase, embModel, _ := s.deps.Vault.ResolveEmbeddingConfig()
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	res, err := s.deps.RAG.HybridSearch(r.Context(), r.PathValue("courseId"), body.Query, body.Limit, rag.SearchOptions{
 		EmbeddingKey:     embKey,
 		EmbeddingBaseURL: embBase,
@@ -64,7 +63,7 @@ func (s *Server) handleGetCourseGraph(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBuildCourseGraph(w http.ResponseWriter, r *http.Request) {
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	g, err := s.deps.RAG.BuildCourseConceptGraph(r.Context(), r.PathValue("courseId"), dsKey)
 	if err != nil {
 		writeRepoError(w, err)
@@ -92,7 +91,7 @@ func (s *Server) handleAgentAsk(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_payload", "提问参数格式无效。")
 		return
 	}
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	embKey, embBase, embModel, _ := s.deps.Vault.ResolveEmbeddingConfig()
 	resp, err := s.deps.RAGAgent.Ask(r.Context(), agent.AskRequest{
 		CourseID:         r.PathValue("courseId"),

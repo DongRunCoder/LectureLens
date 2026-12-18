@@ -1,9 +1,34 @@
 {
   "name": "lecture-lens",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "AI-powered desktop lecture companion for international students (Electron + React + Go Core + Python Worker + DeepSeek)",
+  "description": "Local-first AI desktop lecture companion & self-evolving exam coach for international students (Electron + React 19 + Go + Python + DeepSeek + Agentic RAG + CodeAct + FSRS + Codex MCP)",
+  "homepage": "https://github.com/DongRunCoder/LectureLens#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DongRunCoder/LectureLens.git"
+  },
+  "keywords": [
+    "ai-study-assistant",
+    "international-students",
+    "lecture-transcription",
+    "bilingual-subtitles",
+    "deepseek",
+    "agentic-rag",
+    "multi-agent",
+    "codeact",
+    "mcp-server",
+    "codex",
+    "fsrs",
+    "spaced-repetition",
+    "exam-preparation",
+    "socratic-tutor",
+    "local-first",
+    "electron",
+    "golang",
+    "python"
+  ],
   "workspaces": [
     "apps/web",
     "apps/desktop"

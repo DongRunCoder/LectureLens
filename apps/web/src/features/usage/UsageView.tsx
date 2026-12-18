@@ -46,11 +46,12 @@ export function UsageView({ endpoint, bridge }: { endpoint: CoreEndpoint; bridge
 
   useEffect(() => { void loadAll(false); }, [loadAll]);
 
-  async function handleTestDeepSeek() {
-    setTestNotice('正在以 0 Token 方式探测 DeepSeek 官方连通性…');
+  async function handleTestProvider(provider: 'deepseek' | 'siliconflow' | 'embedding') {
+    const label = provider === 'deepseek' ? 'DeepSeek 官方' : provider === 'siliconflow' ? '硅基流动' : '编码模型 (Embedding)';
+    setTestNotice(`正在探测 ${label} 连通性…`);
     try {
-      const res = await testProviderConnection(endpoint, 'deepseek');
-      setTestNotice(res.ok ? 'DeepSeek 连通性正常（未消耗任何对话 Token）。' : `测试未通过：${res.error_message ?? '请检查配置'}`);
+      const res = await testProviderConnection(endpoint, provider);
+      setTestNotice(res.ok ? (res.detail ?? `${label} 连通性正常。`) : `测试未通过：${res.error_message ?? '请检查配置'}`);
       if (res.ok) await loadAll(false);
     } catch (e) {
       setTestNotice(e instanceof Error ? e.message : '连通性探测失败');
@@ -59,6 +60,7 @@ export function UsageView({ endpoint, bridge }: { endpoint: CoreEndpoint; bridge
 
   const qwenRow = summary?.by_provider.find(p => p.key === 'qwen');
   const dsRow = summary?.by_provider.find(p => p.key === 'deepseek');
+  const sfRow = summary?.by_provider.find(p => p.key === 'siliconflow');
   const monthCost = summary?.month.estimated_cost ?? 0;
   const budgetRatio = budgetUSD > 0 ? monthCost / budgetUSD : 0;
 
@@ -70,8 +72,14 @@ export function UsageView({ endpoint, bridge }: { endpoint: CoreEndpoint; bridge
           <p className="hint">透明追踪 DeepSeek 与 Qwen 的每次 Token 消耗、Prefix Cache 缓存节省与估算费用。</p>
         </div>
         <div className="topbar-actions">
-          <button type="button" className="btn secondary" onClick={() => void handleTestDeepSeek()}>
+          <button type="button" className="btn secondary" onClick={() => void handleTestProvider('deepseek')}>
             测试 DeepSeek（0 Token）
+          </button>
+          <button type="button" className="btn secondary" onClick={() => void handleTestProvider('siliconflow')}>
+            测试硅基流动
+          </button>
+          <button type="button" className="btn secondary" onClick={() => void handleTestProvider('embedding')}>
+            测试编码模型
           </button>
           <button type="button" className="btn primary" onClick={() => void loadAll(true)} disabled={loading}>
             {loading ? '刷新中…' : '刷新官方余额与账本'}
@@ -113,11 +121,14 @@ export function UsageView({ endpoint, bridge }: { endpoint: CoreEndpoint; bridge
         </article>
 
         <article className="card">
-          <h3>Qwen（阿里云百炼 / 视觉 OCR）用量</h3>
+          <h3>Qwen（阿里云百炼 / 视觉与兜底）& 硅基流动用量</h3>
           <p className="metric">
-            {qwenRow ? `${fmtTokens(qwenRow.total_tokens)} Tokens · 约 ${fmtCost(qwenRow.estimated_cost, qwenRow.currency)}` : '本机尚无调用记录'}
+            百炼：{qwenRow ? `${fmtTokens(qwenRow.total_tokens)} Tokens · 约 ${fmtCost(qwenRow.estimated_cost, qwenRow.currency)}` : '尚无记录'}
           </p>
-          <p className="hint">状态：{balance?.qwen.configured ? '已配置视觉 Key' : '未配置（扫描页将降级本地 OCR）'}</p>
+          <p className="hint">
+            硅基流动：{sfRow ? `${sfRow.requests} 次 · ${fmtTokens(sfRow.total_tokens)} Tokens · 约 ${fmtCost(sfRow.estimated_cost, sfRow.currency)}` : '本机尚无调用记录'}
+          </p>
+          <p className="hint">百炼状态：{balance?.qwen.configured ? '已配置兜底/视觉 Key' : '未配置（OCR 将降级 DeepSeek/硅基/本地）'}</p>
           <p className="hint">{balance?.qwen.notice}</p>
           {balance?.qwen.console_url ? (
             <button

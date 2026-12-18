@@ -123,3 +123,86 @@ func TestConceptGraphAndPrerequisiteRootTracing(t *testing.T) {
 		t.Fatalf("expected Eigenvalues flagged as WeakRoot, got %+v", chain.Prerequisites[0])
 	}
 }
+
+func TestBeamerOverviewDemotionAndRLBilingualExpansion(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "rl_rag.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+	r := repo.New(store)
+	ctx := context.Background()
+
+	course, _ := r.CreateCourseWithSkill(ctx, "DSC6007", "Reinforcement Learning", "2026-S1", "cs-algorithms-systems")
+	_, _, _ = r.CreateDocumentWithPages(ctx, repo.Document{
+		CourseID: course.ID, DocType: "slides", Title: "MDPs.pdf", FilePath: "mdp.pdf", SHA256: "mdp1",
+	}, []repo.DocumentPage{
+		{PageNo: 1, RawText: "Overview\n1. Markov Decision Process\n2. Bellman Optimality\n3. Value Iteration"},
+		{PageNo: 2, RawText: "Bellman Optimality Equation\nFor a Markov decision process with discount factor gamma in [0,1), v*(s) = max_a (R(s,a) + gamma * sum P(s'|s,a) v*(s')). Value Iteration applies Bellman backup iteratively."},
+	})
+
+	eng := NewEngine(store, r, nil)
+	res, err := eng.HybridSearch(ctx, course.ID, "Bellman optimality value iteration", 5, SearchOptions{})
+	if err != nil || len(res.Hits) < 2 {
+		t.Fatalf("expected >=2 hits, got err=%v res=%+v", err, res)
+	}
+	if !strings.Contains(res.Hits[0].Citation, "Slide 2") {
+		t.Fatalf("expected substantive Slide 2 to outrank Overview Slide 1, got %+v", res.Hits)
+	}
+
+	zhRes, err := eng.HybridSearch(ctx, course.ID, "马尔可夫决策过程 折扣因子", 5, SearchOptions{})
+	if err != nil || len(zhRes.Hits) == 0 || zhRes.Mode != "bilingual_fts" {
+		t.Fatalf("expected offline RL Chinese query to hit via bilingual_fts, got err=%v res=%+v", err, zhRes)
+	}
+}
+
+func TestEmbeddingFailoverSiliconFlowToDashScopeWithUpstreamError(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "embed_failover.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+	r := repo.New(store)
+	ctx := context.Background()
+
+	course, _ := r.CreateCourseWithSkill(ctx, "DSC6007", "Reinforcement Learning", "2026-S1", "cs-algorithms-systems")
+	_, _, _ = r.CreateDocumentWithPages(ctx, repo.Document{
+		CourseID: course.ID, DocType: "slides", Title: "MDPs.pdf", FilePath: "m.pdf", SHA256: "m1",
+	}, []repo.DocumentPage{
+		{PageNo: 1, RawText: "Bellman optimality equation for Markov Decision Process."},
+	})
+
+	sfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"code":20015,"message":"Input length exceeds max token limit on siliconflow"}`))
+	}))
+	defer sfSrv.Close()
+
+	dsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "text-embedding-v3",
+			"data":  []map[string]any{{"index": 0, "embedding": []float32{0.8, 0.6, 0.0}}},
+			"usage": map[string]any{"prompt_tokens": 18},
+		})
+	}))
+	defer dsSrv.Close()
+
+	eng := NewEngine(store, r, nil)
+	eng.SetEmbeddingChainResolver(func() []EmbeddingRouteTarget {
+		return []EmbeddingRouteTarget{
+			{Provider: "siliconflow", Label: "硅基流动", BaseURL: sfSrv.URL, APIKey: "sk-sf", Model: "BAAI/bge-m3"},
+			{Provider: "qwen", Label: "阿里云百炼", BaseURL: dsSrv.URL, APIKey: "sk-qwen", Model: "text-embedding-v3"},
+		}
+	})
+
+	rep, err := eng.IndexCourse(ctx, course.ID, "sk-sf", sfSrv.URL, "BAAI/bge-m3")
+	if err != nil {
+		t.Fatalf("IndexCourse failed: %v", err)
+	}
+	if rep.Provider != "qwen" || rep.Model != "text-embedding-v3" || rep.EmbeddedNew != 1 {
+		t.Fatalf("expected failover to DashScope text-embedding-v3 with 1 embedded item, got %+v", rep)
+	}
+	if len(rep.FailoverLog) != 1 || !strings.Contains(rep.FailoverLog[0], "Input length exceeds max token limit") {
+		t.Fatalf("expected SiliconFlow upstream error captured in FailoverLog, got %+v", rep.FailoverLog)
+	}
+}

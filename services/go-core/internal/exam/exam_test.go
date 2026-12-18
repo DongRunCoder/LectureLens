@@ -114,3 +114,60 @@ func TestSelfEvolvingMasterySkipsMasteredAndTargetsWeakTopics(t *testing.T) {
 		t.Fatalf("expected AI grading outcome=mastered score=92, got %+v err=%v", att, err)
 	}
 }
+
+func TestMultilineExamExtractionFiltersNoiseAndSupportsMixedFinal(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "exam_multiline.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	r := repo.New(store)
+	ctx := context.Background()
+	course, _ := r.CreateCourse(ctx, "DSC6007", "Reinforcement Learning", "2026-S1")
+	doc, pages, _ := r.CreateDocumentWithPages(ctx, repo.Document{
+		CourseID: course.ID, DocType: "past_exam", Title: "practice_set_6007.pdf", YearTerm: "2026-S1", FilePath: "p.pdf", SHA256: "ps1",
+	}, []repo.DocumentPage{
+		{
+			PageNo: 1,
+			RawText: "CITY UNIVERSITY OF HONG KONG\nQuestion 1.\nConsider the discrete-time dynamical system.\nApply the DP algorithm and compute the optimal policy.\n1. SDSC6007_1_DPintro_print.pdf",
+			Keywords: []string{"SDSC6007", "print", "Dynamic Programming"},
+		},
+		{
+			PageNo: 2,
+			RawText: "Question 2.\nConsider an undiscounted Markov decision process.\n(a) Estimate state-value functions using first-visit Monte-Carlo method.\n(b) Estimate state-value functions using every-visit Monte-Carlo method.",
+			Keywords: []string{"print", "clint", "Monte Carlo"},
+		},
+	})
+
+	eng := NewEngine(r, nil)
+	items, err := eng.ExtractDocumentItems(ctx, course.ID, doc, pages, "")
+	if err != nil {
+		t.Fatalf("extract failed: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected exactly 2 multiline questions, got %d: %+v", len(items), items)
+	}
+	if items[0].QuestionType != "calculation" || items[1].QuestionType != "calculation" {
+		t.Fatalf("expected both calculation questions, got %s & %s", items[0].QuestionType, items[1].QuestionType)
+	}
+	for _, it := range items {
+		for _, tag := range it.TopicTags {
+			if strings.EqualFold(tag, "print") || strings.EqualFold(tag, "SDSC6007") || strings.EqualFold(tag, "clint") {
+				t.Fatalf("noise tag %q leaked into exam item: %+v", tag, it)
+			}
+		}
+	}
+
+	mixed, err := eng.GenerateAdaptiveMockExamWithOptions(ctx, course.ID, "", "full_mock", 6, MockFormatOptions{MixedFinal: true}, "")
+	if err != nil || len(mixed.Questions) != 6 {
+		t.Fatalf("mixed final generation failed: err=%v len=%d", err, len(mixed.Questions))
+	}
+	typeSet := map[string]bool{}
+	for _, q := range mixed.Questions {
+		typeSet[q.QuestionType] = true
+	}
+	if !typeSet["multiple_choice"] || !typeSet["true_false"] || !typeSet["calculation"] {
+		t.Fatalf("expected multiple_choice + true_false + calculation mix, got %+v", typeSet)
+	}
+}

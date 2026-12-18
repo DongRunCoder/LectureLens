@@ -7,7 +7,14 @@ import { ReviewView } from './features/review/ReviewView';
 import { StudyHubView } from './features/study/StudyHubView';
 import { TutorGraphView } from './features/tutor/TutorGraphView';
 import { UsageView } from './features/usage/UsageView';
-import { fetchSystemStatus, listIncompleteJobs, type JobRecord, type SystemStatus } from './shared/api';
+import {
+  fetchSystemStatus,
+  listIncompleteJobs,
+  testProviderConnection,
+  type JobRecord,
+  type ProviderTestResult,
+  type SystemStatus,
+} from './shared/api';
 import { getDesktopBridge, type CoreEndpoint, type DesktopBridge, type SecretPayload } from './shared/desktop';
 import { ErrorBoundary } from './shared/ErrorBoundary';
 
@@ -25,6 +32,7 @@ export function App({ bridge = getDesktopBridge() }: { bridge?: DesktopBridge })
   const [shortcutEvent, setShortcutEvent] = useState<{ action: string; seq: number } | null>(null);
 
   const [deepseekInput, setDeepseekInput] = useState('');
+  const [siliconflowInput, setSiliconflowInput] = useState('');
   const [visionInput, setVisionInput] = useState('');
   const [asrInput, setAsrInput] = useState('');
   const [embeddingInput, setEmbeddingInput] = useState('');
@@ -33,6 +41,8 @@ export function App({ bridge = getDesktopBridge() }: { bridge?: DesktopBridge })
   const [canvasTokenInput, setCanvasTokenInput] = useState('');
   const [canvasBaseUrl, setCanvasBaseUrl] = useState('');
   const [secretNotice, setSecretNotice] = useState<string | null>(null);
+  const [testingProvider, setTestingProvider] = useState<string>('');
+  const [providerTestResult, setProviderTestResult] = useState<ProviderTestResult | null>(null);
 
   const loadBootstrap = useCallback(async () => {
     if (!bridge) {
@@ -75,8 +85,14 @@ export function App({ bridge = getDesktopBridge() }: { bridge?: DesktopBridge })
     event.preventDefault();
     if (!bridge) return;
     setSecretNotice(null);
+    const looksLikeKey = (val: string) => /^(?:sk|ds)-[A-Za-z0-9_-]{8,}$/i.test(val.trim()) || val.trim().toLowerCase().startsWith('bearer ');
+    if (looksLikeKey(embeddingBaseUrl) || looksLikeKey(embeddingModel) || looksLikeKey(canvasBaseUrl)) {
+      setSecretNotice('⚠️ 检测到 Base URL 或 Embedding Model 框中误填了 API Key（sk-...），已阻止保存！请把密钥填在上方密码框，模型栏请点一键预设或填如 BAAI/bge-m3。');
+      return;
+    }
     const payload: SecretPayload = {};
     if (deepseekInput.trim()) payload.deepseek = deepseekInput.trim();
+    if (siliconflowInput.trim()) payload.siliconflow = siliconflowInput.trim();
     if (visionInput.trim()) payload.vision = visionInput.trim();
     if (asrInput.trim()) payload.cloud_asr = asrInput.trim();
     if (embeddingInput.trim()) payload.embedding = embeddingInput.trim();
@@ -91,18 +107,43 @@ export function App({ bridge = getDesktopBridge() }: { bridge?: DesktopBridge })
     try {
       const res = await bridge.saveSecrets(payload);
       setDeepseekInput('');
+      setSiliconflowInput('');
       setVisionInput('');
       setAsrInput('');
       setEmbeddingInput('');
       setCanvasTokenInput('');
       setSecretNotice(
         res.encryptedWithOS
-          ? '密钥与端点配置已通过系统钥匙串加密保存并同步至 Go Core 内存。'
+          ? '密钥与三层容灾端点已通过系统钥匙串加密保存并同步至 Go Core 内存。'
           : '密钥与端点配置已同步至当前会话内存（当前系统不支持 OS 钥匙串持久化）。',
       );
       await loadBootstrap();
     } catch {
       setSecretNotice('保存密钥失败，请检查桌面端状态后重试。');
+    }
+  }
+
+  function applyEmbeddingPreset(baseUrl: string, model: string, label: string) {
+    setEmbeddingBaseUrl(baseUrl);
+    setEmbeddingModel(model);
+    setSecretNotice(`已填入预设「${label}」（${model}），请点击下方「加密保存并同步」生效。`);
+  }
+
+  async function handleTestProvider(provider: 'deepseek' | 'siliconflow' | 'qwen' | 'embedding') {
+    if (!endpoint) return;
+    setTestingProvider(provider);
+    setProviderTestResult(null);
+    try {
+      const res = await testProviderConnection(endpoint, provider);
+      setProviderTestResult(res);
+    } catch (err) {
+      setProviderTestResult({
+        ok: false,
+        provider,
+        error_message: err instanceof Error ? err.message : '连通性探测失败',
+      });
+    } finally {
+      setTestingProvider('');
     }
   }
 
@@ -144,7 +185,7 @@ export function App({ bridge = getDesktopBridge() }: { bridge?: DesktopBridge })
         </p>
       ) : null}
 
-      {!onboardingDismissed && status && !status.providers.deepseek && tab !== 'settings' ? (
+      {!onboardingDismissed && status && !status.providers.deepseek && !status.providers.siliconflow && !status.providers.vision && tab !== 'settings' ? (
         <section className="card onboarding-card" aria-label="首启快速配置引导">
           <div>
             <strong>👋 欢迎使用 LectureLens · 30 秒完成首启配置</strong>
@@ -229,43 +270,115 @@ export function App({ bridge = getDesktopBridge() }: { bridge?: DesktopBridge })
                 </p>
               </article>
               <article className="card">
-                <h2>已配置模型服务</h2>
+                <h2>三层自动容灾模型链路</h2>
                 <p className="metric">
-                  DeepSeek: {status?.providers.deepseek ? '✓' : '未配'} · Qwen: {status?.providers.vision ? '✓' : '未配'} · Embedding:{' '}
-                  {status?.providers.embedding ? (status.providers.embedding_via_qwen ? '✓(复用Qwen)' : '✓') : '降级FTS'} · Canvas:{' '}
-                  {status?.providers.canvas_token ? '✓' : 'Demo'}
+                  DeepSeek: {status?.providers.deepseek ? '✓' : '未配'} · 硅基流动: {status?.providers.siliconflow ? '✓' : '未配'} · 百炼: {status?.providers.vision ? '✓' : '未配'} · 编码:{' '}
+                  {status?.providers.embedding
+                    ? status.providers.embedding_via_siliconflow
+                      ? '✓(复用硅基)'
+                      : status.providers.embedding_via_qwen
+                        ? '✓(复用百炼)'
+                        : '✓'
+                    : '降级FTS'}
+                </p>
+                <p className="hint">
+                  推理：{(status?.providers.chat_chain?.length ? status.providers.chat_chain.join(' → ') : '仅离线')} ·
+                  OCR：{(status?.providers.ocr_chain?.length ? status.providers.ocr_chain.join(' → ') : '本地OCR')} ·
+                  编码：{(status?.providers.embedding_chain?.length ? status.providers.embedding_chain.join(' → ') : '本地FTS5')}
                 </p>
                 <button type="button" className="btn secondary small" onClick={() => void loadBootstrap()} disabled={loading}>刷新系统自检</button>
               </article>
             </section>
 
             <section className="card key-panel" aria-label="快速配置密钥">
-              <h2>模型、云端向量与 Canvas 密钥配置（OS 钥匙串加密托管，绝不落明文）</h2>
+              <div className="section-row">
+                <div>
+                  <h2>三级容灾密钥配置（DeepSeek 官方 → 硅基流动 → 阿里云百炼）</h2>
+                  <p className="hint">所有 API Key 均由 OS 钥匙串加密托管，绝不落明文。推理与 OCR 按「官方 → 硅基流动 → 百炼 → 离线」自动无缝容灾，编码模型按「当前主端点 → 硅基流动 → 百炼 → FTS5」自动容灾。</p>
+                </div>
+              </div>
+
+              <div className="live-controls" style={{ marginBottom: 12, flexWrap: 'wrap' }}>
+                <button type="button" className="btn secondary small" disabled={!endpoint || !!testingProvider} onClick={() => void handleTestProvider('deepseek')}>
+                  {testingProvider === 'deepseek' ? '探测中…' : '🔌 测试 DeepSeek 官方'}
+                </button>
+                <button type="button" className="btn secondary small" disabled={!endpoint || !!testingProvider} onClick={() => void handleTestProvider('siliconflow')}>
+                  {testingProvider === 'siliconflow' ? '探测中…' : '🔌 测试硅基流动'}
+                </button>
+                <button type="button" className="btn secondary small" disabled={!endpoint || !!testingProvider} onClick={() => void handleTestProvider('embedding')}>
+                  {testingProvider === 'embedding' ? '实测向量中…' : '🧭 测试编码模型 (Embedding)'}
+                </button>
+                <button type="button" className="btn secondary small" disabled={!endpoint || !!testingProvider} onClick={() => void handleTestProvider('qwen')}>
+                  {testingProvider === 'qwen' ? '探测中…' : '🔌 测试阿里云百炼兜底'}
+                </button>
+              </div>
+
+              {providerTestResult ? (
+                <p role={providerTestResult.ok ? 'status' : 'alert'} className={`banner ${providerTestResult.ok ? (providerTestResult.fallback_used ? 'warn' : 'info') : 'error'}`}>
+                  {providerTestResult.ok
+                    ? `✅ ${providerTestResult.detail ?? '连通性测试通过'}`
+                    : `❌ 测试未通过：${providerTestResult.error_message ?? '未知错误'}`}
+                  {providerTestResult.attempts && providerTestResult.attempts.length > 0
+                    ? ` ｜ 容灾记录：${providerTestResult.attempts.join(' → ')}`
+                    : ''}
+                </p>
+              ) : null}
+
               <form className="key-form" onSubmit={event => void handleSaveKeys(event)}>
                 <label>
-                  DeepSeek API Key（必填核心）
-                  <input type="password" value={deepseekInput} onChange={e => setDeepseekInput(e.target.value)} placeholder="sk-..." autoComplete="off" />
+                  Tier 1 · DeepSeek 官方 API Key（推理主力 deepseek-chat/reasoner + 官方视觉 deepseek-flash）
+                  <input type="password" value={deepseekInput} onChange={e => setDeepseekInput(e.target.value)} placeholder="sk-...（官网 api.deepseek.com）" autoComplete="off" />
                 </label>
                 <label>
-                  Qwen / 百炼视觉 Key（可选，扫描版 PDF 识别，同时自动复用于百炼云端 Embedding）
-                  <input type="password" value={visionInput} onChange={e => setVisionInput(e.target.value)} placeholder="可选，不填降级本地 OCR" autoComplete="off" />
+                  Tier 2 · 硅基流动 SiliconFlow API Key（推荐：推理 V3/R1 & DeepSeek-OCR 二级容灾 + 编码模型主力）
+                  <input type="password" value={siliconflowInput} onChange={e => setSiliconflowInput(e.target.value)} placeholder="sk-...（硅基流动 api.siliconflow.cn；此前填在下方 Embedding 栏也会自动复用）" autoComplete="off" />
+                </label>
+                <label>
+                  Tier 3 · 阿里云百炼 DashScope API Key（最终兜底：推理 deepseek-v3/r1 + 视觉 qwen-vl-plus + 编码 text-embedding-v3）
+                  <input type="password" value={visionInput} onChange={e => setVisionInput(e.target.value)} placeholder="sk-...（阿里云百炼 dashscope，可选兜底）" autoComplete="off" />
                 </label>
                 <label>
                   云端流式 ASR Key（可选，不填启用本地 Whisper 离线兜底）
                   <input type="password" value={asrInput} onChange={e => setAsrInput(e.target.value)} placeholder="Deepgram / AssemblyAI Key（可选）" autoComplete="off" />
                 </label>
+
+                <div className="live-controls" style={{ flexWrap: 'wrap' }}>
+                  <span className="hint">⚡ 编码模型一键预设：</span>
+                  <button
+                    type="button"
+                    className="btn secondary small"
+                    onClick={() => applyEmbeddingPreset('https://api.siliconflow.cn/v1', 'BAAI/bge-m3', '硅基流动 BAAI/bge-m3')}
+                  >
+                    硅基流动 BAAI/bge-m3（推荐中英双语）
+                  </button>
+                  <button
+                    type="button"
+                    className="btn secondary small"
+                    onClick={() => applyEmbeddingPreset('https://api.siliconflow.cn/v1', 'Qwen/Qwen3-Embedding-8B', '硅基流动 Qwen3-Embedding-8B')}
+                  >
+                    硅基流动 Qwen3-Embedding-8B
+                  </button>
+                  <button
+                    type="button"
+                    className="btn secondary small"
+                    onClick={() => applyEmbeddingPreset('https://dashscope.aliyuncs.com/compatible-mode/v1', 'text-embedding-v3', '阿里云百炼 text-embedding-v3')}
+                  >
+                    阿里云百炼 text-embedding-v3
+                  </button>
+                </div>
+
                 <label>
-                  独立云端 Embedding Key（可选；使用百炼时留空即可自动复用上方 Qwen Key）
-                  <input type="password" value={embeddingInput} onChange={e => setEmbeddingInput(e.target.value)} placeholder="留空复用百炼 Qwen Key 或填 OpenAI 兼容 Key" autoComplete="off" />
+                  独立云端 Embedding Key（可选；使用硅基流动或百炼时留空即可自动复用上方对应 Key）
+                  <input type="password" value={embeddingInput} onChange={e => setEmbeddingInput(e.target.value)} placeholder="留空自动复用硅基流动/百炼 Key，或填其他 OpenAI 兼容 Key" autoComplete="off" />
                 </label>
                 <div className="inline-form">
                   <label>
                     Embedding Base URL
-                    <input value={embeddingBaseUrl} onChange={e => setEmbeddingBaseUrl(e.target.value)} placeholder={status?.providers.embedding_base_url || 'https://dashscope.aliyuncs.com/compatible-mode/v1'} />
+                    <input value={embeddingBaseUrl} onChange={e => setEmbeddingBaseUrl(e.target.value)} placeholder={status?.providers.embedding_base_url || 'https://api.siliconflow.cn/v1'} />
                   </label>
                   <label>
                     Embedding Model
-                    <input value={embeddingModel} onChange={e => setEmbeddingModel(e.target.value)} placeholder={status?.providers.embedding_model || 'text-embedding-v3'} />
+                    <input value={embeddingModel} onChange={e => setEmbeddingModel(e.target.value)} placeholder={status?.providers.embedding_model || 'BAAI/bge-m3'} />
                   </label>
                 </div>
                 <div className="inline-form">

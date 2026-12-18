@@ -4,11 +4,42 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import threading
 import urllib.error
 import urllib.request
+from collections import Counter
 from typing import Any
 
+_DEGENERATE_HTML_RE = re.compile(r'^\s*(?:[;>}"\']+ *</?[a-z]{1,6}\b|<!doctype|<html\b|<script\b|<body\b)', re.IGNORECASE)
+
+
+def _is_degenerate_ocr(text: str) -> bool:
+    """Detect VLM/OCR repetition loops or malformed HTML hallucination garbage so failover can try the next tier."""
+    s = (text or "").strip()
+    if not s:
+        return True
+    if _DEGENERATE_HTML_RE.match(s):
+        return True
+    if len(s) > 6500:
+        return True
+    if len(s) >= 1200:
+        chunks = [s[i : i + 50] for i in range(0, len(s) - 50, 50)]
+        if chunks:
+            most_common_cnt = Counter(chunks).most_common(1)[0][1]
+            if most_common_cnt >= 4:
+                return True
+    words = re.findall(r"[A-Za-z0-9]+", s.lower())
+    if len(words) >= 300:
+        unique_ratio = len(set(words)) / len(words)
+        if unique_ratio < 0.22:
+            return True
+    return False
+
+DEEPSEEK_OCR_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_OCR_MODEL = "deepseek-flash"
+SILICONFLOW_OCR_BASE_URL = "https://api.siliconflow.cn/v1"
+SILICONFLOW_OCR_MODELS = ("deepseek-ai/DeepSeek-OCR", "Qwen/Qwen2.5-VL-72B-Instruct")
 DEFAULT_VISION_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DEFAULT_VISION_MODEL = "qwen-vl-plus"
 
@@ -40,6 +71,48 @@ class VisionEnhancer:
     def __init__(self) -> None:
         self._ocr = LocalRapidOCR()
 
+    def build_provider_chain(
+        self,
+        deepseek_api_key: str = "",
+        siliconflow_api_key: str = "",
+        vision_api_key: str = "",
+        vision_base_url: str = "",
+        vision_model: str = "",
+    ) -> list[tuple[str, str, str, str]]:
+        """
+        Ordered cloud OCR failover chain:
+          1. DeepSeek Official (deepseek-flash)
+          2. SiliconFlow (DeepSeek-OCR -> Qwen2.5-VL fallback)
+          3. Alibaba Cloud DashScope / custom Vision (qwen-vl-plus)
+        Returns list of (provider_code, base_url, model, api_key).
+        """
+        chain: list[tuple[str, str, str, str]] = []
+        ds_key = (deepseek_api_key or "").strip()
+        if ds_key:
+            chain.append((
+                "deepseek",
+                os.environ.get("LECTURE_LENS_DEEPSEEK_BASE_URL") or DEEPSEEK_OCR_BASE_URL,
+                os.environ.get("LECTURE_LENS_DEEPSEEK_OCR_MODEL") or DEEPSEEK_OCR_MODEL,
+                ds_key,
+            ))
+
+        sf_key = (siliconflow_api_key or "").strip()
+        if sf_key:
+            sf_base = os.environ.get("LECTURE_LENS_SILICONFLOW_BASE_URL") or SILICONFLOW_OCR_BASE_URL
+            custom_sf_model = os.environ.get("LECTURE_LENS_SILICONFLOW_OCR_MODEL")
+            sf_models = (custom_sf_model,) if custom_sf_model else SILICONFLOW_OCR_MODELS
+            for m in sf_models:
+                if m:
+                    chain.append(("siliconflow", sf_base, m, sf_key))
+
+        v_key = (vision_api_key or "").strip()
+        if v_key:
+            v_base = vision_base_url or os.environ.get("LECTURE_LENS_VISION_BASE_URL") or DEFAULT_VISION_BASE_URL
+            v_model = vision_model or os.environ.get("LECTURE_LENS_VISION_MODEL") or DEFAULT_VISION_MODEL
+            prov = "qwen" if "qwen" in v_model.lower() or "dashscope" in v_base.lower() else "vision"
+            chain.append((prov, v_base, v_model, v_key))
+        return chain
+
     def enhance_image(
         self,
         image_bytes: bytes,
@@ -47,29 +120,39 @@ class VisionEnhancer:
         vision_api_key: str = "",
         vision_base_url: str = "",
         vision_model: str = "",
+        deepseek_api_key: str = "",
+        siliconflow_api_key: str = "",
     ) -> tuple[str, str, dict[str, Any] | None]:
         """
-        Stratified image/page understanding:
-          Tier 2: Optional OpenAI-compatible Vision API (e.g., Qwen-VL) when key is provided.
-          Tier 3: Local RapidOCR fallback when installed.
-          Tier 4: Safe graceful degradation ('text_only') with zero crash.
+        Stratified image/page understanding with 4-tier failover:
+          Tier 1: DeepSeek Official Vision/OCR (deepseek-flash)
+          Tier 2: SiliconFlow OCR (DeepSeek-OCR / Qwen2.5-VL)
+          Tier 3: Alibaba Cloud DashScope Vision (qwen-vl-plus)
+          Tier 4: Local RapidOCR -> safe graceful 'text_only' degradation
         Returns (enhanced_markdown, vision_status, usage_info_or_none).
         """
-        key = (vision_api_key or "").strip()
-        if key:
+        chain = self.build_provider_chain(
+            deepseek_api_key=deepseek_api_key,
+            siliconflow_api_key=siliconflow_api_key,
+            vision_api_key=vision_api_key,
+            vision_base_url=vision_base_url,
+            vision_model=vision_model,
+        )
+        for prov_code, base_url, model, key in chain:
             try:
                 md, usage = self._call_vision_api(
                     image_bytes=image_bytes,
                     mime_type=mime_type,
                     api_key=key,
-                    base_url=vision_base_url or os.environ.get("LECTURE_LENS_VISION_BASE_URL") or DEFAULT_VISION_BASE_URL,
-                    model=vision_model or os.environ.get("LECTURE_LENS_VISION_MODEL") or DEFAULT_VISION_MODEL,
+                    base_url=base_url,
+                    model=model,
+                    provider_override=prov_code,
                 )
-                if md.strip():
+                if md.strip() and not _is_degenerate_ocr(md):
                     return md.strip(), "vision_api", usage
             except Exception:
-                # Fall through cleanly to local RapidOCR without exposing secrets or crashing.
-                pass
+                # Fail over cleanly to the next tier without leaking secrets or crashing.
+                continue
 
         if self._ocr.available():
             try:
@@ -88,9 +171,12 @@ class VisionEnhancer:
         api_key: str,
         base_url: str,
         model: str,
+        provider_override: str = "",
     ) -> tuple[str, dict[str, Any]]:
         b64 = base64.b64encode(image_bytes).decode("ascii")
-        endpoint = base_url.rstrip("/") + "/chat/completions"
+        endpoint = base_url.rstrip("/")
+        if not endpoint.endswith("/chat/completions"):
+            endpoint += "/chat/completions"
         payload = {
             "model": model,
             "temperature": 0.1,
@@ -129,8 +215,17 @@ class VisionEnhancer:
             msg = choices[0].get("message") or {}
             content = str(msg.get("content") or "")
         raw_usage = data.get("usage") or {}
+        prov = provider_override or (
+            "deepseek"
+            if "deepseek.com" in base_url.lower()
+            else "siliconflow"
+            if "siliconflow" in base_url.lower()
+            else "qwen"
+            if "qwen" in model.lower() or "dashscope" in base_url.lower()
+            else "vision"
+        )
         usage = {
-            "provider": "qwen" if "qwen" in model.lower() or "dashscope" in base_url.lower() else "vision",
+            "provider": prov,
             "model": str(data.get("model") or model),
             "prompt_tokens": int(raw_usage.get("prompt_tokens") or 0),
             "completion_tokens": int(raw_usage.get("completion_tokens") or 0),

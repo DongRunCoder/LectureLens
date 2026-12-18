@@ -80,4 +80,23 @@ func TestCrossCourseAlignmentROIRankingAndSoftTransfer(t *testing.T) {
 			t.Fatalf("soft transfer must not falsely mark sibling mastered, got %+v", sib)
 		}
 	}
+
+	// ListClusters must immediately reflect the updated live mastery without requiring a full re-analyze.
+	liveClusters, err := an.ListClusters(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListClusters after soft_sync failed: %v", err)
+	}
+	refreshedPrimary := false
+	for _, cl := range liveClusters {
+		if cl.ID == foundEigen.ID {
+			for _, m := range cl.Members {
+				if m.CourseID == cMath.ID && m.MasteryScore >= 0.80 {
+					refreshedPrimary = true
+				}
+			}
+		}
+	}
+	if !refreshedPrimary {
+		t.Fatalf("expected ListClusters to reflect live updated primary mastery immediately, got %+v", liveClusters)
+	}
 }

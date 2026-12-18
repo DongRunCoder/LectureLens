@@ -169,7 +169,7 @@ if (!app.requestSingleInstanceLock()) {
       return { saved: true, encryptedWithOS: saved.encryptedWithOS };
     });
     ipcMain.handle('shell:open-external', async (_event, rawUrl: string) => {
-      const allowed = ['https://bailian.console.aliyun.com/', 'https://platform.deepseek.com/'];
+      const allowed = ['https://bailian.console.aliyun.com/', 'https://platform.deepseek.com/', 'https://cloud.siliconflow.cn/'];
       if (typeof rawUrl !== 'string' || !allowed.some(prefix => rawUrl.startsWith(prefix))) {
         return { opened: false };
       }

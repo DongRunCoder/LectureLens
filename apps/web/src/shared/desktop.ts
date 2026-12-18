@@ -5,6 +5,7 @@ export interface CoreEndpoint {
 
 export interface SecretPayload {
   deepseek?: string;
+  siliconflow?: string;
   vision?: string;
   cloud_asr?: string;
   embedding?: string;

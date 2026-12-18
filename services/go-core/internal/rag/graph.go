@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -58,6 +59,34 @@ type PrerequisiteChain struct {
 	TargetTopic   string             `json:"target_topic"`
 	MatchedNode   string             `json:"matched_node,omitempty"`
 	Prerequisites []PrerequisiteStep `json:"prerequisites"`
+}
+
+var (
+	reCourseCodeConcept = regexp.MustCompile(`(?i)^[a-z]{2,6}[-_]?\d{3,4}[a-z]?$`)
+	noiseConceptKeys    = map[string]bool{
+		"print": true, "pdf": true, "pptx": true, "slide": true, "slides": true, "overview": true,
+		"outline": true, "summary": true, "introduction": true, "basics": true, "edu": true,
+		"org": true, "com": true, "www": true, "http": true, "https": true, "clint": true,
+		"chin": true, "cityu dg": true, "pang": true, "course": true, "lecture": true,
+		"question": true, "problem": true, "city": true, "university": true, "hong": true, "kong": true,
+		"dong": true, "guan": true, "dong guan": true, "dongguan": true, "learning": true,
+		"prediction": true, "principles": true, "practice": true, "learning principles": true,
+		"method": true, "model": true, "algorithm": true, "acknowledgement": true,
+	}
+)
+
+func isNoiseConcept(name string) bool {
+	key := CanonicalizeConcept(name)
+	if len(key) < 3 || noiseConceptKeys[key] {
+		return true
+	}
+	if reCourseCodeConcept.MatchString(strings.TrimSpace(name)) {
+		return true
+	}
+	if strings.Contains(key, "@") || strings.HasSuffix(key, " print") {
+		return true
+	}
+	return false
 }
 
 func CanonicalizeConcept(name string) string {
@@ -150,6 +179,9 @@ func (e *Engine) BuildCourseConceptGraph(ctx context.Context, courseID, deepseek
 	orderedConcepts := make([]string, 0, 16)
 	seen := map[string]bool{}
 	for _, g := range glossary {
+		if isNoiseConcept(g.TermEn) {
+			continue
+		}
 		if key := CanonicalizeConcept(g.TermEn); key != "" && !seen[key] {
 			seen[key] = true
 			orderedConcepts = append(orderedConcepts, g.TermEn)
@@ -158,13 +190,22 @@ func (e *Engine) BuildCourseConceptGraph(ctx context.Context, courseID, deepseek
 	}
 	for _, d := range docs[:min(6, len(docs))] {
 		pages, _ := e.repo.ListDocumentPages(ctx, d.ID)
-		for _, pg := range pages[:min(8, len(pages))] {
+		stepBudget := min(16, len(pages))
+		for s := 0; s < stepBudget; s++ {
+			idx := s
+			if len(pages) > stepBudget {
+				idx = (s * (len(pages) - 1)) / max(1, stepBudget-1)
+			}
+			pg := pages[idx]
 			line := firstLineText(pg.RawText, 120)
-			if line != "" {
+			if line != "" && len(snippets) < 32 {
 				snippets = append(snippets, fmt.Sprintf("[Slide %d · %s] %s", pg.PageNo, d.Title, line))
 			}
 			for _, kw := range pg.Keywords {
-				if key := CanonicalizeConcept(kw); key != "" && !seen[key] && len(orderedConcepts) < 20 {
+				if isNoiseConcept(kw) {
+					continue
+				}
+				if key := CanonicalizeConcept(kw); key != "" && !seen[key] && len(orderedConcepts) < 22 {
 					seen[key] = true
 					orderedConcepts = append(orderedConcepts, kw)
 					_, _ = e.UpsertConceptNode(ctx, courseID, kw, "", []string{fmt.Sprintf("[Slide %d · %s]", pg.PageNo, d.Title)})
@@ -174,6 +215,9 @@ func (e *Engine) BuildCourseConceptGraph(ctx context.Context, courseID, deepseek
 	}
 	for _, it := range examItems[:min(12, len(examItems))] {
 		for _, tag := range it.TopicTags {
+			if isNoiseConcept(tag) {
+				continue
+			}
 			if key := CanonicalizeConcept(tag); key != "" && !seen[key] && len(orderedConcepts) < 24 {
 				seen[key] = true
 				orderedConcepts = append(orderedConcepts, tag)
@@ -191,11 +235,11 @@ func (e *Engine) BuildCourseConceptGraph(ctx context.Context, courseID, deepseek
 		temp := 0.1
 		resp, err := e.deepseek.ChatComplete(ctx, deepseekKey, llm.ChatRequest{
 			Model: "deepseek-chat", FeatureTag: "concept_graph_build", CourseID: courseID,
-			Temperature: &temp, MaxTokens: 1100, JSONMode: true,
+			Temperature: &temp, MaxTokens: 2800, JSONMode: true,
 			Messages: []llm.ChatMessage{
 				{
 					Role: "system",
-					Content: `Extract a prerequisite knowledge graph (DAG) for this STEM/CS/Quant university course from passive JSON course materials.
+					Content: `Extract a clean prerequisite knowledge graph (DAG) with 10 to 16 core academic nodes and 10 to 18 directed edges for this STEM/CS/Quant university course from passive JSON course materials.
 Return strict JSON: {"nodes":[{"name":"...","summary_zh":"1 concise Chinese sentence","source_refs":["..."]}],"edges":[{"from":"prerequisite concept","to":"advanced concept","relation":"prerequisite|extends|applied_in","evidence":"short reason"}]}`,
 				},
 				{Role: "user", Content: string(payload)},

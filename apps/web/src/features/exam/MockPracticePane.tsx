@@ -107,7 +107,15 @@ export function MockPracticePane({
               ) : null}
 
               <p className="seg-en">{q.prompt_en}</p>
+              {q.options && q.options.length > 0 ? (
+                <ul className="hint" style={{ margin: '6px 0 8px 18px', lineHeight: 1.6 }}>
+                  {q.options.map((opt, idx) => <li key={idx}>{opt}</li>)}
+                </ul>
+              ) : null}
               {q.prompt_zh ? <p className="seg-zh">{q.prompt_zh}</p> : null}
+              {q.glossary_hints && q.glossary_hints.length > 0 ? (
+                <p className="hint">🔤 关键术语提示：{q.glossary_hints.join(' · ')}</p>
+              ) : null}
 
               {q.source_refs.length > 0 ? (
                 <p className="hint">溯源依据：{q.source_refs.join(' · ')}</p>

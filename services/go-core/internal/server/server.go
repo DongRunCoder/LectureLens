@@ -81,6 +81,24 @@ func New(deps Dependencies) *Server {
 	if deps.Vault == nil {
 		deps.Vault = secrets.NewVault()
 	}
+	if deps.DeepSeek != nil && deps.Vault != nil {
+		baseDS := deps.DeepSeek.BaseURL()
+		vault := deps.Vault
+		deps.DeepSeek.SetChainResolver(func(reqModel string) []llm.ChatRouteTarget {
+			raw := vault.ResolveChatChain(reqModel)
+			out := make([]llm.ChatRouteTarget, 0, len(raw))
+			for _, t := range raw {
+				u := t.BaseURL
+				if t.Provider == "deepseek" && baseDS != "" {
+					u = baseDS
+				}
+				out = append(out, llm.ChatRouteTarget{
+					Provider: t.Provider, Label: t.Label, BaseURL: u, APIKey: t.APIKey, Model: t.Model,
+				})
+			}
+			return out
+		})
+	}
 	if deps.Skills == nil {
 		if reg, err := skills.NewRegistry(deps.DataDir); err == nil {
 			deps.Skills = reg
@@ -91,6 +109,19 @@ func New(deps Dependencies) *Server {
 	}
 	if deps.RAG == nil && deps.Store != nil {
 		deps.RAG = rag.NewEngine(deps.Store, deps.Repo, deps.DeepSeek)
+	}
+	if deps.RAG != nil && deps.Vault != nil {
+		vault := deps.Vault
+		deps.RAG.SetEmbeddingChainResolver(func() []rag.EmbeddingRouteTarget {
+			raw := vault.ResolveEmbeddingChain()
+			out := make([]rag.EmbeddingRouteTarget, 0, len(raw))
+			for _, t := range raw {
+				out = append(out, rag.EmbeddingRouteTarget{
+					Provider: t.Provider, Label: t.Label, BaseURL: t.BaseURL, APIKey: t.APIKey, Model: t.Model,
+				})
+			}
+			return out
+		})
 	}
 	if deps.Sandbox == nil && deps.Worker != nil {
 		deps.Sandbox = agent.NewWorkerSandbox(deps.Worker)
@@ -235,10 +266,35 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) resolveChatKey() (string, bool) {
+	if s.deps.Vault == nil {
+		return "", false
+	}
+	return s.deps.Vault.ResolveChatKey()
+}
+
+func (s *Server) ocrHeaders() map[string]string {
+	headers := map[string]string{}
+	if s.deps.Vault == nil {
+		return headers
+	}
+	if dsKey, ok := s.deps.Vault.Get(secrets.ProviderDeepSeek); ok && strings.TrimSpace(dsKey) != "" {
+		headers["X-DeepSeek-Api-Key"] = dsKey
+	}
+	if sfKey, ok := s.deps.Vault.ResolveSiliconFlowKey(); ok && strings.TrimSpace(sfKey) != "" {
+		headers["X-SiliconFlow-Api-Key"] = sfKey
+	}
+	if vKey, ok := s.deps.Vault.Get(secrets.ProviderVision); ok && strings.TrimSpace(vKey) != "" {
+		headers["X-Vision-Api-Key"] = vKey
+	}
+	return headers
+}
+
 func (s *Server) handleSecretsSync(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 	var payload struct {
 		DeepSeek         *string `json:"deepseek"`
+		SiliconFlow      *string `json:"siliconflow"`
 		Vision           *string `json:"vision"`
 		CloudASR         *string `json:"cloud_asr"`
 		Embedding        *string `json:"embedding"`
@@ -253,6 +309,9 @@ func (s *Server) handleSecretsSync(w http.ResponseWriter, r *http.Request) {
 	}
 	if payload.DeepSeek != nil {
 		s.deps.Vault.Set(secrets.ProviderDeepSeek, *payload.DeepSeek)
+	}
+	if payload.SiliconFlow != nil {
+		s.deps.Vault.Set(secrets.ProviderSiliconFlow, *payload.SiliconFlow)
 	}
 	if payload.Vision != nil {
 		s.deps.Vault.Set(secrets.ProviderVision, *payload.Vision)
@@ -271,6 +330,9 @@ func (s *Server) handleSecretsSync(w http.ResponseWriter, r *http.Request) {
 		baseURL, model := st.EmbeddingBaseURL, st.EmbeddingModel
 		if payload.EmbeddingBaseURL != nil {
 			baseURL = *payload.EmbeddingBaseURL
+			if payload.EmbeddingModel == nil {
+				model = ""
+			}
 		}
 		if payload.EmbeddingModel != nil {
 			model = *payload.EmbeddingModel

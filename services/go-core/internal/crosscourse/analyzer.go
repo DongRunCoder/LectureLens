@@ -104,24 +104,24 @@ type canonicalFamily struct {
 // Built-in L1 STEM/CS/Quant canonical concept families bridging notation & terminology across courses.
 var stemConceptFamilies = []canonicalFamily{
 	{
-		name:      "Eigenvalues, Hessian & Covariance Spectrum",
-		essenceZh: "对称矩阵的特征值与正定性决定了二次型曲率（优化凹凸性）、主成分方差方向（PCA）以及资产协方差矩阵的风险主轴。",
-		keywords:  []string{"eigenvalue", "eigenvector", "spectral", "hessian", "positive definite", "psd", "pca", "principal component", "covariance matrix", "特征值", "海森矩阵", "协方差矩阵"},
+		name:      "Eigenvalues, PCA, SVD & Covariance Spectrum",
+		essenceZh: "对称矩阵的特征值与奇异值分解（SVD）决定了二次型曲率（优化凹凸性）、主成分降维方向（PCA）以及资产协方差矩阵的风险主轴。",
+		keywords:  []string{"eigenvalue", "eigenvector", "spectral", "hessian", "positive definite", "psd", "pca", "principal component", "svd", "singular value", "dimensional reduction", "dimensionality reduction", "covariance matrix", "特征值", "海森矩阵", "协方差矩阵", "主成分", "奇异值"},
 	},
 	{
 		name:      "Dynamic Programming & Backward Induction",
-		essenceZh: "最优子结构 + 贝尔曼递推：CS 中是状态表自底向上求最优解，定量金融中则是二叉树期权定价的逆向无套利折现（Backward Induction）。",
-		keywords:  []string{"dynamic programming", "bellman", "optimal substructure", "backward induction", "binomial tree", "memoization", "knapsack", "动态规划", "贝尔曼", "二叉树"},
+		essenceZh: "最优子结构 + 贝尔曼递推：CS/强化学习中是状态价值与 Bellman 最优方程递推，定量金融中则是二叉树期权定价的逆向无套利折现（Backward Induction）。",
+		keywords:  []string{"dynamic programming", "bellman", "optimal substructure", "backward induction", "binomial tree", "memoization", "knapsack", "finite-horizon dp", "动态规划", "贝尔曼", "二叉树"},
 	},
 	{
-		name:      "Constrained Optimization, Lagrange & KKT",
-		essenceZh: "在约束条件下求解极值：微积分/优化的拉格朗日乘子与 KKT 条件，对应机器学习 SVM/正则化以及金融投资组合有效前沿求解。",
-		keywords:  []string{"lagrange", "kkt", "convex optimization", "gradient descent", "efficient frontier", "markowitz", "constrained optimization", "拉格朗日", "凸优化", "有效前沿"},
+		name:      "Constrained Optimization, Lagrange, KKT & SVM",
+		essenceZh: "在约束条件下求解极值：优化的拉格朗日乘子与 KKT 互补松弛条件，直接支撑机器学习 SVM 最大间隔对偶、强化学习策略优化以及金融投资组合有效前沿。",
+		keywords:  []string{"lagrange", "kkt", "convex optimization", "gradient descent", "policy gradient", "svm", "support vector", "soft-margin", "hard-margin", "max-margin", "efficient frontier", "markowitz", "constrained optimization", "stochastic optimal control", "拉格朗日", "凸优化", "支持向量机", "有效前沿"},
 	},
 	{
-		name:      "Bayes Rule, Conditional Expectation & Risk-Neutral Measure",
-		essenceZh: "利用新信息更新条件概率与期望：统计中的贝叶斯后验与条件期望，在随机过程与衍生品定价中演化为鞅（Martingale）与风险中性测度。",
-		keywords:  []string{"bayes", "posterior", "likelihood", "conditional expectation", "martingale", "risk-neutral", "no-arbitrage", "贝叶斯", "条件期望", "风险中性", "无套利"},
+		name:      "Bayes Rule, Parameter Estimation (MLE/MAP) & Conditional Expectation",
+		essenceZh: "利用数据与先验更新条件概率与期望：机器学习中的 Bayes 规则、MLE/MAP/BPE 参数估计与条件期望，在强化学习（MDP 期望回报）与定量金融（鞅与风险中性测度）中一脉相承。",
+		keywords:  []string{"bayes", "bayesian", "posterior", "likelihood", "mle", "map", "maximum likelihood", "inverse gamma", "conditional expectation", "conditional probability", "martingale", "risk-neutral", "no-arbitrage", "expected return", "贝叶斯", "似然", "后验", "条件期望", "风险中性", "无套利"},
 	},
 	{
 		name:      "Normal Limit Theory, Brownian Motion & Black-Scholes",
@@ -129,19 +129,19 @@ var stemConceptFamilies = []canonicalFamily{
 		keywords:  []string{"central limit theorem", "clt", "normal distribution", "brownian", "ito", "black-scholes", "delta hedging", "option pricing", "中心极限定理", "期权定价"},
 	},
 	{
-		name:      "OLS Projection, Endogeneity & Regularization",
-		essenceZh: "最小二乘本质是列空间正交投影 (X'X)^-1 X'y；线性代数满秩条件对应计量经济的无多重共线性，而方差偏差权衡对应岭回归/稳健标准误。",
-		keywords:  []string{"ols", "least squares", "regression", "orthogonal projection", "heteroskedasticity", "endogeneity", "instrumental variable", "ridge", "lasso", "最小二乘", "异方差", "内生性"},
+		name:      "Linear Function Approximation, Least-Squares & Regularization",
+		essenceZh: "最小二乘与线性特征逼近本质均为列空间投影与经验风险最小化：机器学习的 Ridge/MAP 正则化线性回归、计量经济 OLS 回归与强化学习的线性价值函数逼近共享同一线性代数求解底座。",
+		keywords:  []string{"ols", "least squares", "least-squares", "regression", "function approximation", "linear value function", "feature representation", "orthogonal projection", "heteroskedasticity", "endogeneity", "instrumental variable", "ridge", "lasso", "regularization", "regularisation", "empirical risk", "最小二乘", "线性回归", "函数逼近", "正则化", "岭回归", "异方差", "内生性"},
 	},
 	{
 		name:      "Matrix Factorization, SVD & Rank",
-		essenceZh: "矩阵秩、行列式与奇异值分解（SVD）是求解线性方程组、低秩压缩、数值稳定性与伪逆计算的核心底座。",
-		keywords:  []string{"svd", "singular value", "determinant", "matrix inverse", "rank", "lu decomposition", "奇异值", "行列式", "矩阵求逆"},
+		essenceZh: "矩阵秩、行列式与低秩矩阵分解是求解线性方程组、数值稳定性与伪逆计算的核心底座。",
+		keywords:  []string{"determinant", "matrix inverse", "rank", "lu decomposition", "linear algebra", "行列式", "矩阵求逆"},
 	},
 	{
 		name:      "Graph Shortest Paths & Markov Transitions",
-		essenceZh: "带权图松弛（Dijkstra / Bellman-Ford）与状态转移矩阵（Markov Chain）共享图结构与迭代收敛分析范式。",
-		keywords:  []string{"dijkstra", "bellman-ford", "shortest path", "priority queue", "markov", "graph", "最短路径", "马尔可夫"},
+		essenceZh: "带权图松弛（Dijkstra / Bellman-Ford / Label Correcting）与状态转移矩阵（Markov Chain / MDP）共享图结构与迭代收敛分析范式。",
+		keywords:  []string{"dijkstra", "bellman-ford", "shortest path", "label correcting", "priority queue", "markov", "graph", "最短路径", "马尔可夫"},
 	},
 	{
 		name:      "Asymptotic Complexity & Recurrence Analysis",
@@ -153,6 +153,14 @@ var stemConceptFamilies = []canonicalFamily{
 		essenceZh: "货币时间价值与无套利现金流复制：将未来确定或风险中性现金流按无风险利率/WACC 折现至现值。",
 		keywords:  []string{"npv", "irr", "dcf", "wacc", "present value", "put-call parity", "净现值", "平价"},
 	},
+}
+
+var genericCrossCourseNoise = map[string]bool{
+	"learning": true, "prediction": true, "method": true, "methods": true, "model": true,
+	"models": true, "algorithm": true, "algorithms": true, "principles": true, "practice": true,
+	"learning principles": true, "dong guan": true, "dongguan": true, "overview": true,
+	"introduction": true, "summary": true, "basics": true, "course": true, "lecture": true,
+	"objective function": true, "data": true, "analysis": true, "theory": true,
 }
 
 type harvestedConcept struct {
@@ -494,7 +502,7 @@ func (a *Analyzer) harvestConcepts(ctx context.Context, courses []repo.Course) [
 		seen := map[string]bool{}
 		push := func(name, nodeID, summary string, refs []string) {
 			key := rag.CanonicalizeConcept(name)
-			if key == "" || seen[key] {
+			if key == "" || len(key) < 3 || genericCrossCourseNoise[key] || seen[key] {
 				return
 			}
 			seen[key] = true
@@ -563,7 +571,7 @@ func (a *Analyzer) enrichTopClustersWithLLM(ctx context.Context, ar *trace.Activ
 	temp := 0.2
 	resp, err := a.deepseek.ChatComplete(ctx, apiKey, llm.ChatRequest{
 		Model: "deepseek-chat", FeatureTag: "cross_course_bridge",
-		Temperature: &temp, MaxTokens: 900, JSONMode: true,
+		Temperature: &temp, MaxTokens: 1600, JSONMode: true,
 		Messages: []llm.ChatMessage{
 			{
 				Role: "system",
@@ -664,6 +672,22 @@ func (a *Analyzer) ListClusters(ctx context.Context, limit int) ([]SharedCluster
 	}
 	defer rows.Close()
 	out := make([]SharedCluster, 0)
+	masteryCache := map[string]map[string]repo.TopicMastery{}
+	getLiveMastery := func(courseID, localName string) (repo.TopicMastery, bool) {
+		byTopic, loaded := masteryCache[courseID]
+		if !loaded {
+			byTopic = map[string]repo.TopicMastery{}
+			if rowsM, err := a.repo.ListTopicMastery(ctx, courseID); err == nil {
+				for _, rm := range rowsM {
+					byTopic[strings.ToLower(strings.TrimSpace(rm.Topic))] = rm
+				}
+			}
+			masteryCache[courseID] = byTopic
+		}
+		m, ok := byTopic[strings.ToLower(strings.TrimSpace(localName))]
+		return m, ok
+	}
+
 	for rows.Next() {
 		var cl SharedCluster
 		var trFlag int
@@ -680,6 +704,23 @@ func (a *Analyzer) ListClusters(ctx context.Context, limit int) ([]SharedCluster
 			cl.NotationMap = []NotationItem{}
 		}
 		cl.Members = a.loadClusterMembers(ctx, cl.ID)
+		hasMastered, hasUnmastered := false, false
+		for i := range cl.Members {
+			if live, ok := getLiveMastery(cl.Members[i].CourseID, cl.Members[i].LocalName); ok {
+				cl.Members[i].MasteryScore = math.Round(live.MasteryScore*100) / 100
+				cl.Members[i].MasteryStatus = live.Status
+				cl.Members[i].DueForReview = live.DueForReview
+				cl.Members[i].Retrievability = live.Retrievability
+			}
+			if cl.Members[i].MasteryStatus == "mastered" && !cl.Members[i].DueForReview {
+				hasMastered = true
+			} else {
+				hasUnmastered = true
+			}
+		}
+		if len(cl.Members) >= 2 {
+			cl.TransferReady = hasMastered && hasUnmastered
+		}
 		out = append(out, cl)
 	}
 	return out, rows.Err()

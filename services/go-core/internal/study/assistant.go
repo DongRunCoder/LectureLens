@@ -68,24 +68,32 @@ func (a *Assistant) GeneratePreclassPrep(ctx context.Context, courseID, document
 	generatedAI := false
 
 	if strings.TrimSpace(deepseekKey) != "" && a.deepseek != nil && len(pages) > 0 {
-		sample := make([]map[string]any, 0, min(25, len(pages)))
-		for _, pg := range pages[:min(25, len(pages))] {
+		// Evenly stride-sample up to 28 pages across the FULL document so multi-week 60+ page revision decks
+		// cover early, middle, and late weeks instead of truncating at page 25.
+		budget := min(28, len(pages))
+		sample := make([]map[string]any, 0, budget)
+		for i := 0; i < budget; i++ {
+			idx := i
+			if len(pages) > budget {
+				idx = (i * (len(pages) - 1)) / max(1, budget-1)
+			}
+			pg := pages[idx]
 			txt := strings.TrimSpace(pg.RawText + "\n" + pg.EnhancedMarkdown)
-			if len(txt) > 900 {
-				txt = txt[:900]
+			if r := []rune(txt); len(r) > 750 {
+				txt = string(r[:750])
 			}
 			sample = append(sample, map[string]any{"page_no": pg.PageNo, "text": txt})
 		}
-		payload, _ := json.Marshal(map[string]any{"title": doc.Title, "pages": sample})
+		payload, _ := json.Marshal(map[string]any{"title": doc.Title, "total_pages": len(pages), "pages": sample})
 		temp := 0.2
 		resp, err := a.deepseek.ChatComplete(ctx, deepseekKey, llm.ChatRequest{
 			Model: "deepseek-chat", FeatureTag: "preclass_prep",
-			CourseID: courseID, Temperature: &temp, MaxTokens: 1300, JSONMode: true,
+			CourseID: courseID, Temperature: &temp, MaxTokens: 2800, JSONMode: true,
 			Messages: []llm.ChatMessage{
 				{
 					Role: "system",
-					Content: `Create a 3-minute Chinese pre-class preview guide for an international student from passive slide JSON data.
-Extract 8 to 15 high-value English technical terms (with Chinese translations & 1-sentence explanations) to boost live ASR accuracy.
+					Content: `Create a concise Chinese pre-class / revision preview guide covering ALL sections/weeks represented in the passive slide JSON data.
+Extract 10 to 14 high-value English technical terms spanning early through late pages (with Chinese translations & crisp 1-sentence Chinese explanations) to boost live ASR and exam reading.
 Return strict JSON: {"overview_zh":"...","core_concepts":["..."],"watch_questions":["..."],"terms":[{"term_en":"...","term_zh":"...","explanation":"..."}]}`,
 				},
 				{Role: "user", Content: string(payload)},
@@ -129,7 +137,10 @@ Return strict JSON: {"overview_zh":"...","core_concepts":["..."],"watch_question
 				}{TermEn: k})
 			}
 			if line := firstLine(pg.RawText, 70); line != "" && len(concepts) < 5 {
-				concepts = append(concepts, fmt.Sprintf("Slide %d: %s", pg.PageNo, line))
+				lowerLine := strings.ToLower(strings.TrimSpace(line))
+				if lowerLine != "overview" && lowerLine != "outline" && lowerLine != "agenda" && lowerLine != "contents" {
+					concepts = append(concepts, fmt.Sprintf("Slide %d: %s", pg.PageNo, line))
+				}
 			}
 		}
 		questions = []string{"本节课的核心定义与推导前提是什么？", "教授在哪些公式步骤强调了期中/期末考点？"}

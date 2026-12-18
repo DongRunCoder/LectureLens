@@ -165,7 +165,7 @@ func (v *VerifierAgent) draftVerificationScript(ctx context.Context, ar *trace.A
 	temp := 0.1
 	resp, err := v.deepseek.ChatComplete(ctx, apiKey, llm.ChatRequest{
 		Model: "deepseek-chat", FeatureTag: "codeact_draft", CourseID: courseID,
-		Temperature: &temp, MaxTokens: 500, JSONMode: true,
+		Temperature: &temp, MaxTokens: 1600, JSONMode: true,
 		Messages: []llm.ChatMessage{
 			{
 				Role: "system",
@@ -211,7 +211,7 @@ func (v *VerifierAgent) refineFromSandboxFailure(
 	})
 	resp, err := v.deepseek.ChatComplete(ctx, apiKey, llm.ChatRequest{
 		Model: "deepseek-chat", FeatureTag: "codeact_refine", CourseID: courseID,
-		Temperature: &temp, MaxTokens: 700, JSONMode: true,
+		Temperature: &temp, MaxTokens: 2000, JSONMode: true,
 		Messages: []llm.ChatMessage{
 			{
 				Role: "system",

@@ -5,7 +5,6 @@ import (
 	"net/http"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/crosscourse"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 func (s *Server) registerCrossCourseRoutes() {
@@ -20,7 +19,7 @@ func (s *Server) handleCrossCourseAnalyze(w http.ResponseWriter, r *http.Request
 		CourseIDs []string `json:"course_ids"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	dsKey, _ := s.deps.Vault.Get(secrets.ProviderDeepSeek)
+	dsKey, _ := s.resolveChatKey()
 	embKey, embBase, embModel, _ := s.deps.Vault.ResolveEmbeddingConfig()
 
 	rep, err := s.deps.CrossCourse.Analyze(r.Context(), crosscourse.AnalyzeOptions{

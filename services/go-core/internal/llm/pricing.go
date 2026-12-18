@@ -56,6 +56,24 @@ var defaultRates = map[string]ModelRate{
 		OutputPer1M:         0,
 		Currency:            "USD",
 	},
+	"baai/bge-m3": {
+		InputCacheHitPer1M:  0.01,
+		InputCacheMissPer1M: 0.01,
+		OutputPer1M:         0,
+		Currency:            "USD",
+	},
+	"deepseek-flash": {
+		InputCacheHitPer1M:  0.07,
+		InputCacheMissPer1M: 0.27,
+		OutputPer1M:         0.80,
+		Currency:            "USD",
+	},
+	"deepseek-ai/deepseek-ocr": {
+		InputCacheHitPer1M:  0.10,
+		InputCacheMissPer1M: 0.10,
+		OutputPer1M:         0.30,
+		Currency:            "USD",
+	},
 }
 
 func EstimateCost(model string, promptTokens, cacheHitTokens, completionTokens int64) (float64, string) {
@@ -63,16 +81,18 @@ func EstimateCost(model string, promptTokens, cacheHitTokens, completionTokens i
 	rate, ok := defaultRates[key]
 	if !ok {
 		switch {
-		case strings.HasPrefix(key, "deepseek-reasoner"):
+		case strings.Contains(key, "reasoner") || strings.Contains(key, "deepseek-r1"):
 			rate = defaultRates["deepseek-reasoner"]
-		case strings.HasPrefix(key, "deepseek"):
+		case strings.Contains(key, "deepseek-ocr"):
+			rate = defaultRates["deepseek-ai/deepseek-ocr"]
+		case strings.Contains(key, "deepseek"):
 			rate = defaultRates["deepseek-chat"]
-		case strings.HasPrefix(key, "qwen") && strings.Contains(key, "max"):
-			rate = defaultRates["qwen-vl-max"]
-		case strings.HasPrefix(key, "qwen"):
-			rate = defaultRates["qwen-vl-plus"]
-		case strings.Contains(key, "embedding"):
+		case strings.Contains(key, "bge") || strings.Contains(key, "embedding"):
 			rate = defaultRates["text-embedding-v3"]
+		case strings.Contains(key, "qwen") && strings.Contains(key, "max"):
+			rate = defaultRates["qwen-vl-max"]
+		case strings.Contains(key, "qwen"):
+			rate = defaultRates["qwen-vl-plus"]
 		default:
 			rate = defaultRates["deepseek-chat"]
 		}
