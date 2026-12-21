@@ -123,7 +123,7 @@ describe('Phase 3 Study Hub (Pre-class Prep, FTS5 QA, Email Draft, Cheat Sheet)'
         return new Response(JSON.stringify({ snapshots: [{ id: 'snap-a', lecture_id: 'a', timestamp_ms: 12000, parse_source: 'saved_only' }] }));
       }
       if (path === '/api/v1/lectures/a/snapshots/snap-a/image') {
-        return new Response(new Blob(['fixture-image'], { type: 'image/png' }));
+        return new Response(new Uint8Array([137, 80, 78, 71]), { headers: { 'content-type': 'image/png' } });
       }
       return new Response(JSON.stringify({ snapshots: [] }));
     });

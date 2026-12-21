@@ -19,7 +19,7 @@ describe('sentence replay', () => {
   });
 
   it.each(['live', 'review'])('seeks from the actual file start in the %s view', async view => {
-    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new Blob(['audio']), {
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new Uint8Array([82, 73, 70, 70]), {
       headers: { 'X-Audio-Start-Ms': '13600', 'content-type': 'audio/wav' },
     }));
     const revoke = vi.fn();
@@ -48,7 +48,7 @@ describe('sentence replay', () => {
   });
 
   it('reports missing original timing instead of playing an arbitrary position', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new Blob(['audio'])));
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new Uint8Array([82, 73, 70, 70])));
     const createObjectURL = vi.fn(() => 'blob:isolated-recording');
     vi.stubGlobal('URL', class extends URL { static createObjectURL = createObjectURL; });
     render(<ReviewTranscriptPane endpoint={endpoint} lectureId="lecture" segments={[segment]} selectedPageId="" onMutated={vi.fn()} />);
