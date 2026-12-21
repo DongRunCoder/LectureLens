@@ -1,0 +1,44 @@
+package secrets
+
+import (
+	"net/http"
+	"testing"
+)
+
+func TestPACAndDirectRespectHostAndBypassLoopback(t *testing.T) {
+	v := NewVault()
+	const origin = "https://api.deepgram.com/v1/listen"
+	custom := "socks5://127.0.0.1:7080"
+	direct := "direct"
+	v.Apply(Patch{SystemProxies: map[string]string{"api.deepgram.com": custom, "api.deepseek.com": ""}})
+	assertProxy := func(target, want string) {
+		t.Helper()
+		r, _ := http.NewRequest("GET", target, nil)
+		u, err := v.Proxy(r)
+		if err != nil || want == "" && u != nil || want != "" && (u == nil || u.String() != want) {
+			t.Fatalf("got %v %v", u, err)
+		}
+	}
+	assertProxy(origin, custom)
+	assertProxy("https://api.deepseek.com", "")
+	v.Apply(Patch{ProxyMode: &direct, ProxyURL: &custom})
+	assertProxy(origin, "")
+	mode := "custom"
+	v.Apply(Patch{ProxyMode: &mode})
+	assertProxy(origin, custom)
+	assertProxy("http://127.0.0.1:11434/api/chat", "")
+}
+
+func TestCustomRouteDoesNotForwardPreviousHostKey(t *testing.T) {
+	v := NewVault()
+	first, second := "https://one.example/v1", "https://two.example/v1"
+	key, model := "fixture-key", "chat"
+	v.Apply(Patch{CustomLLMBaseURL: &first, CustomLLMAPIKey: &key, CustomLLMModel: &model})
+	if len(v.ResolveChatChain("")) != 1 {
+		t.Fatal("not configured")
+	}
+	v.Apply(Patch{CustomLLMBaseURL: &second})
+	if len(v.ResolveChatChain("")) != 0 {
+		t.Fatal("stale custom key transferred to a new destination")
+	}
+}

@@ -25,15 +25,30 @@ func (s *Server) runCatchup(w http.ResponseWriter, r *http.Request, lectureID st
 	if body.WindowMinutes <= 0 {
 		body.WindowMinutes = 3
 	}
-	segments, err := s.deps.Repo.ListTranscriptSegments(r.Context(), lec.ID)
+	segments, err := s.deps.Repo.ListEvidenceSegments(r.Context(), lec.ID)
 	if err != nil {
 		writeRepoError(w, err)
 		return
 	}
-	dsKey, _ := s.resolveChatKey()
+	dsKey, guard := s.deps.Vault.CaptureChatCredential()
 	result := s.deps.DeepSeek.Catchup(r.Context(), dsKey, lec.CourseID, lec.ID, body.WindowMinutes, segments)
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish("catchup", result)
+	if r.Context().Err() != nil {
+		return
+	}
+	publish := func() error {
+		if s.deps.Hub != nil {
+			s.deps.Hub.Publish("catchup", result)
+		}
+		return nil
+	}
+	if guard != nil {
+		err = guard(publish)
+	} else {
+		err = publish()
+	}
+	if err != nil {
+		writeError(w, 409, "credential_changed", "翻译配置已更改")
+		return
 	}
 	writeJSON(w, http.StatusOK, result)
 }
@@ -57,7 +72,7 @@ func (s *Server) handleLectureIntel(w http.ResponseWriter, r *http.Request) {
 		writeRepoError(w, err)
 		return
 	}
-	segments, err := s.deps.Repo.ListTranscriptSegments(r.Context(), lec.ID)
+	segments, err := s.deps.Repo.ListEvidenceSegments(r.Context(), lec.ID)
 	if err != nil {
 		writeRepoError(w, err)
 		return

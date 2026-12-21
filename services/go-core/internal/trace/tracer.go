@@ -21,6 +21,7 @@ var (
 )
 
 type Run struct {
+	CacheHitRatio  float64 `json:"cache_hit_ratio"`
 	ID             string  `json:"id"`
 	AgentType      string  `json:"agent_type"`
 	CourseID       string  `json:"course_id"`
@@ -52,12 +53,29 @@ type Span struct {
 }
 
 type RunDetail struct {
+	Calls []Call `json:"calls"`
 	Run   Run    `json:"run"`
 	Spans []Span `json:"spans"`
 }
 
 type Tracer struct {
-	store *db.Store
+	store  *db.Store
+	redact func(string) string
+}
+
+func (t *Tracer) SetRedactor(fn func(string) string) { t.redact = fn }
+func (t *Tracer) clean(s string) string {
+	if t != nil && t.redact != nil {
+		return t.redact(s)
+	}
+	return s
+}
+func (ar *ActiveRun) RecordAnswer(ctx context.Context, question, answer string, labels []string) {
+	if ar == nil {
+		return
+	}
+	span := ar.StartSpan("answer", "final_answer", "", nil)
+	span.End(ctx, "ok", map[string]any{"question": ar.tracer.clean(question), "answer": ar.tracer.clean(answer), "citations": labels}, 0)
 }
 
 func NewTracer(store *db.Store) *Tracer {
@@ -85,7 +103,7 @@ func (t *Tracer) StartRun(ctx context.Context, agentType, courseID, skillID, inp
 		AgentType:    strings.TrimSpace(agentType),
 		CourseID:     strings.TrimSpace(courseID),
 		SkillID:      strings.TrimSpace(skillID),
-		InputSummary: truncateSanitized(inputSummary, 400),
+		InputSummary: truncateSanitized(t.clean(inputSummary), 400),
 		Status:       "running",
 		CreatedAt:    now.Format(time.RFC3339),
 	}
@@ -163,7 +181,11 @@ func (as *ActiveSpan) End(ctx context.Context, status string, output any, tokens
 		status = "ok"
 	}
 	as.span.Status = status
-	as.span.OutputJSON = marshalSanitized(output, 6144)
+	limit := 6144
+	if as.span.SpanType == "answer" {
+		limit = 64 << 10
+	}
+	as.span.OutputJSON = marshalSanitized(output, limit)
 	as.span.Tokens = tokens
 	as.span.LatencyMS = time.Since(as.startedAt).Milliseconds()
 	if as.parent.tracer != nil && as.parent.tracer.store != nil {
@@ -189,7 +211,7 @@ func (ar *ActiveRun) Finish(ctx context.Context, status, outputSummary string) R
 	}
 	ar.mu.Lock()
 	ar.run.Status = status
-	ar.run.OutputSummary = truncateSanitized(outputSummary, 500)
+	ar.run.OutputSummary = truncateSanitized(ar.tracer.clean(outputSummary), 500)
 	ar.run.LatencyMS = time.Since(ar.startedAt).Milliseconds()
 	snap := ar.run
 	ar.mu.Unlock()
@@ -215,8 +237,10 @@ func (t *Tracer) ListRuns(ctx context.Context, courseID, agentType string, limit
 	}
 	query := `
 		SELECT id, agent_type, course_id, skill_id, input_summary, output_summary,
-		       status, total_steps, total_tokens, cache_hit_tokens, estimated_cost, latency_ms, created_at
-		FROM agent_runs WHERE 1=1`
+		       status, total_steps, total_tokens, cache_hit_tokens, estimated_cost, latency_ms, created_at,
+ COALESCE((SELECT SUM(cache_hit_ratio*prompt_tokens)/NULLIF(SUM(prompt_tokens),0)
+ FROM agent_traces WHERE run_id=agent_runs.id),0)
+ FROM agent_runs WHERE 1=1`
 	args := make([]any, 0, 3)
 	if strings.TrimSpace(courseID) != "" {
 		query += ` AND course_id = ?`
@@ -239,7 +263,7 @@ func (t *Tracer) ListRuns(ctx context.Context, courseID, agentType string, limit
 		var r Run
 		if err := rows.Scan(
 			&r.ID, &r.AgentType, &r.CourseID, &r.SkillID, &r.InputSummary, &r.OutputSummary,
-			&r.Status, &r.TotalSteps, &r.TotalTokens, &r.CacheHitTokens, &r.EstimatedCost, &r.LatencyMS, &r.CreatedAt,
+			&r.Status, &r.TotalSteps, &r.TotalTokens, &r.CacheHitTokens, &r.EstimatedCost, &r.LatencyMS, &r.CreatedAt, &r.CacheHitRatio,
 		); err != nil {
 			return nil, err
 		}
@@ -252,10 +276,12 @@ func (t *Tracer) GetRunDetail(ctx context.Context, runID string) (RunDetail, err
 	var r Run
 	err := t.store.DB().QueryRowContext(ctx, `
 		SELECT id, agent_type, course_id, skill_id, input_summary, output_summary,
-		       status, total_steps, total_tokens, cache_hit_tokens, estimated_cost, latency_ms, created_at
-		FROM agent_runs WHERE id = ?`, runID).Scan(
+		       status, total_steps, total_tokens, cache_hit_tokens, estimated_cost, latency_ms, created_at,
+ COALESCE((SELECT SUM(cache_hit_ratio*prompt_tokens)/NULLIF(SUM(prompt_tokens),0)
+ FROM agent_traces WHERE run_id=agent_runs.id),0)
+ FROM agent_runs WHERE id = ?`, runID).Scan(
 		&r.ID, &r.AgentType, &r.CourseID, &r.SkillID, &r.InputSummary, &r.OutputSummary,
-		&r.Status, &r.TotalSteps, &r.TotalTokens, &r.CacheHitTokens, &r.EstimatedCost, &r.LatencyMS, &r.CreatedAt,
+		&r.Status, &r.TotalSteps, &r.TotalTokens, &r.CacheHitTokens, &r.EstimatedCost, &r.LatencyMS, &r.CreatedAt, &r.CacheHitRatio,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RunDetail{}, ErrRunNotFound
@@ -282,7 +308,11 @@ func (t *Tracer) GetRunDetail(ctx context.Context, runID string) (RunDetail, err
 		}
 		spans = append(spans, sp)
 	}
-	return RunDetail{Run: r, Spans: spans}, rows.Err()
+	if err := rows.Err(); err != nil {
+		return RunDetail{}, err
+	}
+	calls, err := t.calls(ctx, runID)
+	return RunDetail{Run: r, Spans: spans, Calls: calls}, err
 }
 
 func marshalSanitized(v any, maxBytes int) string {
@@ -295,7 +325,7 @@ func marshalSanitized(v any, maxBytes int) string {
 	}
 	s := reSecretToken.ReplaceAllString(string(b), "[REDACTED]")
 	if len(s) > maxBytes {
-		return s[:maxBytes] + `..."`
+		return `{"omitted":true}`
 	}
 	return s
 }

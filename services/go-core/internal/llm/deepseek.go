@@ -16,7 +16,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dongruncoder/lecture-lens/go-core/internal/contexteng"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/trace"
 )
 
 const DefaultDeepSeekBaseURL = "https://api.deepseek.com"
@@ -43,55 +46,38 @@ type DeepSeekBalance struct {
 	Cached    bool          `json:"cached"`
 }
 
-type ToolFunctionDef struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	Parameters  map[string]any `json:"parameters"`
-}
-
-type ToolDef struct {
-	Type     string          `json:"type"`
-	Function ToolFunctionDef `json:"function"`
-}
-
-type ToolCallFunction struct {
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
-}
-
-type ToolCall struct {
-	ID       string           `json:"id"`
-	Type     string           `json:"type"`
-	Function ToolCallFunction `json:"function"`
-}
-
-type ChatMessage struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	Name       string     `json:"name,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-}
+type ToolFunctionDef = contexteng.ToolFunctionDef
+type ToolDef = contexteng.ToolDef
+type ToolCallFunction = contexteng.ToolCallFunction
+type ToolCall = contexteng.ToolCall
+type ChatMessage = contexteng.Message
 
 type ChatRequest struct {
-	Model       string
-	FeatureTag  string
-	CourseID    string
-	LectureID   string
-	Messages    []ChatMessage
-	Tools       []ToolDef
-	ToolChoice  any
-	MaxTokens   int
-	Temperature *float64
-	JSONMode    bool
+	APIKey          string `json:"-"`
+	emit            DeltaHandler
+	Model           string
+	FeatureTag      string
+	CourseID        string
+	LectureID       string
+	Messages        []ChatMessage
+	LocalMessages   []ChatMessage // optional plain-text fallback for strict structured tasks
+	Tools           []ToolDef
+	ToolChoice      any
+	MaxTokens       int
+	Temperature     *float64
+	JSONMode        bool
+	SingleAttempt   bool         // for bounded experiments that cannot spend on retries or fallback
+	CheckCredential func() error // recheck credentials and inputs before each upstream attempt
 }
 
 type ChatRouteTarget struct {
 	Provider string
 	Label    string
 	BaseURL  string
-	APIKey   string
+	APIKey   string `json:"-"`
+	NumCtx   int
 	Model    string
+	Thinking bool
 }
 
 type ChatChainResolver func(requestedModel string) []ChatRouteTarget
@@ -124,6 +110,7 @@ type DeepSeekClient struct {
 	repo          *repo.Repository
 	cacheTTL      time.Duration
 	chainResolver ChatChainResolver
+	breaker       *Breaker
 
 	mu    sync.Mutex
 	cache *cachedBalance
@@ -139,6 +126,17 @@ func (c *DeepSeekClient) BaseURL() string {
 	return c.baseURL
 }
 
+// WithUsageRepository keeps the transport and live provider routing but directs
+// usage records to the caller's repository, such as an isolated evaluation.
+func (c *DeepSeekClient) WithUsageRepository(r *repo.Repository) *DeepSeekClient {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return &DeepSeekClient{
+		baseURL: c.baseURL, httpClient: c.httpClient, repo: r, cacheTTL: c.cacheTTL,
+		chainResolver: c.chainResolver, breaker: c.breaker,
+	}
+}
+
 func NewDeepSeekClient(baseURL string, r *repo.Repository) *DeepSeekClient {
 	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if u == "" {
@@ -146,9 +144,9 @@ func NewDeepSeekClient(baseURL string, r *repo.Repository) *DeepSeekClient {
 	}
 	return &DeepSeekClient{
 		baseURL:    u,
-		httpClient: &http.Client{Timeout: 120 * time.Second},
-		repo:       r,
-		cacheTTL:   5 * time.Minute,
+		httpClient: &http.Client{Timeout: 120 * time.Second, CheckRedirect: noRedirect}, breaker: &Breaker{},
+		repo:     r,
+		cacheTTL: 5 * time.Minute,
 	}
 }
 
@@ -227,8 +225,8 @@ func classifyHTTPStatus(providerLabel string, code int, detail string) *Provider
 	switch {
 	case code == http.StatusUnauthorized || code == http.StatusForbidden:
 		return &ProviderError{Code: "invalid_api_key", Message: providerLabel + " API Key 无效或权限不足" + suffix, Status: code}
-	case code == http.StatusPaymentRequired:
-		return &ProviderError{Code: "insufficient_balance", Message: providerLabel + " 账户余额不足，请充值后再试" + suffix, Status: code}
+	case code == http.StatusPaymentRequired || code == http.StatusBadRequest && strings.HasPrefix(detail, "[Arrearage] "):
+		return &ProviderError{Code: "insufficient_balance", Message: providerLabel + " 账户余额不足，请检查账户账单" + suffix, Status: http.StatusPaymentRequired}
 	case code == http.StatusTooManyRequests:
 		return &ProviderError{Code: "rate_limited", Message: providerLabel + " 请求过于频繁（429）" + suffix, Status: code}
 	case code >= 500:
@@ -272,7 +270,7 @@ func (c *DeepSeekClient) FetchBalance(ctx context.Context, apiKey string, force 
 
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return DeepSeekBalance{}, classifyHTTPStatus("DeepSeek 官方", resp.StatusCode, ExtractUpstreamError(errBody))
+		return DeepSeekBalance{}, classifyHTTPStatus("DeepSeek 官方", resp.StatusCode, ExtractUpstreamError(bytes.ReplaceAll(errBody, []byte(apiKey), []byte("***"))))
 	}
 
 	var raw struct {
@@ -304,33 +302,29 @@ func (c *DeepSeekClient) resolveTargets(apiKey, reqModel string) []ChatRouteTarg
 	resolver := c.chainResolver
 	c.mu.Unlock()
 
-	targets := make([]ChatRouteTarget, 0, 3)
 	if resolver != nil {
-		targets = append(targets, resolver(reqModel)...)
+		// The mounted Core owns credentials; callers can hold an older key snapshot.
+		return resolver(reqModel)
 	}
-	trimmedKey := strings.TrimSpace(apiKey)
-	if trimmedKey != "" {
-		found := false
-		for _, t := range targets {
-			if t.APIKey == trimmedKey {
-				found = true
-				break
-			}
-		}
-		if !found {
-			targets = append([]ChatRouteTarget{{
-				Provider: "deepseek",
-				Label:    "DeepSeek 官方",
-				BaseURL:  c.baseURL,
-				APIKey:   trimmedKey,
-				Model:    reqModel,
-			}}, targets...)
-		}
+	if trimmedKey := strings.TrimSpace(apiKey); trimmedKey != "" {
+		return []ChatRouteTarget{{Provider: "deepseek", Label: "DeepSeek 官方", BaseURL: c.baseURL, APIKey: trimmedKey, Model: reqModel}}
 	}
-	return targets
+	return nil
 }
 
 func (c *DeepSeekClient) ChatComplete(ctx context.Context, apiKey string, in ChatRequest) (ChatResponse, error) {
+	if binding, ok := ctx.Value(streamKey{}).(streamBinding); ok && binding.feature == in.FeatureTag && !in.SingleAttempt {
+		in.APIKey = apiKey
+		return c.ChatStream(ctx, in, binding.emit)
+	}
+	return c.chat(ctx, apiKey, in)
+}
+
+func (c *DeepSeekClient) chat(ctx context.Context, apiKey string, in ChatRequest) (ChatResponse, error) {
+	emitted := false
+	if emit := in.emit; emit != nil {
+		in.emit = func(d Delta) error { emitted = true; return emit(d) }
+	}
 	reqModel := strings.TrimSpace(in.Model)
 	if reqModel == "" {
 		reqModel = "deepseek-chat"
@@ -343,32 +337,68 @@ func (c *DeepSeekClient) ChatComplete(ctx context.Context, apiKey string, in Cha
 	failoverLog := make([]string, 0, len(targets))
 	var lastErr error
 	for idx, target := range targets {
-		isLast := idx == len(targets)-1
-		res, err := c.chatCompleteSingle(ctx, target, in, isLast)
+		if ctx.Err() != nil {
+			return ChatResponse{}, ctx.Err()
+		}
+		finish := c.breaker.Begin(target.route(reqModel), target.APIKey)
+		if finish == nil {
+			lastErr = &ProviderError{Code: "circuit_open", Message: target.Label + " 正在冷却", Status: 503}
+			continue
+		}
+		res, err := c.chatCompleteSingle(ctx, target, in, reqModel, idx+1 < len(targets))
+		var pe *ProviderError
+		switch {
+		case ctx.Err() != nil:
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				finish(504)
+			} else {
+				finish(0)
+			}
+			return ChatResponse{}, ctx.Err()
+		case errors.Is(err, context.DeadlineExceeded):
+			finish(504)
+		case err == nil:
+			finish(200)
+		case errors.As(err, &pe) && pe.Code != "credential_changed" && pe.Code != "local_simple_mode":
+			finish(pe.Status)
+		default:
+			finish(0)
+		}
 		if err == nil {
 			res.FailoverLog = failoverLog
 			return res, nil
 		}
+		if errors.As(err, &pe) && (pe.Code == "credential_changed" || pe.Code == "local_simple_mode") {
+			return ChatResponse{}, err
+		}
+		if errors.Is(err, secrets.ErrChatCredentialsChanged) || errors.Is(err, secrets.ErrEmbeddingCredentialsChanged) || errors.Is(err, repo.ErrResultInputsChanged) {
+			return ChatResponse{}, err
+		}
 		lastErr = err
 		failoverLog = append(failoverLog, fmt.Sprintf("%s(%s): %s", target.Label, target.Model, err.Error()))
-		if ctx.Err() != nil {
+		if emitted || in.SingleAttempt || ctx.Err() != nil {
 			break
 		}
 	}
 	if len(failoverLog) > 1 {
 		return ChatResponse{}, &ProviderError{
 			Code:    "all_providers_failed",
-			Message: "三级推理链路均失败：" + strings.Join(failoverLog, " → "),
+			Message: "推理链路均失败：" + strings.Join(failoverLog, " → "),
 			Status:  http.StatusBadGateway,
 		}
 	}
 	return ChatResponse{}, lastErr
 }
 
-func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRouteTarget, in ChatRequest, isLastTier bool) (ChatResponse, error) {
+func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRouteTarget, in ChatRequest, requestedModel string, hasFallback bool) (result ChatResponse, failure error) {
 	model := strings.TrimSpace(target.Model)
 	if model == "" {
 		model = "deepseek-chat"
+	}
+	if target.local() && len(in.LocalMessages) > 0 {
+		in.Messages, in.Tools, in.JSONMode = in.LocalMessages, nil, false
+	} else if target.local() && (len(in.Tools) > 0 || in.FeatureTag == "ppt_repair") {
+		return ChatResponse{}, &ProviderError{Code: "local_simple_mode", Message: "本地简化模式仅使用单步回答与规则纠偏。", Status: 400}
 	}
 	lowerModel := strings.ToLower(model)
 	isReasoner := strings.Contains(lowerModel, "reasoner") || strings.Contains(lowerModel, "deepseek-r1")
@@ -378,19 +408,61 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 		"messages": in.Messages,
 		"stream":   false,
 	}
+	if target.Provider == "deepseek" && target.BaseURL == DefaultDeepSeekBaseURL {
+		// Preserve legacy route names for v19 callers and translate only on the official wire.
+		switch model {
+		case "deepseek-chat":
+			model = "deepseek-flash"
+		case "deepseek-reasoner":
+			model = "deepseek-v4-pro"
+		}
+		payload["model"] = model
+		if model == "deepseek-flash" || model == "deepseek-v4-pro" {
+			isReasoner = requestedModel == "deepseek-reasoner"
+			mode := "disabled"
+			if isReasoner {
+				mode = "enabled"
+			}
+			payload["thinking"] = map[string]string{"type": mode}
+		}
+	}
+	isSiliconFlowFlash := target.Provider == "siliconflow" && model == secrets.DefaultSiliconFlowChatModel
+	if isSiliconFlowFlash {
+		isReasoner = target.Thinking
+		payload["enable_thinking"] = isReasoner
+	} else if target.Provider == "qwen" && model == secrets.DefaultDashScopeChatModel {
+		requested := strings.ToLower(requestedModel)
+		isReasoner = len(in.Tools) == 0 && (strings.Contains(requested, "reasoner") || strings.Contains(requested, "r1"))
+		payload["enable_thinking"] = isReasoner
+	}
+	maxTok := in.MaxTokens
 	if in.MaxTokens > 0 {
-		maxTok := in.MaxTokens
 		// DeepSeek Reasoner / R1 counts chain-of-thought reasoning_tokens inside max_tokens;
 		// ensure sufficient headroom so CoT thinking never truncates structured JSON responses.
-		if isReasoner && maxTok < 6144 {
+		if isReasoner && !isSiliconFlowFlash && maxTok < 6144 && !in.SingleAttempt {
 			maxTok = min(16384, max(6144, maxTok*3))
 		}
 		payload["max_tokens"] = maxTok
 	}
+	msgs, defs, budget, compileErr := contexteng.Compile(in.FeatureTag, in.Messages, in.Tools, maxTok, target.NumCtx)
+	if compileErr != nil {
+		return ChatResponse{}, compileErr
+	}
+	in.Messages, in.Tools = msgs, defs
+	payload["messages"] = msgs
+	if c.repo != nil || trace.Bound(ctx) {
+		defer func() {
+			route := trace.ProviderRoute{Provider: target.Provider, Model: ScrubSecrets(model), Success: failure == nil}
+			if target.APIKey != "" && strings.Contains(model, target.APIKey) {
+				route.Model = "[redacted]"
+			}
+			c.repo.ContextTracer().Record(ctx, in.FeatureTag, in.CourseID, budget, route, result.PromptTokens, result.CacheHitTokens)
+		}()
+	}
 	if in.Temperature != nil && !isReasoner {
 		payload["temperature"] = *in.Temperature
 	}
-	// Some OpenAI-compatible gateways reject response_format=json_object on DeepSeek-R1; keep it for non-R1 chat models.
+	// Keep JSON mode off on third-party reasoning routes that may reject it.
 	if in.JSONMode && len(in.Tools) == 0 && !(isReasoner && target.Provider != "deepseek") {
 		payload["response_format"] = map[string]string{"type": "json_object"}
 	}
@@ -402,6 +474,25 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 			payload["tool_choice"] = "auto"
 		}
 	}
+	if target.Provider == "ollama" {
+		options := map[string]any{"num_ctx": target.NumCtx}
+		if in.MaxTokens > 0 {
+			options["num_predict"] = in.MaxTokens
+		}
+		if in.Temperature != nil {
+			options["temperature"] = *in.Temperature
+		}
+		payload = map[string]any{"model": model, "stream": false, "think": false, "messages": in.Messages, "options": options}
+		if in.JSONMode {
+			payload["format"] = "json"
+		}
+	}
+	if in.emit != nil {
+		payload["stream"] = true
+		if target.Provider != "ollama" {
+			payload["stream_options"] = map[string]bool{"include_usage": true}
+		}
+	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return ChatResponse{}, err
@@ -411,71 +502,84 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 	if endpoint == "" {
 		endpoint = c.baseURL
 	}
-	if !strings.HasSuffix(endpoint, "/chat/completions") {
+	if target.Provider == "ollama" {
+		endpoint += "/api/chat"
+	} else if !strings.HasSuffix(endpoint, "/chat/completions") {
 		endpoint += "/chat/completions"
 	}
 
-	maxAttempts := 2
-	if isLastTier {
-		maxAttempts = 3
-	}
-	// Third-party non-streaming DeepSeek-R1 endpoints (e.g. SiliconFlow R1) can stall >120s under load;
-	// bound each tier attempt so failover can degrade quickly to fast DeepSeek-V3 / next tier.
 	attemptTimeout := 115 * time.Second
-	if isReasoner && target.Provider != "deepseek" {
-		attemptTimeout = 45 * time.Second
-		maxAttempts = 1
+	if hasFallback {
+		attemptTimeout = 15 * time.Second
+	}
+	if in.SingleAttempt {
+		attemptTimeout = 30 * time.Second
+	}
+	if in.FeatureTag == "live_translate" {
+		attemptTimeout = 8 * time.Second
+		if hasFallback {
+			attemptTimeout = 1500 * time.Millisecond
+		}
 	}
 
 	start := time.Now()
-	var resp *http.Response
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		reqCtx, cancelAttempt := context.WithTimeout(ctx, attemptTimeout)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-		if err != nil {
-			cancelAttempt()
+
+	if in.CheckCredential != nil {
+		if err := in.CheckCredential(); err != nil {
 			return ChatResponse{}, err
 		}
+	}
+	if !c.targetConfigured(target, requestedModel) {
+		return ChatResponse{}, &ProviderError{Code: "credential_changed", Message: "服务商密钥已撤销或更新。", Status: http.StatusBadRequest}
+	}
+	reqCtx, cancelAttempt := context.WithTimeout(ctx, attemptTimeout)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		cancelAttempt()
+		return ChatResponse{}, &ProviderError{Code: "invalid_route", Message: "模型地址无效。", Status: 400}
+	}
+	if !target.local() {
 		req.Header.Set("Authorization", "Bearer "+target.APIKey)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err = c.httpClient.Do(req)
-		if err != nil {
-			cancelAttempt()
-			var netErr net.Error
-			isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
-			if !isTimeout && attempt < maxAttempts-1 && ctx.Err() == nil {
-				time.Sleep(time.Duration(attempt+1) * 300 * time.Millisecond)
-				continue
-			}
-			errCode := "network_error"
-			if isTimeout {
-				errCode = "timeout"
-			}
-			if c.repo != nil {
-				_, _ = c.repo.RecordUsage(context.Background(), repo.UsageLog{
-					Provider: target.Provider, Model: model, FeatureTag: in.FeatureTag,
-					CourseID: in.CourseID, LectureID: in.LectureID,
-					LatencyMS: time.Since(start).Milliseconds(), Status: errCode,
-				})
-			}
-			return ChatResponse{}, &ProviderError{Code: errCode, Message: fmt.Sprintf("连接 %s 接口失败（%v）", target.Label, err), Status: http.StatusBadGateway}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if in.emit != nil {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	resp, err := c.send(req, target)
+	if err != nil {
+		cancelAttempt()
+		var netErr net.Error
+		isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+		errCode := "network_error"
+		if isTimeout {
+			errCode = "timeout"
 		}
-		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt < maxAttempts-1 {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			cancelAttempt()
-			time.Sleep(time.Duration(attempt+1) * 400 * time.Millisecond)
-			continue
+		if c.repo != nil {
+			_, _ = c.repo.RecordUsage(context.Background(), repo.UsageLog{
+				Provider: target.Provider, Model: model, FeatureTag: in.FeatureTag,
+				CourseID: in.CourseID, LectureID: in.LectureID,
+				LatencyMS: time.Since(start).Milliseconds(), Status: errCode,
+			})
 		}
-		defer cancelAttempt()
-		break
+		return ChatResponse{}, &ProviderError{Code: errCode, Message: "连接 " + target.Label + " 接口失败", Status: http.StatusBadGateway}
+	}
+	defer cancelAttempt()
+	if in.CheckCredential != nil {
+		if err := in.CheckCredential(); err != nil {
+			resp.Body.Close()
+			return ChatResponse{}, err
+		}
+	}
+	if !c.targetConfigured(target, requestedModel) {
+		resp.Body.Close()
+		return ChatResponse{}, &ProviderError{Code: "credential_changed", Message: "服务商密钥已撤销或更新。", Status: 400}
 	}
 	defer resp.Body.Close()
 	latency := time.Since(start).Milliseconds()
 
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		perr := classifyHTTPStatus(target.Label, resp.StatusCode, ExtractUpstreamError(errBody))
+		perr := classifyHTTPStatus(target.Label, resp.StatusCode, ExtractUpstreamError(bytes.ReplaceAll(errBody, []byte(target.APIKey), []byte("***"))))
 		if c.repo != nil {
 			_, _ = c.repo.RecordUsage(context.Background(), repo.UsageLog{
 				Provider: target.Provider, Model: model, FeatureTag: in.FeatureTag,
@@ -485,35 +589,52 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 		return ChatResponse{}, perr
 	}
 
-	var parsed struct {
-		Model   string `json:"model"`
-		Choices []struct {
-			FinishReason string `json:"finish_reason"`
-			Message      struct {
-				Content          string     `json:"content"`
-				ReasoningContent string     `json:"reasoning_content"`
-				ToolCalls        []ToolCall `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens            int64 `json:"prompt_tokens"`
-			PromptCacheHitTokens    int64 `json:"prompt_cache_hit_tokens"`
-			CompletionTokens        int64 `json:"completion_tokens"`
-			CompletionTokensDetails struct {
-				ReasoningTokens int64 `json:"reasoning_tokens"`
-			} `json:"completion_tokens_details"`
-		} `json:"usage"`
+	var parsed completion
+	if in.emit != nil && (target.Provider == "ollama" || !strings.Contains(resp.Header.Get("Content-Type"), "application/json")) {
+		parsed, err = readStream(reqCtx, resp.Body, target.Provider == "ollama", in.emit)
+		if err != nil {
+			return ChatResponse{}, err
+		}
+	} else if target.Provider == "ollama" {
+		var data nativeResponse
+		err = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&data)
+		if err == nil && data.Done && data.Error == "" {
+			parsed.Choices = make([]completionChoice, 1)
+			parsed.Choices[0].Message.Content = data.Message.Content
+			parsed.Choices[0].Message.ReasoningContent = data.Message.Thinking
+			parsed.Choices[0].FinishReason = "stop"
+			parsed.Usage = &completionUsage{}
+			parsed.Usage.PromptTokens = data.Prompt
+			parsed.Usage.CompletionTokens = data.Completion
+		}
+	} else {
+		err = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&parsed)
+		if err == nil && in.emit != nil && len(parsed.Choices) > 0 {
+			if err := in.emit(parsed.Choices[0].Message.Delta); err != nil {
+				return ChatResponse{}, err
+			}
+		}
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&parsed); err != nil || len(parsed.Choices) == 0 {
+	if err != nil || len(parsed.Choices) == 0 {
 		return ChatResponse{}, &ProviderError{Code: "invalid_response", Message: target.Label + " 返回了无效的响应格式。", Status: http.StatusBadGateway}
 	}
 	latency = time.Since(start).Milliseconds()
 
 	usedModel := parsed.Model
-	if usedModel == "" {
+	if !secrets.SafeModel(usedModel) || strings.Contains(usedModel, target.APIKey) {
 		usedModel = model
 	}
-	cost, currency := EstimateCost(usedModel, parsed.Usage.PromptTokens, parsed.Usage.PromptCacheHitTokens, parsed.Usage.CompletionTokens)
+	if parsed.Usage == nil {
+		parsed.Usage = &completionUsage{}
+	}
+	cacheHitTokens := parsed.Usage.PromptCacheHitTokens
+	if cacheHitTokens == 0 {
+		cacheHitTokens = parsed.Usage.PromptTokensDetails.CachedTokens
+	}
+	cost, currency := EstimateCost(usedModel, parsed.Usage.PromptTokens, cacheHitTokens, parsed.Usage.CompletionTokens)
+	if target.local() {
+		cost = 0
+	}
 	out := ChatResponse{
 		Content:          parsed.Choices[0].Message.Content,
 		ReasoningContent: parsed.Choices[0].Message.ReasoningContent,
@@ -522,7 +643,7 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 		Provider:         target.Provider,
 		Model:            usedModel,
 		PromptTokens:     parsed.Usage.PromptTokens,
-		CacheHitTokens:   parsed.Usage.PromptCacheHitTokens,
+		CacheHitTokens:   cacheHitTokens,
 		CompletionTokens: parsed.Usage.CompletionTokens,
 		ReasoningTokens:  parsed.Usage.CompletionTokensDetails.ReasoningTokens,
 		EstimatedCost:    cost,
@@ -538,4 +659,20 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 		})
 	}
 	return out, nil
+}
+
+func (c *DeepSeekClient) targetConfigured(previous ChatRouteTarget, model string) bool {
+	c.mu.Lock()
+	resolver := c.chainResolver
+	c.mu.Unlock()
+	if resolver == nil {
+		return true
+	}
+	for _, current := range resolver(model) {
+		if current.Provider == previous.Provider && current.BaseURL == previous.BaseURL &&
+			current.Model == previous.Model && current.Thinking == previous.Thinking && current.NumCtx == previous.NumCtx && current.APIKey == previous.APIKey {
+			return true
+		}
+	}
+	return false
 }

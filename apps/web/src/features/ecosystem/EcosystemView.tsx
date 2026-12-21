@@ -14,13 +14,14 @@ import {
 } from '../../shared/agentApi';
 import type { CoreEndpoint } from '../../shared/desktop';
 
-export function EcosystemView({ endpoint }: { endpoint: CoreEndpoint }) {
+export function EcosystemView({ endpoint, onCanvasSync }: { endpoint: CoreEndpoint; onCanvasSync?: () => void }) {
   const [codexCfg, setCodexCfg] = useState<CodexMCPConfig | null>(null);
   const [mcpTestMsg, setMcpTestMsg] = useState<string | null>(null);
   const [canvasStatus, setCanvasStatus] = useState<CanvasStatus | null>(null);
   const [canvasMode, setCanvasMode] = useState<'demo' | 'real'>('demo');
   const [canvasUrl, setCanvasUrl] = useState('');
   const [syncReport, setSyncReport] = useState<CanvasSyncReport | null>(null);
+  const [canvasNotice, setCanvasNotice] = useState<{ message: string; error?: boolean } | null>(null);
   const [skills, setSkills] = useState<SkillProfile[]>([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -33,17 +34,17 @@ export function EcosystemView({ endpoint }: { endpoint: CoreEndpoint }) {
   const [newSkillVerify, setNewSkillVerify] = useState(true);
 
   const loadAll = useCallback(async () => {
-    const [cfg, cst, sks] = await Promise.all([
+    const [cfg, cst, sks] = await Promise.allSettled([
       fetchCodexMCPConfig(endpoint),
       fetchCanvasStatus(endpoint),
       listSkills(endpoint),
     ]);
-    setCodexCfg(cfg);
-    setCanvasStatus(cst);
-    if (cst.base_url && !cst.base_url.startsWith('sandbox://')) {
-      setCanvasUrl(cst.base_url);
+    if (cfg.status === 'fulfilled') setCodexCfg(cfg.value);
+    if (cst.status === 'fulfilled') {
+      setCanvasStatus(cst.value);
+      setCanvasUrl(current => current || cst.value.base_url);
     }
-    setSkills(sks);
+    if (sks.status === 'fulfilled') setSkills(sks.value);
   }, [endpoint]);
 
   useEffect(() => {
@@ -56,8 +57,8 @@ export function EcosystemView({ endpoint }: { endpoint: CoreEndpoint }) {
       const res = await runMCPSelfTest(endpoint);
       setMcpTestMsg(
         res.ok
-          ? `✅ MCP 协议握手正常（${res.protocol_version}），已就绪 ${res.tool_count} 个 Codex 工具与课程资源。`
-          : '❌ MCP 自检未通过，请查看 Go Core 状态。',
+          ? `✅ MCP 协议握手正常（${res.protocol_version}）。独立进程可读取 ${res.tool_count} 个 Codex 工具与课程资源。`
+          : '❌ MCP 自检未通过。请查看独立进程能否启动并读取本地课程。',
       );
     } catch (err) {
       setMcpTestMsg(err instanceof Error ? err.message : 'MCP 自检失败');
@@ -77,21 +78,34 @@ export function EcosystemView({ endpoint }: { endpoint: CoreEndpoint }) {
 
   async function handleCanvasSync() {
     setBusy(true);
-    setNotice(null);
+    setCanvasNotice(null);
     try {
       const rep = await triggerCanvasSync(endpoint, {
         mode: canvasMode,
         base_url: canvasMode === 'real' ? canvasUrl.trim() : undefined,
       });
       setSyncReport(rep);
-      setNotice(`Canvas 同步成功（${rep.mode}）：同步 ${rep.courses_synced} 门课、${rep.assignments_synced} 项作业/DDL、${rep.graph_edges_added} 条概念边。`);
-      await loadAll();
+      if (rep.courses_synced > 0) onCanvasSync?.();
+      if (rep.courses_failed) {
+        setCanvasNotice({
+          message: rep.courses_synced > 0
+            ? `Canvas 部分同步完成，共同步 ${rep.courses_synced} 门课，${rep.courses_failed} 门失败。`
+            : 'Canvas 同步未完成，没有课程更新。',
+          error: true,
+        });
+      } else {
+        setCanvasNotice({ message: `Canvas 同步成功（${rep.mode}），同步 ${rep.courses_synced} 门课、${rep.assignments_synced} 项作业/DDL。` });
+      }
+      const status = await fetchCanvasStatus(endpoint).catch(() => null);
+      if (status) setCanvasStatus(status);
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Canvas 同步失败');
+      setCanvasNotice({ message: err instanceof Error ? err.message : 'Canvas 同步失败', error: true });
     } finally {
       setBusy(false);
     }
   }
+
+  const displayedCanvasReport = syncReport ?? canvasStatus?.last_sync_summary;
 
   async function handleSaveSkill(e: React.FormEvent) {
     e.preventDefault();
@@ -117,6 +131,19 @@ export function EcosystemView({ endpoint }: { endpoint: CoreEndpoint }) {
       await loadAll();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '保存自定义 Skill 失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteSkill(id: string) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await deleteCustomSkill(endpoint, id);
+      await loadAll();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '删除自定义 Skill 失败');
     } finally {
       setBusy(false);
     }
@@ -171,15 +198,18 @@ export function EcosystemView({ endpoint }: { endpoint: CoreEndpoint }) {
         <article className="card">
           <h2>Canvas LMS 只读同步（MCP Bridge）</h2>
           <p className="hint">
-            强制只读 GET + HTTPS 防 SSRF；PAT 仅托管在系统钥匙串与 Go Core 内存，绝不落库。无学校 Token 时可一键启用内置 STEM/商科定量 Demo 沙盒。
+            同步课程、作业和截止日期。未配置学校 Canvas 时可使用内置 Demo 沙盒。
           </p>
+          {canvasNotice ? (
+            <p role={canvasNotice.error ? 'alert' : 'status'} className={`banner ${canvasNotice.error ? 'error' : 'info'}`}>{canvasNotice.message}</p>
+          ) : null}
           <div className="btn-row">
             <label className="inline-field">
-              <input type="radio" name="canvasMode" checked={canvasMode === 'demo'} onChange={() => setCanvasMode('demo')} />
+              <input type="radio" name="canvasMode" checked={canvasMode === 'demo'} onChange={() => setCanvasMode('demo')} disabled={busy} />
               内置 Demo Canvas 沙盒（推荐演示）
             </label>
             <label className="inline-field">
-              <input type="radio" name="canvasMode" checked={canvasMode === 'real'} onChange={() => setCanvasMode('real')} />
+              <input type="radio" name="canvasMode" checked={canvasMode === 'real'} onChange={() => setCanvasMode('real')} disabled={busy} />
               真实高校 Canvas PAT 直连
             </label>
           </div>
@@ -191,6 +221,7 @@ export function EcosystemView({ endpoint }: { endpoint: CoreEndpoint }) {
                 onChange={e => setCanvasUrl(e.target.value)}
                 placeholder="https://canvas.university.edu"
                 aria-label="Canvas 域名"
+                disabled={busy}
               />
               <span className="hint">Token 状态：{canvasStatus?.has_token ? '✅ 已在设置页配置 PAT' : '⚠️ 未配置 PAT，请先到「设置与系统自检」保存'}</span>
             </label>
@@ -200,17 +231,22 @@ export function EcosystemView({ endpoint }: { endpoint: CoreEndpoint }) {
               {canvasMode === 'demo' ? '一键同步 Demo Canvas 沙盒' : '只读同步学校 Canvas'}
             </button>
           </div>
-          {(syncReport || canvasStatus?.last_sync_summary) ? (
+          {displayedCanvasReport ? (
             <div className="stack-sm">
               <p className="hint">
-                上次同步：{canvasStatus?.last_sync_at || '刚刚'} · 模式：<code>{(syncReport ?? canvasStatus?.last_sync_summary)?.mode}</code>
+                上次同步：{canvasStatus?.last_sync_at || '刚刚'} · 模式：<code>{displayedCanvasReport.mode}</code>
               </p>
               <p>
-                课程 {(syncReport ?? canvasStatus?.last_sync_summary)?.courses_synced} 门 · 讲义页{' '}
-                {(syncReport ?? canvasStatus?.last_sync_summary)?.slides_imported} 页 · 作业/DDL{' '}
-                {(syncReport ?? canvasStatus?.last_sync_summary)?.assignments_synced} 项 · 知识图谱边{' '}
-                {(syncReport ?? canvasStatus?.last_sync_summary)?.graph_edges_added} 条
+                课程 {displayedCanvasReport.courses_synced} 门 · 讲义页{' '}
+                {displayedCanvasReport.slides_imported} 页 · 作业/DDL{' '}
+                {displayedCanvasReport.assignments_synced} 项 · 知识图谱边{' '}
+                {displayedCanvasReport.graph_edges_added} 条
               </p>
+              {displayedCanvasReport.courses_failed ? (
+                <ul>
+                  {displayedCanvasReport.notes.map((note, index) => <li key={index}>{note}</li>)}
+                </ul>
+              ) : null}
             </div>
           ) : null}
         </article>
@@ -223,7 +259,7 @@ export function EcosystemView({ endpoint }: { endpoint: CoreEndpoint }) {
             {skills.map(sk => (
               <li key={sk.id} className="list-item">
                 <div>
-                  <strong>{sk.name}</strong> <code>{sk.id}</code>{' '}
+                  <strong>{sk.name}</strong> <code>{sk.id}</code> <span className="hint">v{sk.version}</span>{' '}
                   <span className="badge">{sk.builtin ? '内置' : '自定义'}</span>{' '}
                   {sk.verifier_required ? <span className="badge">CodeAct 验算</span> : null}
                   <p className="hint">{sk.description}</p>
@@ -233,7 +269,8 @@ export function EcosystemView({ endpoint }: { endpoint: CoreEndpoint }) {
                   <button
                     type="button"
                     className="btn secondary small"
-                    onClick={() => void deleteCustomSkill(endpoint, sk.id).then(() => loadAll())}
+                    disabled={busy}
+                    onClick={() => void handleDeleteSkill(sk.id)}
                   >
                     删除
                   </button>
@@ -247,7 +284,8 @@ export function EcosystemView({ endpoint }: { endpoint: CoreEndpoint }) {
             <input value={newSkillId} onChange={e => setNewSkillId(e.target.value)} placeholder="Skill ID（小写连字符，如 ee-signals）" aria-label="自定义 Skill ID" />
             <input value={newSkillName} onChange={e => setNewSkillName(e.target.value)} placeholder="名称（如 信号与系统）" aria-label="自定义 Skill 名称" />
             <input value={newSkillDesc} onChange={e => setNewSkillDesc(e.target.value)} placeholder="一句话适用范围" />
-            <textarea rows={4} value={newSkillInstr} onChange={e => setNewSkillInstr(e.target.value)} placeholder="填写领域推理规范、评分关注点与避坑提示…" aria-label="自定义 Skill 指令" />
+            <p className="hint">学科指令用于 AI 导师的答疑与辅导。考试批改使用题目评分标准。</p>
+            <textarea rows={4} value={newSkillInstr} onChange={e => setNewSkillInstr(e.target.value)} placeholder="填写推理规范、讲解方式与常见误区…" aria-label="自定义 Skill 指令" />
             <label className="inline-field">
               <input type="checkbox" checked={newSkillVerify} onChange={e => setNewSkillVerify(e.target.checked)} />
               允许调用 CodeAct Python 验算沙盒

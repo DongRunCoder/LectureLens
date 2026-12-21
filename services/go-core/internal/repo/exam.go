@@ -39,46 +39,161 @@ type MockExam struct {
 	CreatedAt     string `json:"created_at"`
 }
 
+type MockExamVariant struct {
+	ID               string
+	MockExamID       string
+	SourceQuestionID string
+	QuestionJSON     string
+	RubricJSON       string
+	GeneratedAI      bool
+}
+
+// RequireMockExam binds the grade to the question and rubric read before grading.
+func (g *ResultGuard) RequireMockExam(exam MockExam, variant *MockExamVariant) {
+	g.Require(func(ctx context.Context, tx *sql.Tx) error {
+		var current bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM mock_exams
+			WHERE id = ? AND course_id = ? AND questions_json = ? AND rubric_json = ?)`,
+			exam.ID, exam.CourseID, exam.QuestionsJSON, exam.RubricJSON).Scan(&current)
+		if err == nil && !current {
+			return ErrResultInputsChanged
+		}
+		return err
+	})
+	if variant == nil {
+		return
+	}
+	want := *variant
+	g.Require(func(ctx context.Context, tx *sql.Tx) error {
+		current, err := scanMockExamVariant(tx.QueryRowContext(ctx, `SELECT `+examVariantColumns+`
+			FROM mock_exam_variants WHERE mock_exam_id = ? AND id = ?`, want.MockExamID, want.ID))
+		if errors.Is(err, sql.ErrNoRows) || err == nil && current != want {
+			return ErrResultInputsChanged
+		}
+		return err
+	})
+}
+
+const examVariantColumns = "id, mock_exam_id, source_question_id, question_json, rubric_json, generated_ai"
+
+func scanMockExamVariant(scanner interface{ Scan(...any) error }) (MockExamVariant, error) {
+	var v MockExamVariant
+	err := scanner.Scan(&v.ID, &v.MockExamID, &v.SourceQuestionID, &v.QuestionJSON, &v.RubricJSON, &v.GeneratedAI)
+	return v, err
+}
+
+func (r *Repository) CreateMockExamVariant(ctx context.Context, variant MockExamVariant) (MockExamVariant, error) {
+	id, err := newUUID()
+	if err != nil {
+		return MockExamVariant{}, err
+	}
+	variant.ID = "variant-" + id
+	err = r.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		// Use the persisted exam as the owner and report deletion during generation as not found.
+		result, err := tx.ExecContext(ctx, `
+			INSERT INTO mock_exam_variants (`+examVariantColumns+`)
+			SELECT ?, id, ?, ?, ?, ? FROM mock_exams WHERE id = ?`,
+			variant.ID, variant.SourceQuestionID, variant.QuestionJSON, variant.RubricJSON, variant.GeneratedAI, variant.MockExamID)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err == nil && n == 0 {
+			return ErrNotFound
+		}
+		return err
+	})
+	return variant, err
+}
+
+func (r *Repository) GetMockExamVariant(ctx context.Context, examID, variantID string) (MockExamVariant, error) {
+	v, err := scanMockExamVariant(r.store.DB().QueryRowContext(ctx,
+		`SELECT `+examVariantColumns+` FROM mock_exam_variants WHERE mock_exam_id = ? AND id = ?`, examID, variantID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return MockExamVariant{}, ErrNotFound
+	}
+	return v, err
+}
+
+func (r *Repository) ListMockExamVariants(ctx context.Context, examID string) ([]MockExamVariant, error) {
+	rows, err := r.store.DB().QueryContext(ctx,
+		`SELECT `+examVariantColumns+` FROM mock_exam_variants WHERE mock_exam_id = ? ORDER BY rowid`, examID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	variants := make([]MockExamVariant, 0)
+	for rows.Next() {
+		v, err := scanMockExamVariant(rows)
+		if err != nil {
+			return nil, err
+		}
+		variants = append(variants, v)
+	}
+	return variants, rows.Err()
+}
+
 func (r *Repository) ReplaceDocumentExamItems(ctx context.Context, courseID, documentID string, items []ExamItem) ([]ExamItem, error) {
 	saved := make([]ExamItem, 0, len(items))
 	err := r.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM exam_items WHERE document_id = ?`, documentID); err != nil {
+		var owner string
+		err := tx.QueryRowContext(ctx, `SELECT course_id FROM documents WHERE id = ?`, documentID).Scan(&owner)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
 			return err
 		}
-		for _, it := range items {
-			id, err := newUUID()
-			if err != nil {
-				return err
-			}
-			it.ID = id
-			it.CourseID = courseID
-			it.DocumentID = documentID
-			if it.TopicTags == nil {
-				it.TopicTags = []string{}
-			}
-			if it.WeightScore <= 0 {
-				it.WeightScore = 1.0
-			}
-			tagsJSON, _ := json.Marshal(it.TopicTags)
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO exam_items (id, course_id, document_id, question_no, topic_tags_json, question_type, weight_score, extracted_stem, source_ref)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				it.ID, it.CourseID, it.DocumentID, it.QuestionNo, string(tagsJSON), it.QuestionType, it.WeightScore, it.ExtractedStem, it.SourceRef); err != nil {
-				return err
-			}
-			saved = append(saved, it)
+		if owner != courseID {
+			return ErrNotFound
 		}
-		return nil
+		saved, err = replaceDocumentExamItems(ctx, tx, courseID, documentID, items)
+		return err
 	})
 	return saved, err
 }
 
+func replaceDocumentExamItems(ctx context.Context, tx *sql.Tx, courseID, documentID string, items []ExamItem) ([]ExamItem, error) {
+	saved := make([]ExamItem, 0, len(items))
+	if _, err := tx.ExecContext(ctx, `DELETE FROM exam_items WHERE document_id = ?`, documentID); err != nil {
+		return nil, err
+	}
+	for _, it := range items {
+		id, err := newUUID()
+		if err != nil {
+			return nil, err
+		}
+		it.ID = id
+		it.CourseID = courseID
+		it.DocumentID = documentID
+		if it.TopicTags == nil {
+			it.TopicTags = []string{}
+		}
+		if it.WeightScore <= 0 {
+			it.WeightScore = 1.0
+		}
+		tagsJSON, _ := json.Marshal(it.TopicTags)
+		if _, err := tx.ExecContext(ctx, `
+				INSERT INTO exam_items (id, course_id, document_id, question_no, topic_tags_json, question_type, weight_score, extracted_stem, source_ref)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			it.ID, it.CourseID, it.DocumentID, it.QuestionNo, string(tagsJSON), it.QuestionType, it.WeightScore, it.ExtractedStem, it.SourceRef); err != nil {
+			return nil, err
+		}
+		saved = append(saved, it)
+	}
+	return saved, nil
+}
+
 func (r *Repository) ListCourseExamItems(ctx context.Context, courseID string) ([]ExamItem, error) {
-	rows, err := r.store.DB().QueryContext(ctx, `
+	return listCourseExamItems(ctx, r.store.DB(), courseID)
+}
+
+func listCourseExamItems(ctx context.Context, reader rowsQueryer, courseID string) ([]ExamItem, error) {
+	rows, err := reader.QueryContext(ctx, `
 		SELECT e.id, e.course_id, e.document_id, COALESCE(d.doc_type, ''), e.question_no,
 		       e.topic_tags_json, e.question_type, e.weight_score, e.extracted_stem, e.source_ref
 		FROM exam_items e
-		LEFT JOIN documents d ON d.id = e.document_id
+		JOIN documents d ON d.id = e.document_id AND d.course_id = e.course_id
 		WHERE e.course_id = ?
 		ORDER BY d.created_at DESC, e.question_no ASC`, courseID)
 	if err != nil {
@@ -221,9 +336,10 @@ func (r *Repository) ListCourseSegments(ctx context.Context, courseID string, li
 	}
 	rows, err := r.store.DB().QueryContext(ctx, `
 		SELECT s.id, s.lecture_id, COALESCE(s.chunk_id, ''), s.seq_index, s.start_ms, s.end_ms,
-		       s.raw_text, s.repaired_text, s.zh_translation, COALESCE(s.slide_page_id, ''),
+		       k.raw_text, k.repaired_text, k.zh_translation, COALESCE(s.slide_page_id, ''),
 		       s.repair_diff_json, s.repair_confidence, s.is_user_verified, s.created_at
 		FROM transcript_segments s
+		JOIN transcript_knowledge k ON k.id = s.id
 		JOIN lectures l ON l.id = s.lecture_id
 		WHERE l.course_id = ?
 		ORDER BY s.created_at DESC LIMIT ?`, courseID, limit)

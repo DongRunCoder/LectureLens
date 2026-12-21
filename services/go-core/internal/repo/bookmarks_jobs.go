@@ -109,6 +109,25 @@ func (r *Repository) DeleteBookmark(ctx context.Context, id string) error {
 }
 
 func (r *Repository) CreateJob(ctx context.Context, jobType, targetID string, total int) (Job, error) {
+	return r.createJob(ctx, jobType, targetID, total, nil)
+}
+
+func (r *Repository) CreateLectureRepairJob(ctx context.Context, lectureID, documentID string, total int) (Job, error) {
+	return r.createJob(ctx, "ppt_repair", lectureID+":"+documentID, total, func(tx *sql.Tx) error {
+		var valid bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM lectures l JOIN documents d ON d.course_id = l.course_id
+			WHERE l.id = ? AND d.id = ? AND d.doc_type = 'slides'
+			  AND (d.lecture_id IS NULL OR d.lecture_id = l.id)
+		)`, lectureID, documentID).Scan(&valid)
+		if err == nil && !valid {
+			return ErrNotFound
+		}
+		return err
+	})
+}
+
+func (r *Repository) createJob(ctx context.Context, jobType, targetID string, total int, validate func(*sql.Tx) error) (Job, error) {
 	id, err := newUUID()
 	if err != nil {
 		return Job{}, err
@@ -119,6 +138,11 @@ func (r *Repository) CreateJob(ctx context.Context, jobType, targetID string, to
 		ProgressTotal: total, CheckpointJSON: "{}", CreatedAt: now, UpdatedAt: now,
 	}
 	err = r.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if validate != nil {
+			if err := validate(tx); err != nil {
+				return err
+			}
+		}
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO jobs (id, job_type, target_id, state, progress_current, progress_total, checkpoint_json, error_code, created_at, updated_at)
 			VALUES (?, ?, ?, ?, 0, ?, '{}', '', ?, ?)`,

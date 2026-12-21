@@ -55,6 +55,7 @@ type SharedCluster struct {
 	NotationMap     []NotationItem  `json:"notation_map"`
 	TransferTipZh   string          `json:"transfer_tip_zh"`
 	Members         []ClusterMember `json:"members"`
+	TransferHints   []TransferHint  `json:"transfer_hints"`
 	UpdatedAt       string          `json:"updated_at"`
 }
 
@@ -69,6 +70,7 @@ type AnalyzeOptions struct {
 type AnalyzeReport struct {
 	Clusters            []SharedCluster `json:"clusters"`
 	TransferShortcuts   []SharedCluster `json:"transfer_shortcuts"`
+	Persisted           bool            `json:"persisted"`
 	ScannedCourses      int             `json:"scanned_courses"`
 	ScannedConcepts     int             `json:"scanned_concepts"`
 	UsedSemanticVectors bool            `json:"used_semantic_vectors"`
@@ -85,12 +87,16 @@ type Analyzer struct {
 }
 
 func NewAnalyzer(store *db.Store, r *repo.Repository, ragEng *rag.Engine, ds *llm.DeepSeekClient, tr *trace.Tracer) *Analyzer {
+	embedder := rag.NewEmbeddingClient(r)
+	if ragEng != nil {
+		embedder = ragEng.Embedder()
+	}
 	return &Analyzer{
 		store:    store,
 		repo:     r,
 		rag:      ragEng,
 		deepseek: ds,
-		embedder: rag.NewEmbeddingClient(r),
+		embedder: embedder,
 		tracer:   tr,
 	}
 }
@@ -164,25 +170,30 @@ var genericCrossCourseNoise = map[string]bool{
 }
 
 type harvestedConcept struct {
-	course        repo.Course
-	nodeID        string
-	localName     string
-	summary       string
-	examWeight    float64
-	masteryScore  float64
-	masteryStatus string
-	dueForReview  bool
+	course         repo.Course
+	nodeID         string
+	localName      string
+	summary        string
+	examWeight     float64
+	masteryScore   float64
+	masteryStatus  string
+	dueForReview   bool
 	retrievability float64
-	difficulty    float64
-	lapses        int
-	unlockOut     int
-	sourceRefs    []string
+	difficulty     float64
+	lapses         int
+	unlockOut      int
+	sourceRefs     []string
 }
 
 func (a *Analyzer) Analyze(ctx context.Context, opts AnalyzeOptions) (AnalyzeReport, error) {
+	return a.analyze(ctx, opts, true)
+}
+
+func (a *Analyzer) analyze(ctx context.Context, opts AnalyzeOptions, explicitScan bool) (AnalyzeReport, error) {
 	var ar *trace.ActiveRun
-	if a.tracer != nil {
+	if explicitScan && a.tracer != nil {
 		ar = a.tracer.StartRun(ctx, "cross_course_roi", "", "", "analyze_cross_course_shared_knowledge")
+		ctx = ar.Context(ctx)
 	}
 
 	allCourses, err := a.repo.ListCourses(ctx)
@@ -192,11 +203,14 @@ func (a *Analyzer) Analyze(ctx context.Context, opts AnalyzeOptions) (AnalyzeRep
 		}
 		return AnalyzeReport{}, err
 	}
-	filterSet := map[string]bool{}
+	filterSet := make(map[string]bool, len(opts.CourseIDs))
 	for _, id := range opts.CourseIDs {
-		if strings.TrimSpace(id) != "" {
-			filterSet[strings.TrimSpace(id)] = true
+		id = strings.TrimSpace(id)
+		if id == "" {
+			ar.Finish(ctx, "error", "empty course in analysis scope")
+			return AnalyzeReport{}, repo.ErrInvalidInput
 		}
+		filterSet[id] = true
 	}
 	courses := make([]repo.Course, 0, len(allCourses))
 	for _, c := range allCourses {
@@ -204,9 +218,18 @@ func (a *Analyzer) Analyze(ctx context.Context, opts AnalyzeOptions) (AnalyzeRep
 			courses = append(courses, c)
 		}
 	}
+	if len(filterSet) > 0 && len(courses) != len(filterSet) {
+		ar.Finish(ctx, "error", "course selection no longer exists")
+		return AnalyzeReport{}, repo.ErrNotFound
+	}
 
 	harvestSpan := ar.StartSpan("retrieval", "harvest_multi_course_concepts", "", map[string]int{"courses": len(courses)})
-	harvested := a.harvestConcepts(ctx, courses)
+	harvested, err := a.harvestConcepts(ctx, courses)
+	if err != nil {
+		harvestSpan.End(ctx, "error", nil, 0)
+		ar.Finish(ctx, "error", err.Error())
+		return AnalyzeReport{}, err
+	}
 	harvestSpan.End(ctx, "ok", map[string]int{"concepts": len(harvested)}, 0)
 
 	// L1 + L2 Clustering: group concepts from >=2 distinct courses.
@@ -444,13 +467,24 @@ func (a *Analyzer) Analyze(ctx context.Context, opts AnalyzeOptions) (AnalyzeRep
 	if strings.TrimSpace(opts.DeepSeekKey) != "" && a.deepseek != nil && len(rawClusters) > 0 {
 		a.enrichTopClustersWithLLM(ctx, ar, rawClusters[:min(5, len(rawClusters))], opts.DeepSeekKey)
 	}
-
-	// Persist clusters atomically so Codex MCP & UI can read instantaneously.
-	if err := a.saveClusters(ctx, rawClusters); err != nil {
+	hints, err := readTransferHints(ctx, a.store.DB(), "")
+	if err != nil {
 		if ar != nil {
 			ar.Finish(ctx, "error", err.Error())
 		}
 		return AnalyzeReport{}, err
+	}
+	for i := range rawClusters {
+		rawClusters[i].TransferHints = hintsForMembers(rawClusters[i].Members, hints)
+	}
+
+	// Only an explicit scan with no course filter can replace the global snapshot.
+	persisted := explicitScan && len(filterSet) == 0
+	if persisted {
+		if err := a.saveClusters(ctx, rawClusters); err != nil {
+			ar.Finish(ctx, "error", err.Error())
+			return AnalyzeReport{}, err
+		}
 	}
 
 	shortcuts := make([]SharedCluster, 0)
@@ -467,6 +501,7 @@ func (a *Analyzer) Analyze(ctx context.Context, opts AnalyzeOptions) (AnalyzeRep
 	return AnalyzeReport{
 		Clusters:            rawClusters,
 		TransferShortcuts:   shortcuts,
+		Persisted:           persisted,
 		ScannedCourses:      len(courses),
 		ScannedConcepts:     len(harvested),
 		UsedSemanticVectors: usedVectors,
@@ -474,16 +509,22 @@ func (a *Analyzer) Analyze(ctx context.Context, opts AnalyzeOptions) (AnalyzeRep
 	}, nil
 }
 
-func (a *Analyzer) harvestConcepts(ctx context.Context, courses []repo.Course) []harvestedConcept {
+func (a *Analyzer) harvestConcepts(ctx context.Context, courses []repo.Course) ([]harvestedConcept, error) {
 	examEng := exam.NewEngine(a.repo, nil)
 	out := make([]harvestedConcept, 0)
 	for _, c := range courses {
-		hm, _ := examEng.ComputeHeatmap(ctx, c.ID)
+		hm, err := examEng.ComputeHeatmap(ctx, c.ID)
+		if err != nil {
+			return nil, err
+		}
 		hmByKey := make(map[string]exam.HeatmapTopic)
 		for _, t := range hm.Topics {
 			hmByKey[rag.CanonicalizeConcept(t.Topic)] = t
 		}
-		masteryRows, _ := a.repo.ListTopicMastery(ctx, c.ID)
+		masteryRows, err := a.repo.ListTopicMastery(ctx, c.ID)
+		if err != nil {
+			return nil, err
+		}
 		mByKey := make(map[string]repo.TopicMastery)
 		for _, m := range masteryRows {
 			mByKey[rag.CanonicalizeConcept(m.Topic)] = m
@@ -493,9 +534,14 @@ func (a *Analyzer) harvestConcepts(ctx context.Context, courses []repo.Course) [
 		unlockByNode := make(map[string]int)
 		var graph rag.CourseGraph
 		if a.rag != nil {
-			graph, _ = a.rag.GetCourseGraph(ctx, c.ID)
+			graph, err = a.rag.GetCourseGraph(ctx, c.ID)
+			if err != nil {
+				return nil, err
+			}
 			for _, ed := range graph.Edges {
-				unlockByNode[ed.FromNodeID]++
+				if ed.Relation == "prerequisite" {
+					unlockByNode[ed.FromNodeID]++
+				}
 			}
 		}
 
@@ -549,12 +595,15 @@ func (a *Analyzer) harvestConcepts(ctx context.Context, courses []repo.Course) [
 		for _, ht := range hm.Topics {
 			push(ht.Topic, "", "", ht.SourceRefs)
 		}
-		glossary, _ := a.repo.ListCourseGlossary(ctx, c.ID)
+		glossary, err := a.repo.ListCourseGlossary(ctx, c.ID)
+		if err != nil {
+			return nil, err
+		}
 		for _, g := range glossary {
 			push(g.TermEn, "", strings.TrimSpace(g.TermZh+" "+g.Explanation), []string{"Glossary"})
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (a *Analyzer) enrichTopClustersWithLLM(ctx context.Context, ar *trace.ActiveRun, clusters []SharedCluster, apiKey string) {
@@ -663,15 +712,10 @@ func (a *Analyzer) ListClusters(ctx context.Context, limit int) ([]SharedCluster
 	if limit <= 0 || limit > 50 {
 		limit = 25
 	}
-	rows, err := a.store.DB().QueryContext(ctx, `
-		SELECT id, canonical_name, essence_zh, bridge_type, course_count, roi_score,
-		       total_exam_weight, unlock_count, transfer_ready, notation_map_json, transfer_tip_zh, updated_at
-		FROM cross_course_clusters ORDER BY roi_score DESC, course_count DESC LIMIT ?`, limit)
+	out, err := a.readClusterSnapshot(ctx, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := make([]SharedCluster, 0)
 	masteryCache := map[string]map[string]repo.TopicMastery{}
 	getLiveMastery := func(courseID, localName string) (repo.TopicMastery, bool) {
 		byTopic, loaded := masteryCache[courseID]
@@ -688,6 +732,52 @@ func (a *Analyzer) ListClusters(ctx context.Context, limit int) ([]SharedCluster
 		return m, ok
 	}
 
+	for j := range out {
+		cl := &out[j]
+		hasMastered, hasUnmastered := false, false
+		for i := range cl.Members {
+			m := &cl.Members[i]
+			if live, ok := getLiveMastery(m.CourseID, m.LocalName); ok {
+				m.MasteryScore = math.Round(live.MasteryScore*100) / 100
+				m.MasteryStatus = live.Status
+				m.DueForReview = live.DueForReview
+				m.Retrievability = live.Retrievability
+			}
+			if m.MasteryStatus == "mastered" && !m.DueForReview {
+				hasMastered = true
+			} else {
+				hasUnmastered = true
+			}
+		}
+		if len(cl.Members) >= 2 {
+			cl.TransferReady = hasMastered && hasUnmastered
+		}
+	}
+	return out, nil
+}
+
+func (a *Analyzer) readClusterSnapshot(ctx context.Context, limit int) ([]SharedCluster, error) {
+	// Global scans replace headers and members together. Read both from the
+	// same SQLite snapshot even if a scan commits while this request is active.
+	tx, err := a.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	hints, err := readTransferHints(ctx, tx, "")
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, canonical_name, essence_zh, bridge_type, course_count, roi_score,
+		       total_exam_weight, unlock_count, transfer_ready, notation_map_json, transfer_tip_zh, updated_at
+		FROM cross_course_clusters ORDER BY roi_score DESC, course_count DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]SharedCluster, 0)
+
 	for rows.Next() {
 		var cl SharedCluster
 		var trFlag int
@@ -703,45 +793,42 @@ func (a *Analyzer) ListClusters(ctx context.Context, limit int) ([]SharedCluster
 		if cl.NotationMap == nil {
 			cl.NotationMap = []NotationItem{}
 		}
-		cl.Members = a.loadClusterMembers(ctx, cl.ID)
-		hasMastered, hasUnmastered := false, false
-		for i := range cl.Members {
-			if live, ok := getLiveMastery(cl.Members[i].CourseID, cl.Members[i].LocalName); ok {
-				cl.Members[i].MasteryScore = math.Round(live.MasteryScore*100) / 100
-				cl.Members[i].MasteryStatus = live.Status
-				cl.Members[i].DueForReview = live.DueForReview
-				cl.Members[i].Retrievability = live.Retrievability
-			}
-			if cl.Members[i].MasteryStatus == "mastered" && !cl.Members[i].DueForReview {
-				hasMastered = true
-			} else {
-				hasUnmastered = true
-			}
-		}
-		if len(cl.Members) >= 2 {
-			cl.TransferReady = hasMastered && hasUnmastered
-		}
 		out = append(out, cl)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		cl := &out[i]
+		cl.Members, err = loadClusterMembers(ctx, tx, cl.ID)
+		if err != nil {
+			return nil, err
+		}
+		cl.TransferHints = hintsForMembers(cl.Members, hints)
+	}
+	return out, tx.Commit()
 }
 
 func (a *Analyzer) ListHighROISummary(ctx context.Context, limit int) (any, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 25
+	}
 	clusters, err := a.ListClusters(ctx, limit)
 	if err != nil {
 		return nil, err
 	}
-	if len(clusters) == 0 {
-		rep, err := a.Analyze(ctx, AnalyzeOptions{})
+	persisted := len(clusters) > 0
+	if !persisted {
+		rep, err := a.analyze(ctx, AnalyzeOptions{}, false)
 		if err != nil {
 			return nil, err
 		}
 		clusters = rep.Clusters
-		if len(clusters) > limit && limit > 0 {
+		if len(clusters) > limit {
 			clusters = clusters[:limit]
 		}
 	}
-	return map[string]any{"clusters": clusters}, nil
+	return map[string]any{"clusters": clusters, "persisted": persisted}, nil
 }
 
 func (a *Analyzer) GetCluster(ctx context.Context, clusterID string) (SharedCluster, error) {
@@ -757,61 +844,13 @@ func (a *Analyzer) GetCluster(ctx context.Context, clusterID string) (SharedClus
 	return SharedCluster{}, repo.ErrNotFound
 }
 
-type SoftTransferResult struct {
-	ClusterID       string              `json:"cluster_id"`
-	PrimaryUpdated  repo.TopicMastery   `json:"primary_updated"`
-	SiblingSoftSync []repo.TopicMastery `json:"sibling_soft_sync"`
-	NoteZh          string              `json:"note_zh"`
-}
-
-// ApplyCrossCourseOutcome applies full FSRS evolution to the primary course and a conservative
-// soft transfer prior (+partial cap <= 0.72, never falsely auto-mastered) to sibling courses.
-func (a *Analyzer) ApplyCrossCourseOutcome(ctx context.Context, clusterID, primaryCourseID, outcome string) (SoftTransferResult, error) {
-	cl, err := a.GetCluster(ctx, clusterID)
-	if err != nil {
-		return SoftTransferResult{}, err
-	}
-	var primaryMember *ClusterMember
-	for i := range cl.Members {
-		if cl.Members[i].CourseID == primaryCourseID || (primaryCourseID == "" && i == 0) {
-			primaryMember = &cl.Members[i]
-			break
-		}
-	}
-	if primaryMember == nil {
-		return SoftTransferResult{}, repo.ErrNotFound
-	}
-	primaryUpdated, err := a.repo.RecordTutorTopicOutcome(ctx, primaryMember.CourseID, primaryMember.LocalName, outcome, "")
-	if err != nil {
-		return SoftTransferResult{}, err
-	}
-	siblings := make([]repo.TopicMastery, 0)
-	if outcome == "mastered" {
-		for _, m := range cl.Members {
-			if m.CourseID == primaryMember.CourseID {
-				continue
-			}
-			// Soft transfer prior: record "partial" (capped <= 0.72, requires 1 quick check before full mastered).
-			if sib, err := a.repo.RecordTutorTopicOutcome(ctx, m.CourseID, m.LocalName, "partial", ""); err == nil {
-				siblings = append(siblings, sib)
-			}
-		}
-	}
-	return SoftTransferResult{
-		ClusterID:       cl.ID,
-		PrimaryUpdated:  primaryUpdated,
-		SiblingSoftSync: siblings,
-		NoteZh:          fmt.Sprintf("已完整更新主攻课程 %s，并对 %d 门关联兄弟课程执行跨课软同步先验（上限 72%%，建议 1 题快检确认教授考法）。", primaryMember.CourseCode, len(siblings)),
-	}, nil
-}
-
-func (a *Analyzer) loadClusterMembers(ctx context.Context, clusterID string) []ClusterMember {
-	rows, err := a.store.DB().QueryContext(ctx, `
+func loadClusterMembers(ctx context.Context, tx *sql.Tx, clusterID string) ([]ClusterMember, error) {
+	rows, err := tx.QueryContext(ctx, `
 		SELECT id, cluster_id, course_id, course_code, course_title, concept_node_id, local_name,
 		       exam_weight, mastery_score, mastery_status, due_for_review, retrievability, similarity, source_refs_json
 		FROM cross_course_members WHERE cluster_id = ? ORDER BY course_code ASC`, clusterID)
 	if err != nil {
-		return []ClusterMember{}
+		return nil, err
 	}
 	defer rows.Close()
 	out := make([]ClusterMember, 0)
@@ -819,19 +858,20 @@ func (a *Analyzer) loadClusterMembers(ctx context.Context, clusterID string) []C
 		var m ClusterMember
 		var dueFlag int
 		var refsJSON string
-		if rows.Scan(
+		if err := rows.Scan(
 			&m.ID, &m.ClusterID, &m.CourseID, &m.CourseCode, &m.CourseTitle, &m.ConceptNodeID, &m.LocalName,
 			&m.ExamWeight, &m.MasteryScore, &m.MasteryStatus, &dueFlag, &m.Retrievability, &m.Similarity, &refsJSON,
-		) == nil {
-			m.DueForReview = dueFlag != 0
-			_ = json.Unmarshal([]byte(refsJSON), &m.SourceRefs)
-			if m.SourceRefs == nil {
-				m.SourceRefs = []string{}
-			}
-			out = append(out, m)
+		); err != nil {
+			return nil, err
 		}
+		m.DueForReview = dueFlag != 0
+		_ = json.Unmarshal([]byte(refsJSON), &m.SourceRefs)
+		if m.SourceRefs == nil {
+			m.SourceRefs = []string{}
+		}
+		out = append(out, m)
 	}
-	return out
+	return out, rows.Err()
 }
 
 func matchSTEMFamily(text string) (canonicalFamily, bool) {

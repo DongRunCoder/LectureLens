@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi } from 'vitest';
 import { FloatingOverlay } from '../../overlay';
@@ -68,5 +68,53 @@ describe('Phase 1b WAV Encoder & Floating Overlay Live SSE', () => {
     await waitFor(() => {
       expect(postedBody).toEqual({ tag: 'confused', timestamp_ms: 65000, note: '悬浮条一键打点' });
     });
+  });
+
+  it('clears the prior lecture and ignores late audio, catchup, and bookmark events after switching', async () => {
+    let stream: ReadableStreamDefaultController<Uint8Array>;
+    const encoder = new TextEncoder();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new ReadableStream({
+      start(controller) { stream = controller; },
+    })));
+    const emit = (type: string, data: Record<string, unknown>) => {
+      stream.enqueue(encoder.encode(`data: ${JSON.stringify({ type, data })}\n\n`));
+    };
+    const lecture = (id: string, title: string) => ({
+      lecture_id: id, lecture_title: title, active: true, elapsed_ms: 5000, pending_offline: 0,
+    });
+    const bridge: DesktopBridge = {
+      getCoreEndpoint: vi.fn().mockResolvedValue({ baseUrl: 'http://127.0.0.1:41234', token: 'tok' }),
+      toggleOverlay: vi.fn().mockResolvedValue({ visible: false }),
+      saveSecrets: vi.fn().mockResolvedValue({ saved: true, encryptedWithOS: true }),
+      onShortcutAction: vi.fn().mockReturnValue(() => {}),
+    };
+    render(<FloatingOverlay bridge={bridge} />);
+
+    await act(async () => {
+      emit('session', lecture('a', 'Lecture A'));
+      emit('segment', { lecture_id: 'a', start_ms: 5000, seq_index: 1, raw_text: 'Original A caption' });
+      emit('catchup', { lecture_id: 'a', window_minutes: 3, summary_zh: 'Original A catchup' });
+    });
+    expect(screen.getByText('Original A caption')).toBeInTheDocument();
+    expect(screen.getByText('Original A catchup')).toBeInTheDocument();
+
+    await act(async () => {
+      emit('session', lecture('b', 'Lecture B'));
+      emit('segment', { lecture_id: 'a', start_ms: 10000, raw_text: 'Late A caption' });
+      emit('catchup', { lecture_id: 'a', window_minutes: 3, summary_zh: 'Late A catchup' });
+      emit('bookmark', { lecture_id: 'a', timestamp_ms: 10000, tag: 'confused' });
+    });
+    expect(screen.getByText(/Lecture B/)).toBeInTheDocument();
+    expect(screen.getByText('Waiting for lecture audio stream...')).toBeInTheDocument();
+    expect(screen.queryByText(/Original A|Late A|已打点/)).not.toBeInTheDocument();
+
+    await act(async () => {
+      emit('segment', { lecture_id: 'b', start_ms: 5000, seq_index: 2, raw_text: 'Current B caption' });
+      emit('segment', { lecture_id: 'b', start_ms: 2000, seq_index: 1, raw_text: 'Earlier B caption', zh_translation: 'Late translation' });
+      emit('segment', { lecture_id: 'b', start_ms: 5000, seq_index: 2, raw_text: 'Current B caption', zh_translation: 'Current translation' });
+    });
+    expect(screen.getByText('Current B caption')).toBeInTheDocument();
+    expect(screen.getByText('Current translation')).toBeInTheDocument();
+    expect(screen.queryByText(/Earlier B|Late translation/)).not.toBeInTheDocument();
   });
 });

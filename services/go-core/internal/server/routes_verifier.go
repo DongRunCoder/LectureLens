@@ -43,7 +43,6 @@ func (s *Server) handleVerifyQuestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.CourseID = r.PathValue("courseId")
-	body.DeepSeekKey, _ = s.resolveChatKey()
 	rep, err := s.deps.Verifier.VerifyQuestionWithCodeAct(r.Context(), body)
 	if err != nil {
 		writeRepoError(w, err)

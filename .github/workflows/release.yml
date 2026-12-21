@@ -50,12 +50,21 @@ jobs:
           python-version: '3.12'
 
       - run: npm ci
-      - run: uv sync --extra dev --directory services/py-worker
+      - run: uv sync --locked --extra dev --directory services/py-worker
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
 
-      - name: Stage release bundle
+      - name: Package Windows x64
+        if: runner.os == 'Windows'
+        run: npm run package:windows
+
+      - name: Test installed Windows application with an empty profile
+        if: runner.os == 'Windows'
+        run: npm run test:windows-package
+
+      - name: Stage developer bundle
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p "release-out/lecture-lens-${{ matrix.target }}"
@@ -76,6 +85,7 @@ jobs:
         with:
           name: release-${{ matrix.target }}
           path: |
+            release-out/*.zip
             release-out/*.tar.gz
             release-out/*.sha256
           if-no-files-found: error

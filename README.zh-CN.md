@@ -4,20 +4,51 @@
 
 **面向留学生的本地优先 AI 课堂学习助手与自进化备考教练**
 
+*实时双语悬浮字幕 · Diff-Guard 课件对齐与口音精修 · Agentic 混合 RAG 与前置图谱 · CodeAct SymPy 数学验算 · 可断点续跑的多 Agent 期末冲刺 · Codex MCP*
+
 [English](./README.md) | **简体中文**
 
 [![CI](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml/badge.svg)](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/Release-v0.2.4-2563eb)](https://github.com/DongRunCoder/LectureLens/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-![Stack](https://img.shields.io/badge/Stack-Electron%20%7C%20React%2019%20%7C%20Go%20%7C%20Python-blue)
-![AI](https://img.shields.io/badge/Models-DeepSeek%20%7C%20SiliconFlow%20%7C%20DashScope-6f42c1)
-![Protocol](https://img.shields.io/badge/MCP-Codex%20CLI%20%26%20Canvas%20LMS-0ea5e9)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569)
+![Stack](https://img.shields.io/badge/Stack-Electron%20%7C%20React%2019%20%7C%20Go%20%7C%20Python-0ea5e9)
 ![Storage](https://img.shields.io/badge/Storage-Local--First%20SQLite%20WAL%2BFTS5-10b981)
+![Protocol](https://img.shields.io/badge/MCP-Codex%20CLI%20%26%20Canvas%20LMS-7c3aed)
+
+[为什么做 LectureLens](#为什么做-lecturelens) · [界面效果](#界面效果一览) · [系统架构](#系统架构与-agent-工程) · [实测指标](#实测性能与稳定性v024) · [快速开始](#快速开始) · [Codex MCP](#接入-codex-climcp)
+
+<br />
+
+<img src="./docs/screenshots/01-review-workbench-light.png" alt="LectureLens 课后精修工作台与双模 KaTeX 原页预览" width="96%" />
+
+*全新 macOS 质感浅色/深色桌面工作台：课后三栏音画对齐精修 + 右侧双模原页抽屉（PDF 鉴权图 / PPTX 结构化卡片与本地 KaTeX 公式排版）。*
 
 </div>
 
-**LectureLens** 是一款专为英文授课理工科、CS 与商科定量留学生打造的原生桌面端 AI 学习工作台。它打通 **课前双语预热 → 课中实时双语字幕与救场 → 课后 PPT/PDF 公式 OCR 与字幕防幻觉精修 → 考情预测、CodeAct 验算与 FSRS 自进化刷题 → 跨课程学习性价比（Study ROI）与 Codex MCP 联动** 全链路；所有录音、课件与 API Key 全部本地存储并经系统钥匙串加密。
+---
 
-> **项目历史**：原 Demo 基线已完整归档于分支 `archive/anna-demo` 及历史标签 `v0.1.0` / `v0.1.1`。
+## 为什么做 LectureLens
+
+海外全英文理工科、CS 与商科定量课程节奏极快，教授口音重、PPT 公式密集、期末复习资料零散；而普通套壳聊天工具往往在数学推导上产生幻觉、校园网断连丢录音，并把个人课件锁在云端 SaaS 中。
+
+| 留学生与工程痛点 | LectureLens 的真实解法 |
+| :--- | :--- |
+| **语速快、口音重、走神就跟不上** | 置顶毛玻璃 **悬浮双语字幕条 v2**（双行防闪烁中英字幕、防死锁点击穿透 + `Ctrl/Cmd+Shift+U` 紧急解锁）、`Alt+M` 一键回溯近 3 分钟 **「刚才漏听了什么」**、课后 **Diff-Guard** 对齐课件修正口音误词（原始 `raw_text` 永久不可篡改）。 |
+| **密集公式 PPT 与纯扫描真题难整理** | 分层解析 `.pdf` / `.pptx`（文本、表格、演讲者备注、扫描页、LaTeX 公式），4 并发 Vision OCR + 幻觉退化自动容灾 + 离线 **RapidOCR**，所有引用胶囊一键拉出双模原页侧抽屉核对。 |
+| **AI 做题爱编公式、引用张冠李戴** | **Agentic 混合 RAG + GraphRAG + 可选精排** 严格核验本地证据来源；**CodeAct** 在 AST 受限 Python 沙盒（5 秒超时强杀）内用 SymPy/NumPy 独立验算标量答案、基本算术与单变量多项式求导。 |
+| **单一云 API 波动或欠费导致中断** | **四级容灾路由**（DeepSeek → 硅基流动 → 阿里云百炼 → 自定义 HTTPS 网关）自带端点熔断器 + 本机回环 **Ollama / LM Studio** 轻量任务兜底 + **零 Key 离线可用**（SQLite FTS5、RapidOCR、ONNX Silero VAD、CPU `int8` `faster-whisper`）。 |
+| **多 Agent 失控烧钱、崩溃重头跑** | SQLite 持久化的 **期末冲刺多 Agent 工作流** 先出规划等待 **HITL 人工审批**（并发审批 HTTP 409 防重），崩溃重启自动恢复为 `paused_recovered`，硬性限制调用次数与费用上限（默认 25 次 / \$0.15），并支持 **OpenTelemetry OTLP JSON** 导出。 |
+
+---
+
+## 界面效果一览
+
+| **自进化考点预测与多 Agent 期末冲刺（深色）** | **AgentOps · 8 项离线基准 100% 与黄金评测台（浅色）** |
+| :---: | :---: |
+| <img src="./docs/screenshots/02-exam-sprint-dark.png" alt="考点预测与多 Agent 期末冲刺工作流" width="100%" /> | <img src="./docs/screenshots/03-agentops-observability-light.png" alt="AgentOps 评测台与黄金数据集" width="100%" /> |
+| **四级容灾路由、熔断健康灯与本地模型中心（深色）** | **置顶透明双语悬浮字幕条 v2（课中低打扰模式）** |
+| <img src="./docs/screenshots/04-settings-routing-dark.png" alt="四级容灾设置与本地模型中心" width="100%" /> | <img src="./docs/screenshots/05-floating-overlay-v2.png" alt="置顶双语悬浮字幕条 v2" width="100%" /> |
 
 ---
 
@@ -27,81 +58,130 @@
 
 | 阶段 | 核心能力 |
 | :--- | :--- |
-| **课前预热** | 上传 `.pdf` / `.pptx` 课件（超长总复习课件自动全文档分层采样），生成 3 分钟中英双语导学，并自动抽取专业英文术语注入课程热词库，显著提升听课转写与翻译准确度。 |
-| **课中低打扰听课** | 主工作台 + 置顶透明悬浮双语字幕条（SSE 双端实时同步）；支持麦克风 / 系统内录（Zoom / Teams / Panopto）/ 混合采集，音频每 5 秒原子落盘至本地保险箱（断网/闪退零丢失），三级 ASR 兜底（云端 → 本地 `faster-whisper` → 离线排队）；内置 5 分钟滚动大纲、口头考点/DDL 雷达、`Alt+M` 走神救场卡与 `Alt+S` 黑板截屏 OCR。 |
-| **课后 PPT 精修** | `.pdf` / `.pptx` 分层解析（支持文本、表格、演讲者备注、纯扫描件与密集 LaTeX 公式；4 线程并发 Vision OCR + VLM 幻觉退化自动切级容灾 + SHA-256 去重）。基于单调 DP 实现音画对齐，通过 **Diff-Guard** 精准修复教授口音误识别词（`raw_text` 永久不可篡改，独立 Critic Agent 复核，支持单句一键采纳/还原）。 |
-| **自进化备考教练** | 增量抽取作业、往年真题（含 100% 纯扫描 PDF）与分周复习资料，构建四维全溯源考点热力图。支持全英文 **选择 + 判断 + 计算/推导大题** 模拟卷（附中英专业术语提示），内置 **CodeAct SymPy/NumPy 计算沙盒** 自动抓错纠偏，支持 AI 批改与 **FSRS v4.5-lite** 遗忘曲线自进化（跳过已掌握项、自动靶向历史错因）。 |
+| **课前双语预热** | 上传 `.pdf` / `.pptx` 课件（超长复习课件自动全文档分层采样），生成 3 分钟中英双语导学，并自动提取专业术语注入课程 ASR 热词库。 |
+| **课中低打扰听课** | 实时 ASR 支持切换 `bailian` / `deepgram` / `local_vad` / `auto`，句末预览与流式译文通过 SSE 独立推送；音频按约 5 秒分片本地持久化落盘，断网或重启后自动续传。配合 `Alt+1/2/3` 书签、`Alt+M` 救场卡与 `Alt+S` 黑板公式截屏 OCR。 |
+| **课后课件精修** | 单调 DP 实现音画与 PPT 页码对齐，**Diff-Guard** 结合课程术语精准纠偏口音误识别词（保留原音按句回听、Critic Agent 复核、一键采纳/还原）。重复采纳的修正通过 **零 Token 教授口音 RSI** 自动反哺下节课实时热词。 |
+| **自进化备考教练** | 增量抽取作业、往年真题（含纯扫描 PDF）与复习提纲构建四维全溯源考点热力图，生成带双语术语提示的全英文模拟卷（**选择 + 判断 + 计算/推导大题**），结合 **CodeAct 验算** 与 **FSRS v4.5-lite** 自适应复习调度。 |
+| **跨课程 Study ROI** | 自动发现多门课之间的同源数学/算法核心（如 ML ↔ 线性代数 ↔ 算法 ↔ 金融计量），按综合权重与掌握缺口排序最高性价比复习节点，并桥接跨课符号差异。 |
 
-### 2. Multi-Agent 与本地工程亮点
+### 2. 生产级 Agent 与桌面工程亮点
 
-- **三级多厂商无缝容灾（BYOK）**：
-  - **推理 / 对话**：DeepSeek 官方（`deepseek-chat` / `deepseek-reasoner`）→ 硅基流动（`DeepSeek-R1` 45s 限时熔断 → `DeepSeek-V3` 快速回退）→ 阿里云百炼（`deepseek-v3` / `deepseek-r1`）→ 本地离线兜底。
-  - **视觉 / OCR**：DeepSeek 官方（`deepseek-flash`）→ 硅基流动（`DeepSeek-OCR` → `Qwen2.5-VL-72B`）→ 阿里云百炼（`qwen-vl-plus`）→ 本地 RapidOCR / 纯文本，内置重复循环与乱码幻觉自动检出切级。
-  - **云端编码（Embedding）**：硅基流动（`BAAI/bge-m3`，1024 维）/ 阿里云百炼（`text-embedding-v3`）/ 任意 OpenAI 兼容端点 → 本地双语词典 + SQLite FTS5 兜底。
-- **Agentic 混合 RAG 与前置概念图谱（GraphRAG）**：云端向量余弦检索与 FTS5 经 RRF 融合，结合课程先修知识图谱（DAG）定位根因，ReAct 工具调用带强制收尾综合与零伪造引用核验护栏（`[Slide N · 文件名]`）。
-- **CodeAct Python 隔离计算沙盒**：四层安全沙盒（AST 纯计算白名单、禁网禁 IO、5 秒强杀、内置 `SymPy` / `NumPy`），可自动拦下大模型算术幻觉并触发 Critic 自愈重试，同时支持学生公式/数值符号等价校验。
-- **苏格拉底多轮辅导与长期认知记忆**：L0→L3 渐进防剧透追问、长对话自动上下文压缩、持久双语学习偏好记忆，并与 FSRS 掌握度双向同步。
-- **跨课程共享知识点与学习性价比引擎（Study ROI）**：自动识别多门课之间的同源数学/算法核心（如强化学习 ↔ 机器学习 ↔ 算法 ↔ 金融计量），按综合权重与掌握缺口排序最高性价比知识点并生成符号对照桥接卡。
-- **有界可验证 RSI 自我进化**：自动采集真实失败轨迹、用户精修反馈与高频错因，经 Reflector → Mutator → 安全红线门控迭代学科 `SKILL.md`、双语规则与验算宏，严格执行人工审批晋升（HITL）与一键回滚。
-- **双向 MCP 协议（Codex CLI + Canvas LMS）**：Go Core 原生支持 `--mcp-stdio` 与 `POST /mcp`（暴露 8 个只读学习/检索/错因/跨课 ROI 工具供 **Codex CLI** 直连）；支持只读同步 Canvas LMS（附内置 3 门课沙盒一键体验）。
-- **AgentOps 可观测与成本账本**：全链路调用树 Trace 检视、8 项 0-Token 离线基准 + 真实 LLM-as-a-Judge 评测台与跨版本对比、一页纸 Cheat Sheet / Anki CSV / 教授英文邮件与 Office Hour 口语提纲导出、DeepSeek 实时余额查询与分功能 Token/缓存/费用台账。
+- **四级多厂商容灾与熔断器**：覆盖 DeepSeek 官方、硅基流动、阿里云百炼、自定义公网 HTTPS 网关及回环 Ollama / LM Studio，端点冷却状态实时呈现在 `routes_health` 与侧边栏健康指示灯中。
+- **上下文工程与流式体验**：导师、课程问答与课堂救场全面支持 SSE 流式输出（可随时中断、折叠展示推理思考链），显式计量槽位 Token 预算、裁剪记录与服务商缓存命中率。
+- **可断点续跑的 HITL 多 Agent 工作流**：期末冲刺流水线（`Planner → 人工审批 → Retriever → Author → CodeAct 验算 → Coach`）逐步落盘 SQLite (`v23`)，支持崩溃续跑与硬预算保护。
+- **黄金集回归门禁与 OTel 可观测**：支持将真实提问/轨迹一键沉淀为课程黄金用例，开展 `golden` / `golden_ab` 四维回归对比（Skill 晋升前强制门禁）并导出标准 **OTLP JSON**。
+- **原生桌面打磨**：无边框自定义标题栏、可折叠侧边栏 + 全局课程切换器、`Ctrl/Cmd+K` 全局命令面板、3 步首次启动引导向导、浅色/深色/跟随系统三态与本地打包 KaTeX 渲染。
+
+> 完整架构与模块设计解析见 **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)** · 版本更新记录见 **[CHANGELOG.md](./CHANGELOG.md)**
 
 ---
 
-## 架构概览
+## 系统架构与 Agent 工程
+
+```mermaid
+flowchart LR
+  UI["Electron + React 19<br/>Tailwind v4 · Radix · KaTeX<br/>主工作台 + 悬浮字幕条 v2"]
+  Core["Go Core (127.0.0.1)<br/>SQLite WAL+FTS5 v23 · SSE/WS<br/>RAG · FSRS · 工作流 · MCP"]
+  Py["Python 3.12 Worker<br/>PyMuPDF · python-pptx · RapidOCR<br/>ONNX VAD · faster-whisper · SymPy"]
+  LLM["四级云端容灾 + 本机模型<br/>DeepSeek · 硅基流动 · 百炼<br/>自定义 HTTPS · 回环 Ollama"]
+
+  UI <-- "Bearer + Origin 鉴权" --> Core
+  Core <-- "受托管本地 RPC" --> Py
+  Core --> LLM
+```
 
 ```text
-apps/desktop/          Electron 安全桌面壳（contextIsolation/sandbox、双窗口、全局快捷键、OS 钥匙串、系统内录与截屏 IPC）
-apps/web/              React 19 + TypeScript + Vite 双入口前端（主工作台 + 置顶透明悬浮字幕条）
-services/go-core/      纯 Go 核心后端（CGO_ENABLED=0、SQLite WAL+FTS5 v4、Token/Origin 鉴权、RAG/备考/FSRS/跨课/RSI/MCP）
-services/py-worker/    Python 轻量 Worker（uv 管理、PyMuPDF、python-pptx、并发 Vision OCR、SymPy/NumPy AST 沙盒、可选 RapidOCR/Whisper）
-scripts/               构建、开发一键启动与三进程联合烟测脚本
-.github/workflows/     Windows / macOS / Linux 三平台 CI 与 Release 流水线
+apps/desktop/          Electron 安全桌面壳（contextIsolation/sandbox、双窗口、全局快捷键、OS 钥匙串、录音持久化）
+apps/web/              React 19、TypeScript、Vite、Tailwind v4、Radix UI、Lucide、本地 KaTeX（工作台与悬浮字幕条 v2）
+services/go-core/      Go 1.24+、SQLite WAL+FTS5 v23、WS/SSE 流式推送、混合 RAG、FSRS、多 Agent 工作流、黄金评测、RSI 与 MCP
+services/py-worker/    Python 3.12+、PyMuPDF、python-pptx、RapidOCR、ONNX Silero VAD、faster-whisper (int8)、CodeAct AST 沙盒
+scripts/               构建、三进程冒烟与并发压测、Windows x64 事务型打包与升级验收脚本
+docs/                  技术架构深度文档与真实高清产品截图
+.github/workflows/     Windows / macOS / Linux 三平台 CI 与自动 Release 流水线
 ```
+
+---
+
+## 实测性能与稳定性（`v0.2.4`）
+
+在 Windows x64 上通过 `node scripts/test-sprint-recovery.mjs --stress` 驱动 **真实 Go Core、真实 SQLite v23 与真实 Python Worker**，在三门课程上并发运行 12 个读取客户端与 3 个冲刺工作流客户端（含并发审批 HTTP 409 防重断言与 36 题 CodeAct 验算）：
+
+| 测量项 | 样本数 | P50 | P95 | 最大值 |
+| :--- | ---: | ---: | ---: | ---: |
+| 混合 RAG 检索 | 1,200 | 5 ms | 15 ms | 25 ms |
+| 救场流式 SSE 首段正文 | 1,200 | 3 ms | 11 ms | 17 ms |
+| 救场流式 SSE 完整响应 | 1,200 | 19 ms | 33 ms | 63 ms |
+| 端到端多 Agent 期末冲刺 | 12 | 4,020 ms | 4,047 ms | 4,047 ms |
+
+*说明：压测采用本机回环模拟模型以隔离引擎本身开销，不包含外部云厂商推理时延、公网波动或费用。*
+
+**全仓自动化验证门禁**：Go Core（24 个测试包，禁用缓存）· Python Worker（35 个 pytest 用例）· Web 前端（14 个测试文件 / 52 用例）· Desktop 主进程（16 用例）· 三进程强杀恢复冒烟 + Windows 空白目录安装版 E2E 与 `v19/v20 → v23` 升级回滚实测。
 
 ---
 
 ## 快速开始
 
-### 环境要求
-- **Node.js** 20+
-- **Go** 1.24+
-- **uv**（Python 3.11+ 依赖管理）
+### 方式一 · 安装 Windows x64 发行版（推荐，零门槛）
 
-### 安装、验证与启动
+1. 前往 **[Releases](https://github.com/DongRunCoder/LectureLens/releases)** 下载 `lecture-lens-windows-x64.zip` 并完整解压。
+2. 双击运行 **`Install LectureLens.exe`**，安装至当前用户的 `%LOCALAPPDATA%\Programs\LectureLens` 并自动创建开始菜单快捷方式（也可直接运行解压目录中的 `app\LectureLens.exe`）。
+3. 学习资料独立存放在 `%APPDATA%\LectureLens\data`，覆盖升级与回滚均不删数据。
+
+> **内置精简离线运行时**：Windows 安装包已自带 Electron、Go Core、Python 3.12、**RapidOCR**、**ONNX Silero VAD** 与 CPU `int8` 版 **`faster-whisper`**（刻意剔除 PyTorch、CUDA、cuDNN 与语音权重以保持精简）。离线转写前可在 **设置 → 本地离线模型中心** 按需一键下载 Whisper 模型（支持断点续传与 SHA-256 校验）。
+
+<details>
+<summary><strong>事务型升级、自动备份与一键回滚说明（Windows）</strong></summary>
+
+- 覆盖安装前请先退出 LectureLens 及连接同一工作区的 MCP 客户端。
+- 首次启动遇到数据库结构升级时，应用会先在工作区同级生成已校验的 `data.before-upgrade-v*.zip`（排除 `models/` 与 `cache/`），再在单个 SQLite 事务内原子迁移。
+- 安装中断后，只需用相同安装目录和资料目录重新运行新版安装器即可无缝续装。
+- 如需切回保留的兼容程序版本（完整保留当前数据），退出应用后在解压目录执行 PowerShell：
+  ```powershell
+  & '.\Install LectureLens.exe' --silent --destination '<安装目录>' --rollback
+  ```
+  *（自定义资料路径请补加 `--data-dir '<资料目录>\data'`。）*
+
+</details>
+
+### 方式二 · 从源码构建、测试与运行（Windows / macOS / Linux）
+
+**环境要求**：Node.js `22.22.2+`（22.x LTS）· Go `1.24+` · `uv` 与 Python `3.12+`
 
 ```bash
 # 1. 安装前端与桌面端依赖
-npm install
+npm ci
 
-# 2. 同步 Python Worker 依赖（可选安装离线扩展：--extra ocr --extra asr）
-uv sync --extra dev --directory services/py-worker
+# 2. 同步 Python Worker 依赖（如需本地 OCR/Whisper 离线能力，附加 --extra ocr --extra asr）
+uv sync --locked --extra dev --directory services/py-worker
 
 # 3. 构建全部组件（Web + Electron Main + Go Core）
 npm run build
 
-# 4. 运行全量类型检查与五套自动化测试（Go + Python + Web + Desktop + 三进程烟测）
+# 4. 运行类型检查与全量五套自动化测试
 npm run typecheck
 npm test
 
-# 5. 一键启动桌面开发模式
+# 5. 启动桌面开发模式
 npm run dev
 ```
 
+*（在 Windows x64 构建机上运行 `npm run package:windows` 与 `npm run test:windows-package` 即可构建并实机验证完整发行包。）*
+
 ---
 
-## 模型与密钥配置（自带 Key，系统钥匙串加密）
+## 模型与密钥配置（BYOK）及零 Key 离线模式
 
-所有 API Key 均在桌面端 **设置** 面板填写，通过操作系统钥匙串（Windows DPAPI / macOS Keychain / Linux Secret Service）加密保存，并具备三层“防误填 + 全链路脱敏”护栏，**绝不以明文写入磁盘、数据库或日志**。
+所有 API Key 均在桌面端 **设置** 页面按需填写，使用操作系统钥匙串（Windows DPAPI / macOS Keychain / Linux Secret Service）加密保管，**绝不以明文写入磁盘、SQLite 或日志**。
 
-| 服务商 | 在三级链路中的角色 | 说明 |
+| 服务商 | 定位 | 说明 |
 | :--- | :--- | :--- |
-| **DeepSeek 官方** *（推荐）* | 一级推理、对话与视觉 OCR | 支持 0-Token 实时余额与一键连通测试 |
-| **硅基流动 SiliconFlow** *（推荐）* | 二级推理/OCR 容灾 + `BAAI/bge-m3` 编码模型 | 内置一键预设与 0-Token 模型目录连通探测 |
-| **阿里云百炼 DashScope** *（可选）* | 三级推理/OCR/编码兜底 | 仅需兼容 API Key，不收集阿里云 AK/SK |
-| **云端 ASR / Canvas LMS** *（可选）* | 实时云端听写 / LMS 只读同步 | 未配置时自动降级本地音频保险箱排队与内置沙盒课 |
+| **DeepSeek 官方** *（推荐）* | 一级推理、对话与视觉 OCR | 支持 0-Token 实时余额查询与连通测试 |
+| **硅基流动 SiliconFlow** *（推荐）* | 二级推理/OCR 容灾 + `BAAI/bge-m3` 编码 | 内置一键预设与 0-Token 模型目录探测 |
+| **阿里云百炼 DashScope** *（可选）* | 三级推理 / OCR / 编码兜底 | 仅需 OpenAI 兼容 API Key，不收集 AK/SK |
+| **自定义 HTTPS / 本机 Ollama** | 四级网关或本机轻量路由 | 公网 HTTPS 兼容网关或仅回环访问的 Ollama / LM Studio |
+| **百炼 / Deepgram ASR · Canvas LMS** | 实时云端听写 / LMS 只读同步 | 未配置时自动启用本地录音缓冲队列与三门课演示沙盒 |
 
-> **零 Key 离线可用**：即使不填任何 API Key，PDF/PPTX 解析、双语 FTS5 检索、SymPy 计算沙盒、FSRS 记录、CheatSheet/Anki 导出与离线评测台仍可完整本地运行。
+> **零 Key 纯离线可用**：不配置任何 API Key 也可开箱启动——`.pdf`/`.pptx` 解析、RapidOCR、双语 FTS5 本地检索、SymPy CodeAct 计算沙盒、FSRS 复习追踪、Cheat Sheet / Anki CSV 导出以及 8 项离线评测基准全部 100% 本地运行。
 
 ---
 
@@ -109,33 +189,47 @@ npm run dev
 
 | 快捷键 | 功能 |
 | :--- | :--- |
-| `Ctrl/Cmd + Shift + L` | 显隐置顶透明双语悬浮字幕条 |
-| `Alt + 1` / `Alt + 2` / `Alt + 3` | 绑定当前时间戳快速打书签（`❓ 听不懂` / `⭐ 重点` / `📝 作业 DDL`） |
-| `Alt + M` | 一键生成最近 2～5 分钟「刚才没听懂」双语救场卡 |
+| `Ctrl/Cmd + K` | 唤起全局命令面板（秒切课程、页面与高频动作） |
+| `Ctrl/Cmd + Shift + L` | 显隐置顶透明双语悬浮字幕条 v2 |
+| `Ctrl/Cmd + Shift + U` | 紧急解除悬浮字幕条的点击穿透锁定 |
+| `Alt + 1` / `Alt + 2` / `Alt + 3` | 绑定当前课堂时间戳快速打书签（`❓ 听不懂` / `⭐ 重点` / `📝 作业 DDL`） |
+| `Alt + M` | 一键生成近 2～5 分钟「刚才漏听了什么」双语救场卡 |
 | `Alt + S` | 一键截取黑板/屏幕并自动执行 LaTeX OCR |
 
 ---
 
 ## 接入 Codex CLI（MCP）
 
-可直接将 **Codex CLI** 连接到你的本地 LectureLens 课程知识库（纯本地 `stdio` 只读协议）：
+可直接将 **Codex CLI**（或任意 stdio/HTTP MCP 客户端）连接至本地 LectureLens 知识库，暴露 **8 个只读学习工具**：
 
 ```bash
 codex mcp add lecturelens -- "<路径>/lecture-lens-core" --mcp-stdio --data-dir "<你的 LectureLens 数据目录>"
 ```
 
-应用内 **MCP / 集成** 面板已自动生成匹配本机路径的一键命令与 `config.toml` 配置段。
+在应用内 **MCP 与生态** 面板中可一键复制匹配当前本机路径的命令与 `config.toml`，并直接执行 stdio 协议自检。
 
 ---
 
-## 安全与隐私设计
+## 安全、隐私与本地备份
 
-- **本地优先存储**：全部录音分片、课件、笔记、向量与轨迹均保存在本机 SQLite（`WAL + FTS5`）。
-- **钥匙串加密 + 三层防误填脱敏**：密钥仅存 OS 钥匙串；非密钥配置栏自动拦截误粘贴的 `sk-...`；所有错误横幅、容灾记录与用量表自动脱敏。
-- **回环鉴权与沙盒隔离**：Go Core 仅监听 `127.0.0.1` 并强制校验单次启动随机 Bearer Token 与 Origin 白名单；CodeAct 运行在 AST 受限 Python 沙盒并设 5 秒超时强杀。
+- **本地优先存储**：录音与课件原件保存在本地目录，学习记录、检索索引、FSRS 日程与调用轨迹存于本地 SQLite（`WAL + FTS5`，结构 `v23`）。仅在调用你主动配置的云端能力时才向对应服务商发送所需片段。
+- **三层密钥护栏**：OS 钥匙串托管（`safeStorage`）、非密钥字段误粘贴拦截，以及错误横幅、调用日志与 OTLP 导出的全链路 `sk-...` / `Bearer ...` 自动脱敏。
+- **进程与沙盒隔离**：Electron 启用 `contextIsolation: true`、`sandbox: true` 与严格 CSP；Go Core 仅监听 `127.0.0.1` 并强制校验单次启动随机 Bearer Token 与 Origin 白名单；CodeAct 运行在 AST 受限 Python 沙盒并设 5 秒超时强杀。
+- **安全 ZIP 备份与恢复**：在 **设置** 中一键备份或恢复完整工作区（自动排除 `models/` 与 `cache/`）。恢复先在临时目录验签，再切换并保留原工作区以支持一键找回。
+
+<details>
+<summary><strong>数据库迁移与历史版本说明</strong></summary>
+
+- 当前源码版本 **`0.2.4`** · SQLite 结构 **`v23`**（可通过 `GET /api/v1/system/status` 核对运行版本、功能开关、路由熔断健康度与本机模型探测结果）。
+- 从早期结构（`v5` / `v7` / `v8`）升级：旧版无端点归属的向量缓存会在升级时安全清理（原始课件与转写完整保留，可在 **AI 导师与图谱** 一键重建）；精修确认按修订版本绑定；跨课复习提示按课程独立保存。
+- 早期演示原型基线归档在分支 `archive/anna-demo` 及标签 `v0.1.0` / `v0.1.1`。
+
+</details>
 
 ---
 
 ## 开源协议
 
 本项目基于 [MIT License](./LICENSE) 开源。© 2026 DongRunCoder.
+
+如果 LectureLens 帮你扛过了语速飞快的全英文课堂，或者为你的本地优先 Multi-Agent 工程提供了参考，欢迎点一颗 ⭐ 支持！

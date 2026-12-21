@@ -1,0 +1,82 @@
+{
+  "mirrors": [
+    "https://huggingface.co",
+    "https://hf-mirror.com"
+  ],
+  "redirects": [
+    "huggingface.co",
+    "hf-mirror.com",
+    "cas-bridge.xethub.hf.co",
+    "us.aws.cdn.hf.co",
+    "cdn-lfs.hf.co",
+    "cdn-lfs-us-1.hf.co",
+    "cdn-lfs-eu-1.hf.co",
+    "cdn-lfs.huggingface.co"
+  ],
+  "models": [
+    {
+      "id": "whisper-small.en-int8",
+      "repo": "trenchstravy/faster-whisper-small.en-int8",
+      "revision": "e929a0a9a2a1e26dcf2ecc6b0cd4ad5519a43e4c",
+      "files": [
+        {
+          "name": "config.json",
+          "size": 2657,
+          "sha256": "666a9605530ac1f61fa8177f3702b4dacec9966749e42610839fcc32661d5fae"
+        },
+        {
+          "name": "preprocessor_config.json",
+          "size": 184990,
+          "sha256": "9b5cd03a36fbb8a627c64d98a5b5b126ead95a77720723944487311f0110b666"
+        },
+        {
+          "name": "tokenizer.json",
+          "size": 2405679,
+          "sha256": "5eb60cec1e77aeeb6869a2bb5a8e01a84c3fe5d072d75369343021fe6f5310d0"
+        },
+        {
+          "name": "vocabulary.json",
+          "size": 825480,
+          "sha256": "4dadfee7c4a871665f65c06037f5f5ec893fb2d7f5eb4cf11063618e31dbe11a"
+        },
+        {
+          "name": "model.bin",
+          "size": 244611857,
+          "sha256": "364f8c89f46a07508c2c9de69418816335e1e170cd06555716c927facfa9d74a"
+        }
+      ]
+    },
+    {
+      "id": "whisper-large-v3-turbo-int8",
+      "repo": "Zoont/faster-whisper-large-v3-turbo-int8-ct2",
+      "revision": "846f74797293e5f605d509a6ab5395a1f2f2874e",
+      "files": [
+        {
+          "name": "config.json",
+          "size": 2487,
+          "sha256": "27ec8ecb8ba05f3ac81522a7a035bd5ab19a5b567640bf68ccec90ded4fc1726"
+        },
+        {
+          "name": "preprocessor_config.json",
+          "size": 340,
+          "sha256": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"
+        },
+        {
+          "name": "tokenizer.json",
+          "size": 2710337,
+          "sha256": "297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd"
+        },
+        {
+          "name": "vocabulary.json",
+          "size": 1119981,
+          "sha256": "697ee5a65726e46b4d294d1a243d98e1878f5d81caba17891b1c5ebab7a912a9"
+        },
+        {
+          "name": "model.bin",
+          "size": 814054531,
+          "sha256": "7482f978f9493b93b3d0bf68a148a1a62ca02547e8ee981358ff8ef2de8a9418"
+        }
+      ]
+    }
+  ]
+}

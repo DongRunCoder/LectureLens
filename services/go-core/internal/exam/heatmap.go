@@ -14,7 +14,7 @@ import (
 
 type HeatmapTopic struct {
 	Topic              string   `json:"topic"`
-	ExamWeight         float64  `json:"exam_weight"`       // 0..100 (4D course importance)
+	ExamWeight         float64  `json:"exam_weight"` // 0..100 (4D course importance)
 	PastExamHits       int      `json:"past_exam_hits"`
 	HomeworkHits       int      `json:"homework_hits"`
 	LectureCueHits     int      `json:"lecture_cue_hits"`
@@ -34,12 +34,18 @@ type HeatmapTopic struct {
 	SourceRefs         []string `json:"source_refs"`
 }
 
+// SkipsTargetedPractice reports whether a mastered topic is still fresh enough to omit.
+// A manual mastery classification does not erase the FSRS review date.
+func (t HeatmapTopic) SkipsTargetedPractice() bool {
+	return t.MasteryStatus == "mastered" && !t.DueForReview
+}
+
 type ProfessorProfile struct {
-	StyleSummaryZh string             `json:"style_summary_zh"`
-	TypeBreakdown  map[string]int     `json:"type_breakdown"`
-	TopFocusTopics []string           `json:"top_focus_topics"`
-	AdviceZh       string             `json:"advice_zh"`
-	GeneratedAI    bool               `json:"generated_ai"`
+	StyleSummaryZh string         `json:"style_summary_zh"`
+	TypeBreakdown  map[string]int `json:"type_breakdown"`
+	TopFocusTopics []string       `json:"top_focus_topics"`
+	AdviceZh       string         `json:"advice_zh"`
+	GeneratedAI    bool           `json:"generated_ai"`
 }
 
 type HeatmapReport struct {
@@ -80,18 +86,22 @@ func (e *Engine) ComputeHeatmap(ctx context.Context, courseID string) (HeatmapRe
 	if err != nil {
 		return HeatmapReport{}, err
 	}
+	topicKey, err := e.repo.MasteryTopicKeyForCourse(ctx, courseID, masteryRows)
+	if err != nil {
+		return HeatmapReport{}, err
+	}
 	bookmarks, _ := e.repo.ListCourseConfusedBookmarks(ctx, courseID)
 	segments, _ := e.repo.ListCourseSegments(ctx, courseID, 350)
 	radar := llm.ScanLocalRadar(segments)
 
 	masteryByKey := make(map[string]repo.TopicMastery, len(masteryRows))
 	for _, m := range masteryRows {
-		masteryByKey[strings.ToLower(strings.TrimSpace(m.Topic))] = m
+		masteryByKey[topicKey(m.Topic)] = m
 	}
 
 	accs := make(map[string]*topicAcc)
 	ensure := func(name string) *topicAcc {
-		key := strings.ToLower(strings.TrimSpace(name))
+		key := topicKey(name)
 		if key == "" {
 			return nil
 		}
@@ -140,7 +150,7 @@ func (e *Engine) ComputeHeatmap(ctx context.Context, courseID string) (HeatmapRe
 		}
 		lowerQuote := strings.ToLower(r.QuoteEn)
 		for key, a := range accs {
-			if strings.Contains(lowerQuote, key) {
+			if strings.Contains(lowerQuote, strings.ToLower(key)) {
 				a.cueHits++
 				sec := r.TimestampMS / 1000
 				a.addRef(fmt.Sprintf("课堂口头考点 @ %02d:%02d", sec/60, sec%60))
@@ -152,7 +162,7 @@ func (e *Engine) ComputeHeatmap(ctx context.Context, courseID string) (HeatmapRe
 	for _, bm := range bookmarks {
 		lowerNote := strings.ToLower(bm.Note)
 		for key, a := range accs {
-			if lowerNote != "" && strings.Contains(lowerNote, key) {
+			if lowerNote != "" && strings.Contains(lowerNote, strings.ToLower(key)) {
 				a.confHits++
 				sec := bm.TimestampMS / 1000
 				a.addRef(fmt.Sprintf("个人 ❓ 打点 @ %02d:%02d", sec/60, sec%60))
@@ -174,7 +184,7 @@ func (e *Engine) ComputeHeatmap(ctx context.Context, courseID string) (HeatmapRe
 	}
 
 	topics := make([]HeatmapTopic, 0, len(accs))
-	masteredCnt, weakCnt, learningCnt := 0, 0, 0
+	masteredCnt, masteredDueCnt, weakCnt, learningCnt := 0, 0, 0, 0
 	for key, a := range accs {
 		examWeight := math.Round((rawScores[key]/maxRaw)*1000) / 10
 		m, hasM := masteryByKey[key]
@@ -210,13 +220,14 @@ func (e *Engine) ComputeHeatmap(ctx context.Context, courseID string) (HeatmapRe
 
 		wrongBoost := math.Min(25.0, float64(wrongCnt)*7.5)
 		adaptive := examWeight*(1.15-0.90*mScore) + wrongBoost
-		if dueForReview && mOverride != "force_mastered" {
+		if dueForReview {
 			// FSRS forgetting-curve urgency boost prevents pre-exam decay of previously learned topics.
 			adaptive += (1.0 - retrievability) * 35.0
 		}
 		if mStatus == "mastered" {
-			if dueForReview && mOverride != "force_mastered" {
+			if dueForReview {
 				adaptive = math.Min(adaptive, 48.0)
+				masteredDueCnt++
 			} else {
 				adaptive = math.Min(adaptive, 18.0)
 			}
@@ -262,18 +273,26 @@ func (e *Engine) ComputeHeatmap(ctx context.Context, courseID string) (HeatmapRe
 		if topics[i].AdaptivePriority != topics[j].AdaptivePriority {
 			return topics[i].AdaptivePriority > topics[j].AdaptivePriority
 		}
-		return topics[i].ExamWeight > topics[j].ExamWeight
+		if topics[i].ExamWeight != topics[j].ExamWeight {
+			return topics[i].ExamWeight > topics[j].ExamWeight
+		}
+		return topics[i].Topic < topics[j].Topic
 	})
 
 	topNames := make([]string, 0, min(5, len(topics)))
-	for _, t := range topics[:min(5, len(topics))] {
-		topNames = append(topNames, t.Topic)
+	for _, t := range topics {
+		if !t.SkipsTargetedPractice() {
+			topNames = append(topNames, t.Topic)
+			if len(topNames) == 5 {
+				break
+			}
+		}
 	}
 	profile := ProfessorProfile{
 		StyleSummaryZh: buildLocalProfileSummary(items, typeCounts, masteredCnt, weakCnt),
 		TypeBreakdown:  typeCounts,
 		TopFocusTopics: topNames,
-		AdviceZh:       fmt.Sprintf("当前已掌握 %d 个考点（后续靶向冲刺将自动跳过避重），建议优先攻克排名前列的 %d 个薄弱高权考点。", masteredCnt, weakCnt),
+		AdviceZh:       fmt.Sprintf("有 %d 个已掌握考点已到复习时间，%d 个未到期的已掌握考点可暂时跳过。建议优先复习到期考点和排名前列的 %d 个薄弱考点。", masteredDueCnt, masteredCnt-masteredDueCnt, weakCnt),
 		GeneratedAI:    false,
 	}
 
@@ -303,7 +322,7 @@ func (e *Engine) AnalyzeAndSave(ctx context.Context, courseID, deepseekKey strin
 				{
 					Role: "system",
 					Content: `Analyze the professor's exam preferences and student mastery heatmap from passive JSON data.
-Return strict JSON: {"style_summary_zh":"2-3 sentences on professor style & heavy question types","advice_zh":"2-3 sentences of adaptive study advice emphasizing weak high-weight topics and skipping mastered ones"}`,
+Return strict JSON: {"style_summary_zh":"2-3 sentences on professor style & heavy question types","advice_zh":"2-3 sentences emphasizing weak high-weight topics and reviewing every due_for_review topic, including mastered topics. Skip only mastered topics that are not due."}`,
 				},
 				{Role: "user", Content: string(payload)},
 			},

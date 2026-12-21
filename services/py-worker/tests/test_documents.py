@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import io
+import json
 import zipfile
 from pathlib import Path
 from typing import Any
 
 import pymupdf
+import pytest
 from fastapi.testclient import TestClient
 from pptx import Presentation
 
@@ -84,6 +87,29 @@ def test_parse_real_pdf_stratified_vision_and_usage(tmp_path: Path) -> None:
     assert "\\nabla J" in body["pages"][1]["enhanced_markdown"]
     assert len(body["vision_usages"]) == 1
     assert body["vision_usages"][0]["provider"] == "qwen"
+
+
+def test_long_pdf_can_defer_ocr_and_request_only_the_last_page(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "scanned-26.pdf"
+    with pymupdf.open() as doc:
+        for _ in range(26):
+            doc.new_page(width=150, height=100)
+        doc.save(str(pdf_path))
+
+    client = TestClient(create_app(token="tok-doc", vision_enhancer=_StubVision()))
+    headers = {"Authorization": "Bearer tok-doc", "X-Vision-Api-Key": "sk-qwen-test"}
+    initial = client.post("/v1/documents/parse", json={"file_path": str(pdf_path), "text_only": True}, headers=headers)
+    assert initial.status_code == 200
+    assert initial.json()["page_count"] == 26
+    assert initial.json()["vision_usages"] == []
+    assert all(page["vision_status"] == "pending" for page in initial.json()["pages"])
+
+    tail = client.post("/v1/documents/parse", json={"file_path": str(pdf_path), "page_numbers": [26]}, headers=headers)
+    assert tail.status_code == 200
+    assert tail.json()["page_count"] == 26
+    assert [page["page_no"] for page in tail.json()["pages"]] == [26]
+    assert tail.json()["pages"][0]["vision_status"] == "vision_api"
+    assert len(tail.json()["vision_usages"]) == 1
 
 
 def test_ocr_image_endpoint_validates_magic_bytes_and_returns_markdown(tmp_path: Path) -> None:
@@ -176,10 +202,10 @@ def test_vision_ocr_three_tier_failover_order() -> None:
     assert status_str == "vision_api"
     assert "v^*(s)" in md
     assert usage and usage["provider"] == "qwen"
-    # Verify strict priority order: DeepSeek Official -> SiliconFlow (DeepSeek-OCR, Qwen2.5-VL) -> DashScope Qwen-VL.
     assert [p for p, _ in calls] == ["deepseek", "siliconflow", "siliconflow", "qwen"]
     assert calls[0][1] == "deepseek-flash"
-    assert calls[1][1] == "deepseek-ai/DeepSeek-OCR"
+    assert calls[1][1] == "Qwen/Qwen3-VL-8B-Instruct"
+    assert calls[2][1] == "deepseek-ai/DeepSeek-OCR"
     assert calls[3][1] == "qwen-vl-plus"
 
 
@@ -227,6 +253,34 @@ def test_vision_ocr_rejects_degenerate_html_hallucination_and_fails_over() -> No
     assert "Problem 2 MAP" in md
     assert usage and usage["provider"] == "siliconflow"
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(("first_content", "finish_reason"), [
+    ("前半页 Partial OCR text with a missing ending", "length"),
+    ("}", "stop"),
+])
+def test_vision_ocr_rejects_missing_transcription_and_preserves_formula(monkeypatch, first_content, finish_reason) -> None:
+    requests: list[dict[str, Any]] = []
+    formula = r"定积分 Definite integral: \(\int_0^1 3x^2\,dx=1\)"
+
+    def reply(request, timeout):
+        payload = json.loads(request.data)
+        requests.append(payload)
+        incomplete = len(requests) == 1
+        content = first_content if incomplete else f"```markdown\n{formula}\n```"
+        return io.BytesIO(json.dumps({"choices": [{
+            "message": {"content": content}, "finish_reason": finish_reason if incomplete else "stop",
+        }]}).encode())
+
+    monkeypatch.delenv("LECTURE_LENS_SILICONFLOW_OCR_MODEL", raising=False)
+    monkeypatch.setattr("app.vision.urllib.request.urlopen", reply)
+    text, status_str, usage = VisionEnhancer().enhance_image(
+        image_bytes=b"isolated fixture image", siliconflow_api_key="fixture"
+    )
+    assert text == formula and status_str == "vision_api"
+    assert usage and usage["model"] == requests[1]["model"]
+    assert len(requests) == 2
+    assert all("upper and lower bounds" in req["messages"][0]["content"] for req in requests)
 
 
 def test_extract_keywords_strips_instructor_campus_and_generic_unigrams() -> None:

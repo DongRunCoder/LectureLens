@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"math"
 	"strings"
+
+	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 )
 
 const (
 	MaxSafeEditRatio   = 0.45
-	MinSafeConfidence  = 0.70
+	MinSafeConfidence  = repo.MinSafeRepairConfidence
 	MaxLengthExpansion = 1.80
 )
 
@@ -70,10 +72,10 @@ func wordLevenshtein(a, b []string) int {
 }
 
 // EvaluateRepair enforces the anti-hallucination Diff Guard:
-// - Never overwrites raw_text.
-// - Rejects empty candidates cleanly.
-// - Flags edits with editRatio > 0.45, length expansion > 1.8x, or model confidence < 0.70
-//   as NeedsReview (yellow warning in UI, capped confidence <= 0.65).
+//   - Never overwrites raw_text.
+//   - Rejects empty candidates cleanly.
+//   - Flags edits with editRatio > 0.45, length expansion > 1.8x, or model confidence < 0.70
+//     as NeedsReview (yellow warning in UI, capped confidence <= 0.65).
 func EvaluateRepair(rawText, candidate string, modelConfidence float64, modelDiffs []DiffItem) GuardResult {
 	rawTrim := strings.TrimSpace(rawText)
 	candTrim := strings.TrimSpace(candidate)
@@ -100,8 +102,8 @@ func EvaluateRepair(rawText, candidate string, modelConfidence float64, modelDif
 	}
 	lengthExpanded := len(rawTrim) > 10 && float64(len(candTrim)) > float64(len(rawTrim))*MaxLengthExpansion
 	needsReview := ratio > MaxSafeEditRatio || conf < MinSafeConfidence || lengthExpanded
-	if needsReview && conf >= MinSafeConfidence {
-		conf = 0.65
+	if needsReview {
+		conf = math.Min(conf, 0.65)
 	}
 
 	diffs := make([]DiffItem, 0, len(modelDiffs)+1)

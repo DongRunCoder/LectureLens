@@ -2,17 +2,12 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/db"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/skills"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/trace"
 )
 
@@ -26,59 +21,44 @@ func (f *fakeSandbox) ExecutePython(_ context.Context, code string) (SandboxResu
 	return f.fn(code, f.calls), nil
 }
 
-func TestVerifierAgentRefinesOnSandboxFailure(t *testing.T) {
+func TestVerifierAgentChecksReferenceAgainstIndependentCalculation(t *testing.T) {
 	dir := t.TempDir()
 	store, err := db.Open(filepath.Join(dir, "ver.db"))
 	if err != nil {
-		t.Fatalf("db.Open: %v", err)
+		t.Fatal(err)
 	}
 	defer store.Close()
 
+	ctx := context.Background()
 	r := repo.New(store)
 	tr := trace.NewTracer(store)
-	sk, _ := skills.NewRegistry(dir)
-	course, _ := r.CreateCourseWithSkill(context.Background(), "MATH240", "Calculus", "Fall 2026", "math-proof-calculus")
-
-	// Mock DeepSeek corrects a wrong derivative on retry.
-	mockDS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"model": "deepseek-chat",
-			"choices": []map[string]any{{
-				"message": map[string]any{
-					"role":    "assistant",
-					"content": `{"reference_answer":"3*x**2","verify_python":"assert 3*2**2 == 12; print('OK')"}`,
-				},
-			}},
-			"usage": map[string]any{"prompt_tokens": 120, "completion_tokens": 40},
-		})
-	}))
-	defer mockDS.Close()
-
-	sb := &fakeSandbox{fn: func(code string, call int) SandboxResult {
-		if call == 1 {
-			return SandboxResult{Passed: false, ErrorCode: "runtime_error", Stderr: "AssertionError: 2*x != 3*x**2"}
-		}
-		return SandboxResult{Passed: true, Stdout: "OK"}
-	}}
-
-	va := NewVerifierAgent(r, llm.NewDeepSeekClient(mockDS.URL, r), sk, tr, sb)
-	rep, err := va.VerifyQuestionWithCodeAct(context.Background(), QuestionVerifyRequest{
-		CourseID:        course.ID,
-		Prompt:          "Find d/dx of x^3",
-		ReferenceAnswer: "2*x",
-		VerifyPython:    "assert 2*2 == 12",
-		DeepSeekKey:     "sk-mock",
-	})
+	course, err := r.CreateCourseWithSkill(ctx, "MATH240", "Calculus", "Fall 2026", "math-proof-calculus")
 	if err != nil {
-		t.Fatalf("VerifyQuestionWithCodeAct failed: %v", err)
+		t.Fatal(err)
 	}
-	if !rep.Verified || !rep.RefinedByCritic || rep.Retries != 1 || rep.FinalAnswer != "3*x**2" {
-		t.Fatalf("expected 1 retry refinement to 3*x**2, got %+v", rep)
+	sb := &fakeSandbox{fn: func(code string, call int) SandboxResult {
+		if !strings.Contains(code, "sp.diff(value, x)") || strings.Contains(code, "assert True") {
+			t.Fatalf("expected fixed comparison, got %s", code)
+		}
+		if call == 1 {
+			return SandboxResult{Passed: true, Stdout: `{"matched":false,"result":"3*x**2"}`}
+		}
+		return SandboxResult{Passed: true, Stdout: `{"matched":true,"result":"3*x**2"}`}
+	}}
+	va := NewVerifierAgent(r, nil, tr, sb)
+	req := QuestionVerifyRequest{CourseID: course.ID, Prompt: "Find d/dx of x^3", ReferenceAnswer: "2*x", VerifyPython: "assert True"}
+	wrong, err := va.VerifyQuestionWithCodeAct(ctx, req)
+	if err != nil || wrong.Verified || !wrong.Sandbox.Passed {
+		t.Fatalf("wrong answer should remain unverified: %+v, %v", wrong, err)
 	}
-
-	detail, err := tr.GetRunDetail(context.Background(), rep.TraceRunID)
-	if err != nil || len(detail.Spans) != 3 {
-		t.Fatalf("expected 3 trace spans (fail sandbox + critic llm + pass sandbox), got %d err=%v", len(detail.Spans), err)
+	req.ReferenceAnswer = "3*x**2"
+	right, err := va.VerifyQuestionWithCodeAct(ctx, req)
+	if err != nil || !right.Verified || sb.calls != 2 {
+		t.Fatalf("correct answer should pass independent verification: %+v, %v", right, err)
+	}
+	detail, err := tr.GetRunDetail(ctx, right.TraceRunID)
+	if err != nil || len(detail.Spans) != 1 {
+		t.Fatalf("expected one fixed comparison span: %+v, %v", detail, err)
 	}
 }
 
@@ -86,23 +66,29 @@ func TestVerifyStudentQuantitativeAnswerAndDiffCritic(t *testing.T) {
 	dir := t.TempDir()
 	store, err := db.Open(filepath.Join(dir, "ver2.db"))
 	if err != nil {
-		t.Fatalf("db.Open: %v", err)
+		t.Fatal(err)
 	}
 	defer store.Close()
 
 	r := repo.New(store)
 	tr := trace.NewTracer(store)
-	sb := &fakeSandbox{fn: func(code string, _ int) SandboxResult {
-		return SandboxResult{Passed: true, Stdout: `{"equivalent":true,"method":"sympy_symbolic","detail":"符号化简完全等价"}`}
+	sb := &fakeSandbox{fn: func(string, int) SandboxResult {
+		return SandboxResult{Passed: true, Stdout: `{"matched":true,"result":"x**2 + 2*x + 1"}`}
 	}}
-	va := NewVerifierAgent(r, nil, nil, tr, sb)
-
+	va := NewVerifierAgent(r, nil, tr, sb)
 	res, err := va.VerifyStudentQuantitativeAnswer(context.Background(), StudentVerifyRequest{
 		ExpectedExpr: "x**2 + 2*x + 1",
 		StudentExpr:  "(x + 1)**2",
 	})
 	if err != nil || !res.Equivalent || !strings.Contains(res.DiagnosticZh, "等价") {
 		t.Fatalf("unexpected student verify result: %+v err=%v", res, err)
+	}
+	res, err = va.VerifyStudentQuantitativeAnswer(context.Background(), StudentVerifyRequest{
+		ExpectedExpr: "1",
+		StudentExpr:  "x/x",
+	})
+	if err != nil || res.Equivalent || res.Method != "unavailable" || sb.calls != 1 {
+		t.Fatalf("domain-sensitive expression was treated as equivalent: %+v, %v", res, err)
 	}
 
 	course, _ := r.CreateCourse(context.Background(), "CS320", "Algo", "Fall 2026")

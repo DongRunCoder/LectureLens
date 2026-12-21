@@ -2,11 +2,13 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/exam"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 func (s *Server) registerExamRoutes() {
@@ -56,7 +58,14 @@ func (s *Server) handleExamDashboard(w http.ResponseWriter, r *http.Request) {
 	mocks := make([]exam.MockExamView, 0, len(rawMocks))
 	for _, m := range rawMocks {
 		attempts, _ := s.deps.Repo.ListPracticeAttempts(r.Context(), m.ID)
-		mocks = append(mocks, exam.DecodeMockExamView(m, attempts))
+		view := exam.DecodeMockExamView(m, attempts)
+		variants, err := s.examEngine().ListMockVariants(r.Context(), m.ID)
+		if err != nil {
+			writeRepoError(w, err)
+			return
+		}
+		view.Variants = variants
+		mocks = append(mocks, view)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -72,6 +81,10 @@ func (s *Server) handleExtractExamDoc(w http.ResponseWriter, r *http.Request) {
 	doc, err := s.deps.Repo.GetDocument(r.Context(), r.PathValue("docId"))
 	if err != nil {
 		writeRepoError(w, err)
+		return
+	}
+	if doc.CourseID != courseID {
+		writeRepoError(w, repo.ErrNotFound)
 		return
 	}
 	pages, err := s.deps.Repo.ListDocumentPages(r.Context(), doc.ID)
@@ -104,10 +117,10 @@ func (s *Server) handleGenerateMockExam(w http.ResponseWriter, r *http.Request) 
 	courseID := r.PathValue("courseId")
 	r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
 	var body struct {
-		Title         string                  `json:"title"`
-		Mode          string                  `json:"mode"` // weakness_sprint | full_mock
-		QuestionCount int                     `json:"question_count"`
-		Format        exam.MockFormatOptions  `json:"format"`
+		Title         string                 `json:"title"`
+		Mode          string                 `json:"mode"` // weakness_sprint | full_mock
+		QuestionCount int                    `json:"question_count"`
+		Format        exam.MockFormatOptions `json:"format"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	dsKey, _ := s.resolveChatKey()
@@ -115,6 +128,10 @@ func (s *Server) handleGenerateMockExam(w http.ResponseWriter, r *http.Request) 
 		r.Context(), courseID, body.Title, body.Mode, body.QuestionCount, body.Format, dsKey,
 	)
 	if err != nil {
+		if errors.Is(err, exam.ErrNoReviewTopics) {
+			writeError(w, http.StatusConflict, "no_review_topics", "当前考点均已掌握且尚未到期。到期后会自动重新加入复习和出题。")
+			return
+		}
 		writeRepoError(w, err)
 		return
 	}
@@ -125,6 +142,7 @@ func (s *Server) handleSubmitMockAttempt(w http.ResponseWriter, r *http.Request)
 	mockID := r.PathValue("id")
 	r.Body = http.MaxBytesReader(w, r.Body, 32*1024)
 	var body struct {
+		CourseID     string `json:"course_id"`
 		QuestionID   string `json:"question_id"`
 		GradingMode  string `json:"grading_mode"` // self | ai
 		Outcome      string `json:"outcome"`      // mastered | partial | wrong
@@ -135,12 +153,34 @@ func (s *Server) handleSubmitMockAttempt(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_payload", "请提供有效的题目 ID 与作答反馈。")
 		return
 	}
-	dsKey, _ := s.resolveChatKey()
-	attempt, evolved, err := s.examEngine().SubmitAndEvolve(
-		r.Context(), mockID, body.QuestionID, body.GradingMode, body.Outcome, body.UserAnswer, body.ErrorPattern, dsKey,
+	if err := s.checkMockExamCourse(r, mockID, body.CourseID); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	attempt, evolved, err := s.examEngine().WithGradingSandbox(s.deps.Sandbox).SubmitAndEvolve(
+		r.Context(), mockID, body.QuestionID, body.GradingMode, body.Outcome, body.UserAnswer, body.ErrorPattern, s.deps.Vault,
 	)
 	if err != nil {
-		writeRepoError(w, err)
+		switch {
+		case errors.Is(err, exam.ErrAIGradingRequiresAnswer):
+			writeError(w, http.StatusBadRequest, "ai_grade_answer_required", "请先填写答案，再提交 AI 批改。")
+		case errors.Is(err, exam.ErrAIGradingUnconfigured):
+			writeError(w, http.StatusBadRequest, "ai_grade_unconfigured", "请配置对话模型 API Key 后重试，或使用一键自评。")
+		case errors.Is(err, secrets.ErrChatCredentialsChanged):
+			writeError(w, http.StatusConflict, "ai_grade_credentials_changed", "批改期间对话模型密钥已撤销或更新，本次成绩未保存。请重新提交或使用自评。")
+		case errors.Is(err, repo.ErrResultInputsChanged):
+			writeError(w, http.StatusConflict, "ai_grade_inputs_changed", "批改期间题目或评分规则已更新，本次成绩未保存。请刷新试卷后重试。")
+		case errors.Is(err, exam.ErrAIGradingExactUnverified):
+			writeError(w, http.StatusUnprocessableEntity, "ai_grade_exact_unverified", "此题要求独立验算精确答案，但本次无法验算。请检查答案格式和本地计算 Worker，或使用自评。")
+		case errors.Is(err, exam.ErrAIGradingBalance):
+			writeError(w, http.StatusPaymentRequired, "ai_grade_insufficient_balance", "对话模型服务商的账户余额不足。请检查服务商账单，或使用一键自评。")
+		case errors.Is(err, exam.ErrAIGradingUnavailable):
+			writeError(w, http.StatusBadGateway, "ai_grade_unavailable", "AI 批改请求失败，请重试或使用一键自评。")
+		case errors.Is(err, exam.ErrAIGradingInvalidResponse):
+			writeError(w, http.StatusBadGateway, "ai_grade_invalid_result", "模型返回的成绩无效，请重试或使用一键自评。")
+		default:
+			writeRepoError(w, err)
+		}
 		return
 	}
 	report, _ := s.examEngine().ComputeHeatmap(r.Context(), attempt.CourseID)
@@ -155,6 +195,7 @@ func (s *Server) handleGenerateVariant(w http.ResponseWriter, r *http.Request) {
 	mockID := r.PathValue("id")
 	r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
 	var body struct {
+		CourseID     string `json:"course_id"`
 		QuestionID   string `json:"question_id"`
 		ErrorPattern string `json:"error_pattern"`
 	}
@@ -162,13 +203,32 @@ func (s *Server) handleGenerateVariant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_payload", "请提供有效的错题 ID。")
 		return
 	}
+	if err := s.checkMockExamCourse(r, mockID, body.CourseID); err != nil {
+		writeRepoError(w, err)
+		return
+	}
 	dsKey, _ := s.resolveChatKey()
-	q, rb, err := s.examEngine().GenerateVariantDrill(r.Context(), mockID, body.QuestionID, body.ErrorPattern, dsKey)
+	variant, err := s.examEngine().GenerateVariantDrill(r.Context(), mockID, body.QuestionID, body.ErrorPattern, dsKey)
 	if err != nil {
 		writeRepoError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"question": q, "rubric": rb})
+	writeJSON(w, http.StatusOK, variant)
+}
+
+func (s *Server) checkMockExamCourse(r *http.Request, examID, courseID string) error {
+	// Older callers identify the course implicitly through the exam ID.
+	if courseID == "" {
+		return nil
+	}
+	mock, err := s.deps.Repo.GetMockExam(r.Context(), examID)
+	if err != nil {
+		return err
+	}
+	if mock.CourseID != courseID {
+		return repo.ErrNotFound
+	}
+	return nil
 }
 
 func (s *Server) handlePatchMastery(w http.ResponseWriter, r *http.Request) {

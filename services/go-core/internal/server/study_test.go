@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -80,7 +82,11 @@ func TestPhase3SnapshotsPreclassFTS5QAEmailAndExports(t *testing.T) {
 	mw := multipart.NewWriter(&mp)
 	_ = mw.WriteField("timestamp_ms", "92000")
 	fw, _ := mw.CreateFormFile("image", "board.png")
-	_, _ = fw.Write(append([]byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}, make([]byte, 24)...))
+	var original bytes.Buffer
+	if err := png.Encode(&original, image.NewRGBA(image.Rect(0, 0, 3, 2))); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write(original.Bytes())
 	_ = mw.Close()
 
 	snapResp := doReq(http.MethodPost, "/api/v1/lectures/"+lec.ID+"/snapshots", mp.Bytes(), mw.FormDataContentType())
@@ -89,6 +95,22 @@ func TestPhase3SnapshotsPreclassFTS5QAEmailAndExports(t *testing.T) {
 	snapResp.Body.Close()
 	if snapResp.StatusCode != http.StatusCreated || !strings.Contains(snap.OCRMarkdown, "\\lambda") {
 		t.Fatalf("snapshot upload failed: status=%d snap=%+v", snapResp.StatusCode, snap)
+	}
+	path := "/api/v1/lectures/" + lec.ID + "/snapshots/" + snap.ID + "/image"
+	imgResp := doReq(http.MethodGet, path, nil, "")
+	imageBytes, imgErr := io.ReadAll(imgResp.Body)
+	imgResp.Body.Close()
+	if imgErr != nil || imgResp.StatusCode != http.StatusOK || imgResp.Header.Get("Content-Type") != "image/png" ||
+		!bytes.Equal(imageBytes, original.Bytes()) {
+		t.Fatalf("original snapshot not replayable: %d, %v", imgResp.StatusCode, imgErr)
+	}
+	unauth, err := http.Get(ts.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauth.Body.Close()
+	if unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("snapshot image without Core token returned %d", unauth.StatusCode)
 	}
 
 	// 2. Pre-class 3-min prep injects glossary terms.
@@ -119,6 +141,14 @@ func TestPhase3SnapshotsPreclassFTS5QAEmailAndExports(t *testing.T) {
 	}
 
 	// 5. Cheat Sheet & Anki CSV exports.
+	for _, topic := range []string{"Due fixture topic", "Fresh fixture topic"} {
+		if _, err := r.UpdateTopicManualOverride(ctx, course.ID, topic, "force_mastered"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE topic_mastery SET next_review_at = '2000-01-01T00:00:00Z' WHERE course_id = ? AND topic = 'Due fixture topic'`, course.ID); err != nil {
+		t.Fatal(err)
+	}
 	csResp := doReq(http.MethodGet, "/api/v1/courses/"+course.ID+"/export/cheatsheet", nil, "")
 	var cs map[string]string
 	_ = json.NewDecoder(csResp.Body).Decode(&cs)
@@ -126,11 +156,18 @@ func TestPhase3SnapshotsPreclassFTS5QAEmailAndExports(t *testing.T) {
 	if csResp.StatusCode != http.StatusOK || !strings.Contains(cs["markdown"], "MATH 210") {
 		t.Fatalf("cheatsheet export failed: %d %+v", csResp.StatusCode, cs)
 	}
+	if !strings.Contains(cs["markdown"], "Due fixture topic") || !strings.Contains(cs["markdown"], "已到复习时间") || strings.Contains(cs["markdown"], "Fresh fixture topic") {
+		t.Fatalf("cheatsheet did not distinguish due and fresh mastery: %s", cs["markdown"])
+	}
 
 	ankiResp := doReq(http.MethodGet, "/api/v1/courses/"+course.ID+"/export/anki.csv", nil, "")
 	csvBytes, _ := io.ReadAll(ankiResp.Body)
 	ankiResp.Body.Close()
 	if ankiResp.StatusCode != http.StatusOK || !strings.HasPrefix(string(csvBytes), "Front,Back,Tags") {
 		t.Fatalf("anki export failed: %d %s", ankiResp.StatusCode, string(csvBytes))
+	}
+	csv := string(csvBytes)
+	if !strings.Contains(csv, "Due fixture topic") || !strings.Contains(csv, "exam_due") || strings.Contains(csv, "Fresh fixture topic") {
+		t.Fatalf("anki did not distinguish due and fresh mastery: %s", csv)
 	}
 }

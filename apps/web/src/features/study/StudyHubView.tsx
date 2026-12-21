@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react';
-import { listCourses, type Course } from '../../shared/api';
+import { Eye, Square } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { streamGroundedQA } from '../../services/streamingApi';
+import type { Course } from '../../shared/api';
 import type { CoreEndpoint } from '../../shared/desktop';
 import type { DocumentItem } from '../../shared/reviewApi';
 import {
@@ -13,16 +15,34 @@ import {
   type GroundedQAResult,
   type PreclassPrepResult,
 } from '../../shared/studyApi';
+import { useSyncedCourse } from '../../stores/useSyncedCourse';
+import { useWorkspace } from '../../stores/WorkspaceContext';
+import { MarkdownMath } from '../../ui/MarkdownMath';
+import { Button } from '../../ui/primitives';
 
 export function StudyHubView({ endpoint }: { endpoint: CoreEndpoint }) {
-  const [courses, setCourses] = useState<Course[]>([]);
-  const [courseId, setCourseId] = useState('');
+  const { courses, courseId, setCourseId, courseError } = useSyncedCourse(endpoint);
+  return <CourseStudyTools key={JSON.stringify([endpoint.baseUrl, endpoint.token, courseId])} {...{ endpoint, courses, courseId, setCourseId, courseError }} />;
+}
+
+function CourseStudyTools({ endpoint, courses, courseId, setCourseId, courseError }: {
+  endpoint: CoreEndpoint;
+  courses: Course[];
+  courseId: string;
+  setCourseId: (id: string) => void;
+  courseError: string | null;
+}) {
   const [slideDocs, setSlideDocs] = useState<DocumentItem[]>([]);
   const [docId, setDocId] = useState('');
+  const [preparing, setPreparing] = useState(false);
+  const mounted = useRef(false);
 
+  const ws = useWorkspace();
   const [prep, setPrep] = useState<PreclassPrepResult | null>(null);
   const [question, setQuestion] = useState('');
   const [qa, setQa] = useState<GroundedQAResult | null>(null);
+  const [qaStreamText, setQaStreamText] = useState('');
+  const qaAbortRef = useRef<AbortController | null>(null);
   const [emailMode, setEmailMode] = useState<'email' | 'office_hour'>('email');
   const [studentName, setStudentName] = useState('');
   const [emailDraft, setEmailDraft] = useState<EmailDraftResult | null>(null);
@@ -33,40 +53,44 @@ export function StudyHubView({ endpoint }: { endpoint: CoreEndpoint }) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    void listCourses(endpoint)
-      .then(list => {
-        setCourses(list);
-        setCourseId(prev => (prev && list.some(c => c.id === prev) ? prev : list[0]?.id ?? ''));
-      })
-      .catch(e => setError(e instanceof Error ? e.message : '加载课程失败'));
-  }, [endpoint]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   useEffect(() => {
-    if (!courseId) {
-      setSlideDocs([]);
-      setDocId('');
-      return;
-    }
+    if (!courseId) return;
+    let current = true;
     void listCourseDocuments(endpoint, courseId, 'slides')
       .then(docs => {
-        setSlideDocs(docs);
-        setDocId(docs[0]?.id ?? '');
+        if (!current) return;
+        const slides = docs.filter(doc => doc.course_id === courseId && doc.parse_status === 'ready' && doc.page_count > 0);
+        setSlideDocs(slides);
+        setDocId(slides[0]?.id ?? '');
       })
-      .catch(() => setSlideDocs([]));
+      .catch(err => {
+        if (!current) return;
+        setSlideDocs([]);
+        setDocId('');
+        setError(err instanceof Error ? err.message : '加载预习课件失败');
+      });
+    return () => { current = false; };
   }, [endpoint, courseId]);
 
   async function handlePreclassPrep() {
-    if (!courseId || !docId) return;
-    setBusy('prep');
+    if (!courseId || preparing || !slideDocs.some(doc => doc.id === docId && doc.course_id === courseId)) return;
+    setPreparing(true);
     setError(null);
     try {
       const res = await runPreclassPrep(endpoint, courseId, docId);
+      if (res.document_id !== docId) throw new Error('返回的预习导读与当前课件不匹配。');
       setPrep(res);
-      setNotice(`已生成课前 3 分钟中文导读，并自动注入 ${res.injected_terms.length} 个英文术语至 ASR 热词库！`);
+      setNotice(res.injected_terms.length > 0
+        ? `已生成预习导读，并将 ${res.injected_terms.length} 个英文术语写入课程热词库。`
+        : '已生成预习导读。课件没有新增可用热词。');
     } catch (err) {
       setError(err instanceof Error ? err.message : '课前预习生成失败');
     } finally {
-      setBusy('');
+      setPreparing(false);
     }
   }
 
@@ -75,8 +99,27 @@ export function StudyHubView({ endpoint }: { endpoint: CoreEndpoint }) {
     if (!courseId || !question.trim()) return;
     setBusy('qa');
     setError(null);
+    setQaStreamText('');
     try {
-      setQa(await askGroundedQuestion(endpoint, courseId, question));
+      if (ws.hasProvider) {
+        const controller = new AbortController();
+        qaAbortRef.current = controller;
+        try {
+          const res = await streamGroundedQA(endpoint, courseId, question, {
+            onContentDelta: (delta, meta) => setQaStreamText(prev => (meta.replace ? delta : prev + delta)),
+          }, controller.signal);
+          setQa(res);
+          setQaStreamText('');
+        } catch {
+          if (!controller.signal.aborted) {
+            setQa(await askGroundedQuestion(endpoint, courseId, question));
+          }
+        } finally {
+          qaAbortRef.current = null;
+        }
+      } else {
+        setQa(await askGroundedQuestion(endpoint, courseId, question));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '溯源问答失败');
     } finally {
@@ -117,6 +160,7 @@ export function StudyHubView({ endpoint }: { endpoint: CoreEndpoint }) {
     setError(null);
     try {
       const csv = await fetchAnkiCsvText(endpoint, courseId);
+      if (!mounted.current) return;
       const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -147,7 +191,7 @@ export function StudyHubView({ endpoint }: { endpoint: CoreEndpoint }) {
         </div>
       </section>
 
-      {error ? <p role="alert" className="banner error">{error}</p> : null}
+      {error || courseError ? <p role="alert" className="banner error">{error ?? courseError}</p> : null}
       {notice ? <p role="status" className="banner info">{notice}</p> : null}
 
       <div className="two-col">
@@ -155,18 +199,24 @@ export function StudyHubView({ endpoint }: { endpoint: CoreEndpoint }) {
           <h2>1. 课前 3 分钟预习 & ASR 热词注入</h2>
           <p className="hint">选择已上传的课件 PPT/PDF，自动生成中文导读并将专业术语写入课程热词表，提升上课识别与翻译准确率。</p>
           <div className="live-controls">
-            <select aria-label="选择预习课件" value={docId} onChange={e => setDocId(e.target.value)} disabled={slideDocs.length === 0}>
+            <select aria-label="选择预习课件" value={docId} onChange={e => { setDocId(e.target.value); setPrep(null); }} disabled={slideDocs.length === 0 || preparing}>
               {slideDocs.map(d => <option key={d.id} value={d.id}>{d.title}（{d.page_count} 页）</option>)}
               {slideDocs.length === 0 ? <option value="">请先在「课后精修」上传课件</option> : null}
             </select>
-            <button type="button" className="btn primary small" disabled={!docId || busy === 'prep'} onClick={() => void handlePreclassPrep()}>
-              {busy === 'prep' ? '提炼中…' : '⚡ 生成导读并注入热词'}
+            <button type="button" className="btn primary small" disabled={!docId || preparing} onClick={() => void handlePreclassPrep()}>
+              {preparing ? '提炼中…' : '⚡ 生成导读并注入热词'}
             </button>
           </div>
           {prep ? (
             <div className="rubric-box">
               <p><strong>核心导读：</strong>{prep.overview_zh}</p>
               {prep.core_concepts.length > 0 ? <ul>{prep.core_concepts.map((c, i) => <li key={i}>{c}</li>)}</ul> : null}
+              {prep.watch_questions.length > 0 ? (
+                <>
+                  <p><strong>预习问题</strong></p>
+                  <ul>{prep.watch_questions.map((q, i) => <li key={i}>{q}</li>)}</ul>
+                </>
+              ) : null}
               <div className="glossary-pills">
                 {prep.injected_terms.map(t => <span key={t.id} className="pill">{t.term_en}{t.term_zh ? ` · ${t.term_zh}` : ''}</span>)}
               </div>
@@ -175,8 +225,8 @@ export function StudyHubView({ endpoint }: { endpoint: CoreEndpoint }) {
         </section>
 
         <section className="card pane" aria-label="FTS5 全课溯源问答">
-          <h2>2. FTS5 全课溯源问答（零幻觉引用）</h2>
-          <p className="hint">跨课件 PPT 与全部录音转写本地极速检索，每条回答均附 `[Slide X]` / `[录音 mm:ss]` 原始依据。</p>
+          <h2>2. 全课溯源问答</h2>
+          <p className="hint">在本课程的课件和录音转写中检索，结果附对应的页码或录音时间。</p>
           <form className="live-controls" onSubmit={e => void handleAskQA(e)}>
             <input
               className="note-input"
@@ -188,14 +238,47 @@ export function StudyHubView({ endpoint }: { endpoint: CoreEndpoint }) {
             <button type="submit" className="btn primary small" disabled={!courseId || !question.trim() || busy === 'qa'}>
               {busy === 'qa' ? '检索中…' : '🔍 溯源提问'}
             </button>
+            {busy === 'qa' && qaAbortRef.current ? (
+              <Button size="xs" variant="danger" onClick={() => qaAbortRef.current?.abort()}>
+                <Square className="w-3 h-3" /> 停止
+              </Button>
+            ) : null}
           </form>
+          {qaStreamText && busy === 'qa' ? (
+            <div className="rubric-box">
+              <p className="hint">正在流式生成溯源回答…</p>
+              <MarkdownMath content={qaStreamText} />
+            </div>
+          ) : null}
           {qa ? (
             <div className="rubric-box">
-              <pre className="slide-pre">{qa.answer_zh}</pre>
+              <p className="hint">资料摘录来自本地课程检索。</p>
+              <MarkdownMath content={qa.answer_zh} />
               {qa.citations.length > 0 ? (
                 <div className="diff-chips" style={{ marginTop: 8 }}>
-                  {qa.citations.map((c, i) => (
-                    <span key={i} className="diff-chip" title={c.snippet}>{c.citation}</span>
+                  {qa.citations.map(c => (
+                    <details key={c.source_id ?? c.citation}>
+                      <summary className="diff-chip">{c.citation}</summary>
+                      <pre className="slide-pre">{c.snippet}</pre>
+                      {ws.hasProvider ? (
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() => ws.openCitationPreview({
+                            kind: c.kind === 'transcript' ? 'transcript' : 'slide',
+                            citation: c.citation,
+                            title: c.title,
+                            snippet: c.snippet,
+                            documentId: c.document_id ?? c.source_id,
+                            pageNo: c.page_no,
+                            lectureId: c.lecture_id,
+                            timestampMs: c.timestamp_ms,
+                          })}
+                        >
+                          <Eye className="w-3 h-3" /> 打开原页/原声预览
+                        </Button>
+                      ) : null}
+                    </details>
                   ))}
                 </div>
               ) : null}
@@ -227,7 +310,7 @@ export function StudyHubView({ endpoint }: { endpoint: CoreEndpoint }) {
 
         <section className="card pane" aria-label="考前一页纸与 Anki 导出">
           <h2>4. 考前一页纸 Cheat Sheet & Anki 闪卡导出</h2>
-          <p className="hint">自动过滤已掌握考点，仅提炼高危薄弱考点、历史错因避坑与专业术语表，支持一键打印 PDF 或导入 Anki 复习。</p>
+          <p className="hint">汇总薄弱考点、到期考点、历史错因与专业术语，支持打印或导入 Anki 复习。</p>
           <div className="live-controls">
             <button type="button" className="btn primary small" disabled={!courseId || busy === 'export'} onClick={() => void handleLoadCheatSheet()}>
               📄 生成一页纸 Cheat Sheet

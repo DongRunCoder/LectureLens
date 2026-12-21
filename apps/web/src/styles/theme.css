@@ -1,0 +1,143 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --ll-bg: #f5f5f7;
+  --ll-surface: #ffffff;
+  --ll-surface-subtle: #fafafc;
+  --ll-surface-elevated: rgba(255, 255, 255, 0.86);
+  --ll-sidebar: rgba(242, 243, 247, 0.82);
+  --ll-titlebar: rgba(245, 245, 247, 0.78);
+  --ll-border: rgba(15, 23, 42, 0.09);
+  --ll-border-strong: rgba(15, 23, 42, 0.16);
+  --ll-text: #111318;
+  --ll-text-secondary: #4b5563;
+  --ll-muted: #6b7280;
+  --ll-accent: #0071e3;
+  --ll-accent-hover: #0062c4;
+  --ll-accent-soft: rgba(0, 113, 227, 0.1);
+  --ll-success: #16a34a;
+  --ll-success-soft: rgba(22, 163, 74, 0.12);
+  --ll-warn: #d97706;
+  --ll-warn-soft: rgba(217, 119, 6, 0.12);
+  --ll-danger: #dc2626;
+  --ll-danger-soft: rgba(220, 38, 38, 0.1);
+  --ll-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 1px rgba(15, 23, 42, 0.02);
+  --ll-shadow-md: 0 8px 24px -6px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
+  --ll-shadow-lg: 0 20px 48px -12px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.06);
+
+  /* Legacy CSS variable bridges so existing feature styles stay crisp */
+  --bg: var(--ll-bg);
+  --surface: var(--ll-surface);
+  --border: var(--ll-border);
+  --text: var(--ll-text);
+  --muted: var(--ll-muted);
+  --accent: var(--ll-accent);
+  --accent-hover: var(--ll-accent-hover);
+  --danger-bg: var(--ll-danger-soft);
+  --danger-text: var(--ll-danger);
+}
+
+.dark {
+  color-scheme: dark;
+  --ll-bg: #111317;
+  --ll-surface: #181b21;
+  --ll-surface-subtle: #1e222a;
+  --ll-surface-elevated: rgba(28, 31, 38, 0.88);
+  --ll-sidebar: rgba(21, 24, 30, 0.84);
+  --ll-titlebar: rgba(17, 19, 23, 0.82);
+  --ll-border: rgba(255, 255, 255, 0.09);
+  --ll-border-strong: rgba(255, 255, 255, 0.16);
+  --ll-text: #f3f4f6;
+  --ll-text-secondary: #cbd5e1;
+  --ll-muted: #94a3b8;
+  --ll-accent: #2997ff;
+  --ll-accent-hover: #47a6ff;
+  --ll-accent-soft: rgba(41, 151, 255, 0.16);
+  --ll-success: #22c55e;
+  --ll-success-soft: rgba(34, 197, 94, 0.16);
+  --ll-warn: #f59e0b;
+  --ll-warn-soft: rgba(245, 158, 11, 0.16);
+  --ll-danger: #f87171;
+  --ll-danger-soft: rgba(248, 113, 113, 0.16);
+  --ll-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --ll-shadow-md: 0 10px 28px -8px rgba(0, 0, 0, 0.45);
+  --ll-shadow-lg: 0 24px 60px -12px rgba(0, 0, 0, 0.65);
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--ll-border);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+  }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI Variable', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    background-color: var(--ll-bg);
+    color: var(--ll-text);
+    font-size: 13.5px;
+    line-height: 1.5;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+  }
+}
+
+.ll-drag {
+  -webkit-app-region: drag;
+}
+
+.ll-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+.ll-mono {
+  font-family: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.ll-glass {
+  background: var(--ll-sidebar);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+}
+
+.ll-surface {
+  background: var(--ll-surface);
+  border: 1px solid var(--ll-border);
+  box-shadow: var(--ll-shadow-sm);
+}
+
+.ll-scrollbar::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.ll-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ll-scrollbar::-webkit-scrollbar-thumb {
+  background: var(--ll-border-strong);
+  border-radius: 999px;
+}
+
+.ll-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: var(--ll-muted);
+}

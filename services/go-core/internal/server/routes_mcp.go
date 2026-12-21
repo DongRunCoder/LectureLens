@@ -1,15 +1,18 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/mcp"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 func (s *Server) registerMCPRoutes() {
@@ -23,12 +26,17 @@ func (s *Server) registerMCPRoutes() {
 
 func (s *Server) handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
-	var req mcp.RPCRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, mcp.RPCResponse{
 			JSONRPC: "2.0",
-			Error:   &mcp.RPCError{Code: -32700, Message: "Parse error"},
+			Error:   &mcp.RPCError{Code: -32700, Message: "Could not read request"},
 		})
+		return
+	}
+	req, rpcErr := mcp.ParseRequest(raw)
+	if rpcErr != nil {
+		writeJSON(w, http.StatusBadRequest, mcp.RPCResponse{JSONRPC: "2.0", Error: rpcErr})
 		return
 	}
 	resp := s.deps.MCPServer.HandleRequest(r.Context(), req)
@@ -46,13 +54,14 @@ func (s *Server) handleCodexMCPConfig(w http.ResponseWriter, _ *http.Request) {
 	}
 	exePath = filepath.Clean(exePath)
 	dataDir := filepath.Clean(s.deps.DataDir)
-	tomlExe := strings.ReplaceAll(exePath, `\`, `\\`)
-	tomlDir := strings.ReplaceAll(dataDir, `\`, `\\`)
+	tomlExe, _ := json.Marshal(exePath)
+	tomlDir, _ := json.Marshal(dataDir)
 
-	cliCmd := fmt.Sprintf(`codex mcp add lecturelens -- "%s" --mcp-stdio --data-dir "%s"`, exePath, dataDir)
+	cliCmd := fmt.Sprintf(`codex mcp add lecturelens -- %s --mcp-stdio --data-dir %s`,
+		quoteMCPCommandArgument(exePath), quoteMCPCommandArgument(dataDir))
 	tomlBlock := fmt.Sprintf(`[mcp_servers.lecturelens]
-command = "%s"
-args = ["--mcp-stdio", "--data-dir", "%s"]
+command = %s
+args = ["--mcp-stdio", "--data-dir", %s]
 `, tomlExe, tomlDir)
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -66,23 +75,31 @@ args = ["--mcp-stdio", "--data-dir", "%s"]
 	})
 }
 
+func quoteMCPCommandArgument(value string) string {
+	if runtime.GOOS == "windows" {
+		return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+	}
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
 func (s *Server) handleMCPSelfTest(w http.ResponseWriter, r *http.Request) {
-	initResp := s.deps.MCPServer.HandleRequest(r.Context(), mcp.RPCRequest{JSONRPC: "2.0", ID: 1, Method: "initialize"})
-	toolsResp := s.deps.MCPServer.HandleRequest(r.Context(), mcp.RPCRequest{JSONRPC: "2.0", ID: 2, Method: "tools/list"})
-	resResp := s.deps.MCPServer.HandleRequest(r.Context(), mcp.RPCRequest{JSONRPC: "2.0", ID: 3, Method: "resources/list"})
-	ok := initResp != nil && initResp.Error == nil && toolsResp != nil && toolsResp.Error == nil && resResp != nil && resResp.Error == nil
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":               ok,
-		"protocol_version": mcp.ProtocolVersion,
-		"tool_count":       len(s.deps.MCPServer.ToolCatalog()),
-		"initialize":       initResp.Result,
-		"resources":        resResp.Result,
-	})
+	binary, err := os.Executable()
+	var probe mcp.StdioProbeResult
+	if err == nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		probe, err = mcp.ProbeStdio(ctx, filepath.Clean(binary), filepath.Clean(s.deps.DataDir))
+	}
+	result := struct {
+		OK bool `json:"ok"`
+		mcp.StdioProbeResult
+	}{OK: err == nil, StdioProbeResult: probe}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) handleCanvasStatus(w http.ResponseWriter, r *http.Request) {
-	_, hasTok := s.deps.Vault.Get(secrets.ProviderCanvasToken)
-	st := s.deps.Canvas.GetStatus(r.Context(), hasTok, s.deps.Vault.GetCanvasBaseURL())
+	baseURL, token := s.deps.Vault.CanvasConnection()
+	st := s.deps.Canvas.GetStatus(r.Context(), token != "", baseURL)
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -96,12 +113,15 @@ func (s *Server) handleCanvasSync(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_payload", "Canvas 同步参数无效。")
 		return
 	}
+	configuredBaseURL, token := s.deps.Vault.CanvasConnection()
 	baseURL := strings.TrimSpace(body.BaseURL)
 	if baseURL == "" {
-		baseURL = s.deps.Vault.GetCanvasBaseURL()
+		baseURL = configuredBaseURL
 	}
-	token, _ := s.deps.Vault.Get(secrets.ProviderCanvasToken)
-	rep, err := s.deps.Canvas.Sync(r.Context(), body.Mode, baseURL, token)
+	rep, err := s.deps.Canvas.SyncWithCredentialCheck(r.Context(), body.Mode, baseURL, token, func() bool {
+		currentBaseURL, currentToken := s.deps.Vault.CanvasConnection()
+		return currentBaseURL == configuredBaseURL && currentToken == token
+	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "canvas_sync_failed", err.Error())
 		return

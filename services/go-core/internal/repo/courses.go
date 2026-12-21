@@ -14,8 +14,9 @@ import (
 )
 
 var (
-	ErrInvalidInput = errors.New("invalid input")
-	ErrNotFound     = errors.New("not found")
+	ErrInvalidInput    = errors.New("invalid input")
+	ErrNotFound        = errors.New("not found")
+	ErrRecordingActive = errors.New("recording active")
 )
 
 type Course struct {
@@ -195,7 +196,10 @@ func (r *Repository) UpdateCourseCanvasMeta(ctx context.Context, courseID, canva
 }
 
 func (r *Repository) DeleteCourse(ctx context.Context, id string) error {
-	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
+	return r.store.WriteDurableTx(ctx, func(tx *sql.Tx) error {
+		if err := ensureNotRecording(ctx, tx, `SELECT EXISTS(SELECT 1 FROM lectures WHERE status = 'recording' AND course_id = ?)`, id); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM courses WHERE id = ?`, id)
 		if err != nil {
 			return err
@@ -275,7 +279,13 @@ func (r *Repository) CreateLecture(ctx context.Context, courseID, title, sourceT
 }
 
 func (r *Repository) DeleteLecture(ctx context.Context, id string) error {
-	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
+	return r.store.WriteDurableTx(ctx, func(tx *sql.Tx) error {
+		if err := ensureNotRecording(ctx, tx, `SELECT EXISTS(SELECT 1 FROM lectures WHERE status = 'recording' AND id = ?)`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM documents WHERE lecture_id = ? AND course_id = (SELECT course_id FROM lectures WHERE id = ?)`, id, id); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM lectures WHERE id = ?`, id)
 		if err != nil {
 			return err
@@ -285,4 +295,15 @@ func (r *Repository) DeleteLecture(ctx context.Context, id string) error {
 		}
 		return nil
 	})
+}
+
+func ensureNotRecording(ctx context.Context, tx *sql.Tx, query, id string) error {
+	var active bool
+	if err := tx.QueryRowContext(ctx, query, id).Scan(&active); err != nil {
+		return err
+	}
+	if active {
+		return ErrRecordingActive
+	}
+	return nil
 }

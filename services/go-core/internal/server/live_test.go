@@ -5,12 +5,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/asr"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/db"
@@ -40,7 +44,15 @@ func TestLiveAudioChunkASRTranslationRangeAndVTTImport(t *testing.T) {
 	}
 	defer store.Close()
 
-	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	asrRelease := make(chan struct{})
+	var asrCalls atomic.Int32
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		asrCalls.Add(1)
+		select {
+		case <-asrRelease:
+		case <-req.Context().Done():
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"metadata": map[string]any{"duration": 5.0},
 			"results": map[string]any{
@@ -94,6 +106,7 @@ func TestLiveAudioChunkASRTranslationRangeAndVTTImport(t *testing.T) {
 		DataDir:  tmp,
 		Token:    "tok-123",
 	})
+	defer startAudioTestWorker(t, api)()
 	ts := httptest.NewServer(api.Handler())
 	defer ts.Close()
 
@@ -103,7 +116,7 @@ func TestLiveAudioChunkASRTranslationRangeAndVTTImport(t *testing.T) {
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
 		if err != nil {
 			t.Fatalf("%s %s failed: %v", method, path, err)
 		}
@@ -167,11 +180,34 @@ func TestLiveAudioChunkASRTranslationRangeAndVTTImport(t *testing.T) {
 	}
 	_ = json.NewDecoder(upResp.Body).Decode(&upOut)
 	upResp.Body.Close()
-	if upResp.StatusCode != http.StatusOK || upOut.ASRMode != "cloud" || len(upOut.Segments) != 1 {
+	if upResp.StatusCode != http.StatusOK || upOut.ASRMode != "queued" || len(upOut.Segments) != 0 {
 		t.Fatalf("chunk upload failed: status=%d out=%+v", upResp.StatusCode, upOut)
 	}
-	if upOut.Segments[0].ZhTranslation != "特征值表示缩放因子。" {
-		t.Fatalf("expected bilingual zh translation, got %+v", upOut.Segments[0])
+	if wav, err := os.ReadFile(upOut.Chunk.FilePath); err != nil || !bytes.Equal(wav, makeTinyWAV()) {
+		t.Fatalf("upload ACK before audio was durable: %v", err)
+	}
+	retry := doReq(http.MethodPost, "/api/v1/lectures/"+lec.ID+"/audio-chunks", mpBuf.Bytes(), mw.FormDataContentType())
+	var repeated struct{ Chunk repo.AudioChunk }
+	_ = json.NewDecoder(retry.Body).Decode(&repeated)
+	retry.Body.Close()
+	if retry.StatusCode != http.StatusOK || repeated.Chunk.ID != upOut.Chunk.ID {
+		t.Fatalf("same upload did not receive the original chunk: status=%d chunk=%+v", retry.StatusCode, repeated.Chunk)
+	}
+	conflictingWAV := append([]byte(nil), mpBuf.Bytes()...)
+	pcmAt := bytes.Index(conflictingWAV, makeTinyWAV())
+	conflictingWAV[pcmAt+59] = 1
+	conflict := doReq(http.MethodPost, "/api/v1/lectures/"+lec.ID+"/audio-chunks", conflictingWAV, mw.FormDataContentType())
+	conflict.Body.Close()
+	if conflict.StatusCode != http.StatusConflict {
+		t.Fatalf("different audio reused a sequence: status=%d", conflict.StatusCode)
+	}
+	close(asrRelease)
+	waitForAudioState(t, func() bool {
+		segs, _ := r.ListChunkTranscriptSegments(context.Background(), upOut.Chunk.ID)
+		return len(segs) == 1 && segs[0].ZhTranslation == "特征值表示缩放因子。"
+	})
+	if asrCalls.Load() != 1 {
+		t.Fatalf("replayed upload made %d ASR calls", asrCalls.Load())
 	}
 
 	// Verify HTTP Range audio playback.
@@ -194,4 +230,109 @@ func TestLiveAudioChunkASRTranslationRangeAndVTTImport(t *testing.T) {
 	if vttResp.StatusCode != http.StatusCreated {
 		t.Fatalf("vtt import failed: %d", vttResp.StatusCode)
 	}
+}
+
+func TestAudioQueueRecoversSavedAndOfflineChunksAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir()
+	dbPath := filepath.Join(path, "live.db")
+	store, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := repo.New(store)
+	course, err := r.CreateCourse(ctx, "MATH 10", "Math", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lecture, err := r.CreateLecture(ctx, course.ID, "Week 1", "live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := func(seq int, status string) repo.AudioChunk {
+		t.Helper()
+		file, sha, err := writeAtomicAudioFile(filepath.Join(path, "media", lecture.ID), fmt.Sprintf("legacy-%d.wav", seq), makeTinyWAV())
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := int64(seq * 5000)
+		chunk, err := r.UpsertAudioChunk(ctx, repo.AudioChunk{
+			LectureID: lecture.ID, SeqIndex: seq, StartMS: start, EndMS: start + 5000,
+			FilePath: file, ASRStatus: status, SHA256: sha,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return chunk
+	}
+	seed(1, "saved")
+	seed(4, "pending_offline")
+	legacy := seed(5, "saved")
+	if _, err := r.InsertTranscriptSegments(ctx, lecture.ID, []repo.TranscriptSegment{{
+		ChunkID: legacy.ID, StartMS: legacy.StartMS, EndMS: legacy.EndMS, RawText: "Already written by the previous process.",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	r = repo.New(store)
+	var asrCalls atomic.Int32
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		asrCalls.Add(1)
+		_, _ = w.Write([]byte(`{"results":{"utterances":[{"start":0.1,"end":1.0,"transcript":"Recovered from the durable queue."}]}}`))
+	}))
+	defer cloud.Close()
+	vault := secrets.NewVault()
+	vault.Set(secrets.ProviderCloudASR, "test-only")
+	api := New(Dependencies{Store: store, Repo: r, ASR: asr.NewHybridRouter(cloud.URL, nil, r), Vault: vault, DataDir: path})
+	defer startAudioTestWorker(t, api)()
+
+	waitForAudioState(t, func() bool {
+		chunks, _ := r.ListAudioChunks(ctx, lecture.ID)
+		return len(chunks) == 3 && chunks[0].ASRStatus == "done" && chunks[1].ASRStatus == "done" && chunks[2].ASRStatus == "done"
+	})
+	segments, err := r.ListTranscriptSegments(ctx, lecture.ID)
+	if err != nil || len(segments) != 3 || segments[2].RawText != "Already written by the previous process." || asrCalls.Load() != 2 {
+		t.Fatalf("recovery inserted duplicates or lost audio: segments=%+v, asr_calls=%d, err=%v", segments, asrCalls.Load(), err)
+	}
+	next, err := r.NextAudioChunkIndex(ctx, lecture.ID)
+	if err != nil || next != 6 {
+		t.Fatalf("resume must use max index plus one: next=%d err=%v", next, err)
+	}
+}
+
+func startAudioTestWorker(t *testing.T, api *Server) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		api.RunAudioProcessing(ctx)
+	}()
+	return func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("audio worker did not stop")
+		}
+	}
+}
+
+func waitForAudioState(t *testing.T, reached func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if reached() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("audio worker did not reach expected state")
 }

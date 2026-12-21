@@ -10,6 +10,8 @@ import (
 var (
 	ErrCycleNotFound = errors.New("rsi cycle not found")
 	ErrInvalidState  = errors.New("invalid rsi cycle state")
+	ErrOutdatedCycle = errors.New("该候选的基线已变动或没有快照，请重新生成候选。")
+	ErrInvalidTarget = errors.New("未找到指定的 RSI 目标。")
 )
 
 type Signal struct {
@@ -53,6 +55,8 @@ type Cycle struct {
 	Candidates     []Candidate `json:"candidates"`
 	CreatedAt      string      `json:"created_at"`
 	UpdatedAt      string      `json:"updated_at"`
+	CanRollback    bool        `json:"can_rollback"`
+	baseline       skillHead
 }
 
 type LearnedRule struct {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,8 +12,11 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/worker"
 )
 
 const DefaultCloudASRBaseURL = "https://api.deepgram.com"
@@ -36,9 +40,11 @@ type TranscribeResult struct {
 	Mode           string      `json:"mode"` // cloud | local_whisper | offline_queued
 	Utterances     []Utterance `json:"utterances"`
 	FallbackNotice string      `json:"fallback_notice,omitempty"`
+	Retryable      bool        `json:"-"`
 }
 
 type HybridRouter struct {
+	breaker      llm.Breaker
 	cloudBaseURL string
 	httpClient   *http.Client
 	worker       WorkerCaller
@@ -58,32 +64,107 @@ func NewHybridRouter(cloudBaseURL string, worker WorkerCaller, r *repo.Repositor
 	}
 }
 
+func (h *HybridRouter) cloudRoute() llm.Route {
+	return llm.Route{Capability: "batch_asr", Provider: "deepgram", BaseURL: h.cloudBaseURL, Model: "nova-2"}
+}
+func (h *HybridRouter) CloudHealth() llm.RouteHealth { return h.breaker.Health(h.cloudRoute()) }
+func (h *HybridRouter) ResetCloudCircuit()           { h.breaker.Reset("deepgram") }
+
+func (h *HybridRouter) SetTransport(tr *http.Transport) { h.httpClient.Transport = tr }
+
+func (h *HybridRouter) HasRoute(cloudKey string) bool {
+	if strings.TrimSpace(cloudKey) != "" {
+		return true
+	}
+	if supervisor, ok := h.worker.(*worker.Supervisor); ok {
+		return supervisor.Status().Capabilities["faster_whisper"]
+	}
+	return h.worker != nil
+}
+
+type providerError struct {
+	message   string
+	retryable bool
+}
+
+func (e *providerError) Error() string { return e.message }
+
+func retryableStatus(status int) bool {
+	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
+}
+
+func retryableASRError(err error) bool {
+	var cloudErr *providerError
+	if errors.As(err, &cloudErr) {
+		return cloudErr.retryable
+	}
+	var workerErr *worker.WorkerError
+	if errors.As(err, &workerErr) {
+		return workerErr.Code != "asr_engine_not_installed" && retryableStatus(workerErr.Status)
+	}
+	return errors.Is(err, context.DeadlineExceeded)
+}
+
 func (h *HybridRouter) TranscribeChunk(ctx context.Context, req TranscribeRequest) TranscribeResult {
-	var cloudErrNotice string
+	var cloudErr error
+	retryable := false
 	if strings.TrimSpace(req.CloudAPIKey) != "" {
 		utterances, err := h.transcribeCloudDeepgram(ctx, req)
 		if err == nil {
-			return TranscribeResult{Mode: "cloud", Utterances: utterances}
+			return TranscribeResult{Mode: "cloud", Utterances: normalizeUtterances(req, utterances)}
 		}
-		cloudErrNotice = err.Error()
+		cloudErr = err
+		retryable = retryableASRError(err)
 	}
 
-	if h.worker != nil {
+	if h.worker != nil && ctx.Err() == nil {
 		utterances, err := h.transcribeLocalWhisper(ctx, req)
 		if err == nil {
 			notice := ""
-			if cloudErrNotice != "" {
+			if cloudErr != nil {
 				notice = "云端 ASR 暂不可用，已自动切换至本地 Whisper 离线转写。"
 			}
-			return TranscribeResult{Mode: "local_whisper", Utterances: utterances, FallbackNotice: notice}
+			return TranscribeResult{Mode: "local_whisper", Utterances: normalizeUtterances(req, utterances), FallbackNotice: notice}
 		}
+		retryable = retryable || retryableASRError(err)
 	}
 
 	notice := "当前未配置云端 ASR 且未安装本地 Whisper，音频分片已安全保存至离线保险箱，联网或安装离线包后可一键补转写。"
-	if cloudErrNotice != "" {
+	if cloudErr != nil {
 		notice = "云端 ASR 暂时不可用，音频分片已安全保存至本地离线保险箱，稍后可一键补转写。"
 	}
-	return TranscribeResult{Mode: "offline_queued", Utterances: []Utterance{}, FallbackNotice: notice}
+	return TranscribeResult{Mode: "offline_queued", Utterances: []Utterance{}, FallbackNotice: notice, Retryable: retryable}
+}
+
+func normalizeUtterances(req TranscribeRequest, utterances []Utterance) []Utterance {
+	const maxRunes = 4000 // Each transcript row has the same storage limit.
+	result := make([]Utterance, 0, len(utterances))
+	for _, utterance := range utterances {
+		runes := []rune(strings.TrimSpace(utterance.Text))
+		startMS := min(req.EndMS, max(req.StartMS, utterance.StartMS))
+		endMS := min(req.EndMS, max(startMS, utterance.EndMS))
+		for start := 0; start < len(runes); {
+			end := min(start+maxRunes, len(runes))
+			if end < len(runes) {
+				for i := end - 1; i > end-160; i-- {
+					if unicode.IsSpace(runes[i]) {
+						end = i + 1
+						break
+					}
+				}
+			}
+			if text := strings.TrimSpace(string(runes[start:end])); text != "" {
+				duration := float64(endMS - startMS)
+				result = append(result, Utterance{
+					StartMS: startMS + int64(duration*float64(start)/float64(len(runes))),
+					EndMS:   startMS + int64(duration*float64(end)/float64(len(runes))),
+					Text:    text,
+				})
+			}
+			start = end
+		}
+	}
+	return result
 }
 
 func (h *HybridRouter) transcribeCloudDeepgram(ctx context.Context, req TranscribeRequest) ([]Utterance, error) {
@@ -92,7 +173,7 @@ func (h *HybridRouter) transcribeCloudDeepgram(ctx context.Context, req Transcri
 		return nil, fmt.Errorf("read audio chunk failed")
 	}
 	q := url.Values{}
-	q.Set("model", "nova-2")
+	q.Set("model", h.cloudRoute().Model)
 	q.Set("language", "en")
 	q.Set("smart_format", "true")
 	q.Set("punctuate", "true")
@@ -120,9 +201,9 @@ func (h *HybridRouter) transcribeCloudDeepgram(ctx context.Context, req Transcri
 	httpReq.Header.Set("Content-Type", mime)
 
 	start := time.Now()
-	resp, err := h.httpClient.Do(httpReq)
+	resp, err := h.breaker.Do(h.httpClient, httpReq, h.cloudRoute(), req.CloudAPIKey)
 	if err != nil {
-		return nil, fmt.Errorf("cloud asr network unreachable")
+		return nil, &providerError{message: "cloud asr network unreachable", retryable: true}
 	}
 	defer resp.Body.Close()
 	latency := time.Since(start).Milliseconds()
@@ -136,7 +217,7 @@ func (h *HybridRouter) transcribeCloudDeepgram(ctx context.Context, req Transcri
 				LatencyMS: latency, Status: fmt.Sprintf("http_%d", resp.StatusCode),
 			})
 		}
-		return nil, fmt.Errorf("cloud asr status %d", resp.StatusCode)
+		return nil, &providerError{message: fmt.Sprintf("cloud asr status %d", resp.StatusCode), retryable: retryableStatus(resp.StatusCode)}
 	}
 
 	var dg struct {
@@ -156,8 +237,9 @@ func (h *HybridRouter) transcribeCloudDeepgram(ctx context.Context, req Transcri
 			} `json:"channels"`
 		} `json:"results"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&dg); err != nil {
-		return nil, fmt.Errorf("cloud asr decode failed")
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&dg); err != nil ||
+		(dg.Results.Utterances == nil && dg.Results.Channels == nil) {
+		return nil, &providerError{message: "cloud asr response is incomplete", retryable: true}
 	}
 
 	audioSec := dg.Metadata.Duration
@@ -196,16 +278,20 @@ func (h *HybridRouter) transcribeCloudDeepgram(ctx context.Context, req Transcri
 }
 
 func (h *HybridRouter) transcribeLocalWhisper(ctx context.Context, req TranscribeRequest) ([]Utterance, error) {
+	prompt := []rune(strings.Join(req.Keyterms, ", "))
 	payload := map[string]any{
 		"audio_path":     req.AudioPath,
 		"language":       "en",
-		"initial_prompt": strings.Join(req.Keyterms, ", "),
+		"initial_prompt": string(prompt[:min(1800, len(prompt))]),
 	}
 	var resp struct {
 		Segments []Utterance `json:"segments"`
 	}
 	if err := h.worker.PostJSON(ctx, "/v1/asr/transcribe", payload, &resp); err != nil {
 		return nil, err
+	}
+	if resp.Segments == nil {
+		return nil, &providerError{message: "local asr response is incomplete", retryable: true}
 	}
 	out := make([]Utterance, 0, len(resp.Segments))
 	for _, seg := range resp.Segments {

@@ -29,6 +29,7 @@ export interface HeatmapTopic {
   attempts: number;
   wrong_count: number;
   consecutive_correct: number;
+  due_for_review?: boolean;
   error_patterns: string[];
   source_refs: string[];
 }
@@ -77,6 +78,13 @@ export interface MockRubric {
   common_mistakes: string[];
 }
 
+export interface MockVariant {
+  source_question_id: string;
+  question: MockQuestion;
+  rubric: MockRubric;
+  generated_ai: boolean;
+}
+
 export interface PracticeAttempt {
   id: string;
   course_id: string;
@@ -89,6 +97,7 @@ export interface PracticeAttempt {
   score: number;
   error_pattern: string;
   ai_feedback: string;
+  codeact_status?: 'matched' | 'mismatched' | 'unavailable' | 'not_applicable';
   created_at: string;
 }
 
@@ -103,6 +112,7 @@ export interface MockExamView {
   questions: MockQuestion[];
   rubric: MockRubric[];
   attempts: PracticeAttempt[];
+  variants?: MockVariant[];
   created_at: string;
 }
 
@@ -146,6 +156,7 @@ export const submitMockAttempt = (
   ep: CoreEndpoint,
   mockExamId: string,
   body: {
+    course_id: string;
     question_id: string;
     grading_mode: 'self' | 'ai';
     outcome?: 'mastered' | 'partial' | 'wrong';
@@ -157,10 +168,10 @@ export const submitMockAttempt = (
   body: JSON.stringify(body),
 });
 
-export const generateVariantDrill = (ep: CoreEndpoint, mockExamId: string, questionId: string, errorPattern = '') =>
-  examReq<{ question: MockQuestion; rubric: MockRubric }>(ep, `/api/v1/mock-exams/${mockExamId}/variant`, {
+export const generateVariantDrill = (ep: CoreEndpoint, courseId: string, mockExamId: string, questionId: string, errorPattern = '') =>
+  examReq<MockVariant>(ep, `/api/v1/mock-exams/${mockExamId}/variant`, {
     method: 'POST',
-    body: JSON.stringify({ question_id: questionId, error_pattern: errorPattern }),
+    body: JSON.stringify({ course_id: courseId, question_id: questionId, error_pattern: errorPattern }),
   });
 
 export const patchTopicMastery = (

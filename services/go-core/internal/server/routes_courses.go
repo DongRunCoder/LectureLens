@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/skills"
 )
 
 func (s *Server) registerCourseRoutes() {
@@ -32,6 +33,8 @@ func writeRepoError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_input", "输入参数不合法或超过长度限制。")
 	case errors.Is(err, repo.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "目标记录不存在。")
+	case errors.Is(err, repo.ErrRecordingActive):
+		writeError(w, http.StatusConflict, "recording_active", "请保存并结束正在进行的录音后再删除。")
 	default:
 		writeError(w, http.StatusInternalServerError, "storage_error", "本地数据库操作失败，请重试。")
 	}
@@ -58,16 +61,14 @@ func (s *Server) handleCreateCourse(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_payload", "请求体格式无效。")
 		return
 	}
-	skillID := body.SkillID
-	if skillID != "" && s.deps.Skills != nil {
-		if _, ok := s.deps.Skills.Get(skillID); !ok {
-			writeError(w, http.StatusBadRequest, "invalid_skill", "指定的学科 Skill 不存在。")
-			return
-		}
-	}
-	item, err := s.deps.Repo.CreateCourseWithSkill(r.Context(), body.Code, body.Title, body.Term, skillID)
+	var item repo.Course
+	err := s.withCourseSkill(body.SkillID, func(skillID string) error {
+		var err error
+		item, err = s.deps.Repo.CreateCourseWithSkill(r.Context(), body.Code, body.Title, body.Term, skillID)
+		return err
+	})
 	if err != nil {
-		writeRepoError(w, err)
+		writeCourseSkillError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, item)
@@ -82,26 +83,40 @@ func (s *Server) handlePatchCourseSkill(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid_payload", "请求体格式无效。")
 		return
 	}
-	if s.deps.Skills != nil {
-		if _, ok := s.deps.Skills.Get(body.SkillID); !ok {
-			writeError(w, http.StatusBadRequest, "invalid_skill", "指定的学科 Skill 不存在。")
-			return
-		}
-	}
-	item, err := s.deps.Repo.UpdateCourseSkill(r.Context(), r.PathValue("id"), body.SkillID)
+	var item repo.Course
+	err := s.withCourseSkill(body.SkillID, func(skillID string) error {
+		var err error
+		item, err = s.deps.Repo.UpdateCourseSkill(r.Context(), r.PathValue("id"), skillID)
+		return err
+	})
 	if err != nil {
-		writeRepoError(w, err)
+		writeCourseSkillError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, item)
 }
 
-func (s *Server) handleDeleteCourse(w http.ResponseWriter, r *http.Request) {
-	if err := s.deps.Repo.DeleteCourse(r.Context(), r.PathValue("id")); err != nil {
-		writeRepoError(w, err)
+func (s *Server) withCourseSkill(id string, save func(string) error) error {
+	if s.deps.Skills == nil {
+		return save(id)
+	}
+	return s.deps.Skills.WithResolvedSkill(id, func(skill skills.Skill, found bool) error {
+		if !found {
+			return skills.ErrSkillNotFound
+		}
+		return save(skill.ID)
+	})
+}
+
+func writeCourseSkillError(w http.ResponseWriter, err error) {
+	if errors.Is(err, skills.ErrSkillNotFound) {
+		writeError(w, http.StatusBadRequest, "invalid_skill", "指定的学科 Skill 不存在。")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	writeRepoError(w, err)
+}
+func (s *Server) handleDeleteCourse(w http.ResponseWriter, r *http.Request) {
+	s.deleteWithRecordingGuard(w, r, true)
 }
 
 func (s *Server) handleListLectures(w http.ResponseWriter, r *http.Request) {
@@ -132,11 +147,7 @@ func (s *Server) handleCreateLecture(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteLecture(w http.ResponseWriter, r *http.Request) {
-	if err := s.deps.Repo.DeleteLecture(r.Context(), r.PathValue("id")); err != nil {
-		writeRepoError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	s.deleteWithRecordingGuard(w, r, false)
 }
 
 func (s *Server) handleListBookmarks(w http.ResponseWriter, r *http.Request) {

@@ -39,6 +39,14 @@ func TestFSRSForgettingCurveAndScheduling(t *testing.T) {
 	if !eval.DueForReview || eval.Retrievability >= 0.78 {
 		t.Fatalf("expected topic due for review after 30 days, got %+v", eval)
 	}
+
+	dueAt := now.Format(time.RFC3339)
+	if EvaluateCurrentFSRS(2.0, 5.0, 0, prev, dueAt, now.Add(-time.Millisecond)).DueForReview {
+		t.Fatal("topic became due before its scheduled review time")
+	}
+	if !EvaluateCurrentFSRS(2.0, 5.0, 0, prev, dueAt, now).DueForReview {
+		t.Fatal("topic must be due at the scheduled review time")
+	}
 }
 
 func TestCognitiveStoreDeduplicationAndCrossCourseRecall(t *testing.T) {
@@ -50,6 +58,7 @@ func TestCognitiveStoreDeduplicationAndCrossCourseRecall(t *testing.T) {
 
 	cs := NewCognitiveStore(store)
 	ctx := context.Background()
+	seedMemoryCourses(t, store, "course-A", "course-B")
 
 	m1, err := cs.Remember(ctx, "", "preference", "先给几何直觉再给严谨公式证明")
 	if err != nil {
@@ -69,5 +78,16 @@ func TestCognitiveStoreDeduplicationAndCrossCourseRecall(t *testing.T) {
 	recalled, err := cs.Recall(ctx, "course-A", 10)
 	if err != nil || len(recalled) != 2 {
 		t.Fatalf("expected 2 memories (global + course-A), got %d err=%v", len(recalled), err)
+	}
+}
+
+func seedMemoryCourses(t *testing.T, store *db.Store, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		if _, err := store.DB().Exec(
+			"INSERT INTO courses (id, code, title, created_at, updated_at) VALUES (?, ?, ?, '', '')", id, id, id,
+		); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

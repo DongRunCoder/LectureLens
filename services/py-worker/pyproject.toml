@@ -1,9 +1,10 @@
 [project]
 name = "lecture-lens-worker"
-version = "0.2.1"
+version = "0.2.4"
 description = "Lightweight local document, OCR/vision and offline ASR worker for LectureLens"
 requires-python = ">=3.12"
 dependencies = [
+    "av>=19.0.2",
     "fastapi>=0.115.0",
     "uvicorn>=0.32.0",
     "python-pptx>=1.0.0",

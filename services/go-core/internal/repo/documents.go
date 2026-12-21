@@ -51,17 +51,82 @@ func (r *Repository) FindDocumentBySHA256(ctx context.Context, courseID, docType
 	return d, true, nil
 }
 
-func (r *Repository) CreateDocumentWithPages(ctx context.Context, doc Document, pages []DocumentPage) (Document, []DocumentPage, error) {
-	switch doc.DocType {
+func (r *Repository) FindReusableDocument(ctx context.Context, requested Document) (Document, bool, error) {
+	var d Document
+	err := r.store.DB().QueryRowContext(ctx, `
+		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at
+		FROM documents WHERE course_id = ? AND sha256 = ? AND parse_status IN ('pending', 'partial', 'ready', 'failed')
+		ORDER BY (COALESCE(lecture_id, '') = ? AND doc_type = ?) DESC,
+		         CASE parse_status WHEN 'ready' THEN 0 WHEN 'partial' THEN 1 ELSE 2 END, created_at DESC, id LIMIT 1`,
+		requested.CourseID, requested.SHA256, requested.LectureID, requested.DocType).Scan(
+		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Document{}, false, nil
+	}
+	return d, err == nil, err
+}
+
+type documentScopeQuery interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func validateDocumentScope(ctx context.Context, q documentScopeQuery, doc Document) error {
+	var exists bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM courses WHERE id = ?)`, doc.CourseID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrNotFound
+	}
+	if doc.LectureID != "" {
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM lectures WHERE id = ? AND course_id = ?)`, doc.LectureID, doc.CourseID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: lecture must belong to this course", ErrInvalidInput)
+		}
+	}
+	return nil
+}
+
+func (r *Repository) ValidateDocumentUpload(ctx context.Context, doc Document) error {
+	if err := validateDocumentType(doc.DocType); err != nil {
+		return err
+	}
+	if _, err := cleanText(doc.Title, 180, true); err != nil {
+		return err
+	}
+	return validateDocumentScope(ctx, r.store.DB(), doc)
+}
+
+func validateDocumentType(docType string) error {
+	switch docType {
 	case "slides", "homework", "past_exam", "study_guide", "syllabus":
+		return nil
 	default:
-		return Document{}, nil, fmt.Errorf("%w: unsupported doc_type", ErrInvalidInput)
+		return fmt.Errorf("%w: unsupported doc_type", ErrInvalidInput)
+	}
+}
+
+func (r *Repository) CreateDocumentWithPages(ctx context.Context, doc Document, pages []DocumentPage) (Document, []DocumentPage, error) {
+	return r.createDocumentWithPages(ctx, doc, pages, false)
+}
+
+func (r *Repository) CreateUploadedDocument(ctx context.Context, doc Document, pages []DocumentPage) (Document, []DocumentPage, error) {
+	return r.createDocumentWithPages(ctx, doc, pages, true)
+}
+
+func (r *Repository) createDocumentWithPages(ctx context.Context, doc Document, pages []DocumentPage, process bool) (Document, []DocumentPage, error) {
+	if err := validateDocumentType(doc.DocType); err != nil {
+		return Document{}, nil, err
 	}
 	title, err := cleanText(doc.Title, 180, true)
 	if err != nil {
 		return Document{}, nil, err
 	}
 	doc.Title = title
+	doc.LectureID = strings.TrimSpace(doc.LectureID)
 	if doc.ID == "" {
 		id, err := newUUID()
 		if err != nil {
@@ -76,63 +141,91 @@ func (r *Repository) CreateDocumentWithPages(ctx context.Context, doc Document, 
 	if doc.ParseStatus == "" {
 		doc.ParseStatus = "ready"
 	}
+	if process {
+		switch {
+		case len(pages) == 0:
+			doc.ParseStatus = "pending"
+		default:
+			doc.ParseStatus = "ready"
+			for _, p := range pages {
+				if p.NeedsVision && strings.TrimSpace(p.EnhancedMarkdown) == "" {
+					doc.ParseStatus = "partial"
+					break
+				}
+			}
+		}
+	}
 
 	outPages := make([]DocumentPage, 0, len(pages))
-	err = r.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		var courseExists int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM courses WHERE id = ?`, doc.CourseID).Scan(&courseExists); err != nil {
+	err = r.store.WriteDurableTx(ctx, func(tx *sql.Tx) error {
+		if err := validateDocumentScope(ctx, tx, doc); err != nil {
 			return err
 		}
-		if courseExists == 0 {
-			return ErrNotFound
-		}
-		var lecArg any
-		if strings.TrimSpace(doc.LectureID) != "" {
-			lecArg = doc.LectureID
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO documents (id, course_id, lecture_id, doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			doc.ID, doc.CourseID, lecArg, doc.DocType, doc.Title, doc.YearTerm, doc.FilePath, doc.SHA256, doc.PageCount, doc.ParseStatus, doc.CreatedAt); err != nil {
+		if err := insertDocument(ctx, tx, doc); err != nil {
 			return err
 		}
-		for _, p := range pages {
-			pid, err := newUUID()
-			if err != nil {
-				return err
-			}
-			p.ID = pid
-			p.DocumentID = doc.ID
-			if p.Keywords == nil {
-				p.Keywords = []string{}
-			}
-			kwBytes, _ := json.Marshal(p.Keywords)
-			nv := 0
-			if p.NeedsVision {
-				nv = 1
-			}
-			if p.VisionStatus == "" {
-				p.VisionStatus = "none"
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO document_pages (id, document_id, page_no, raw_text, enhanced_markdown, needs_vision, vision_status, keywords_json)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-				p.ID, p.DocumentID, p.PageNo, p.RawText, p.EnhancedMarkdown, nv, p.VisionStatus, string(kwBytes)); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO document_pages_fts (page_id, document_id, raw_text, enhanced_markdown)
-				VALUES (?, ?, ?, ?)`, p.ID, p.DocumentID, p.RawText, p.EnhancedMarkdown); err != nil {
-				return err
-			}
-			outPages = append(outPages, p)
+		outPages, err = insertDocumentPages(ctx, tx, doc.ID, pages)
+		if err != nil || !process || doc.ParseStatus == "ready" {
+			return err
 		}
-		return nil
+		return queueDocumentProcessing(ctx, tx, doc)
 	})
 	return doc, outPages, err
 }
 
+func insertDocument(ctx context.Context, tx *sql.Tx, doc Document) error {
+	var lectureID any
+	if doc.LectureID != "" {
+		lectureID = doc.LectureID
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO documents (id, course_id, lecture_id, doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		doc.ID, doc.CourseID, lectureID, doc.DocType, doc.Title, doc.YearTerm, doc.FilePath, doc.SHA256, doc.PageCount, doc.ParseStatus, doc.CreatedAt)
+	return err
+}
+
+func insertDocumentPages(ctx context.Context, tx *sql.Tx, documentID string, pages []DocumentPage) ([]DocumentPage, error) {
+	outPages := make([]DocumentPage, 0, len(pages))
+	for _, p := range pages {
+		pid, err := newUUID()
+		if err != nil {
+			return nil, err
+		}
+		p.ID = pid
+		p.DocumentID = documentID
+		if p.Keywords == nil {
+			p.Keywords = []string{}
+		}
+		kwBytes, _ := json.Marshal(p.Keywords)
+		nv := 0
+		if p.NeedsVision {
+			nv = 1
+		}
+		if p.VisionStatus == "" {
+			p.VisionStatus = "none"
+		}
+		if _, err := tx.ExecContext(ctx, `
+				INSERT INTO document_pages (id, document_id, page_no, raw_text, enhanced_markdown, needs_vision, vision_status, keywords_json)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.ID, p.DocumentID, p.PageNo, p.RawText, p.EnhancedMarkdown, nv, p.VisionStatus, string(kwBytes)); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+				INSERT INTO document_pages_fts (page_id, document_id, raw_text, enhanced_markdown)
+				VALUES (?, ?, ?, ?)`, p.ID, p.DocumentID, p.RawText, p.EnhancedMarkdown); err != nil {
+			return nil, err
+		}
+		outPages = append(outPages, p)
+	}
+	return outPages, nil
+}
+
 func (r *Repository) ListDocuments(ctx context.Context, courseID, lectureID, docType string) ([]Document, error) {
+	return listDocuments(ctx, r.store.DB(), courseID, lectureID, docType)
+}
+
+func listDocuments(ctx context.Context, reader rowsQueryer, courseID, lectureID, docType string) ([]Document, error) {
 	query := `SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at
 	          FROM documents WHERE course_id = ?`
 	args := []any{courseID}
@@ -146,7 +239,7 @@ func (r *Repository) ListDocuments(ctx context.Context, courseID, lectureID, doc
 	}
 	query += ` ORDER BY created_at DESC`
 
-	rows, err := r.store.DB().QueryContext(ctx, query, args...)
+	rows, err := reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +269,11 @@ func (r *Repository) GetDocument(ctx context.Context, docID string) (Document, e
 }
 
 func (r *Repository) ListDocumentPages(ctx context.Context, docID string) ([]DocumentPage, error) {
-	rows, err := r.store.DB().QueryContext(ctx, `
+	return listDocumentPages(ctx, r.store.DB(), docID)
+}
+
+func listDocumentPages(ctx context.Context, reader rowsQueryer, docID string) ([]DocumentPage, error) {
+	rows, err := reader.QueryContext(ctx, `
 		SELECT id, document_id, page_no, raw_text, enhanced_markdown, needs_vision, vision_status, keywords_json
 		FROM document_pages WHERE document_id = ? ORDER BY page_no ASC`, docID)
 	if err != nil {
@@ -202,8 +299,7 @@ func (r *Repository) ListDocumentPages(ctx context.Context, docID string) ([]Doc
 }
 
 func (r *Repository) DeleteDocument(ctx context.Context, docID string) error {
-	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		_, _ = tx.ExecContext(ctx, `DELETE FROM document_pages_fts WHERE document_id = ?`, docID)
+	return r.store.WriteDurableTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `DELETE FROM documents WHERE id = ?`, docID)
 		if err != nil {
 			return err

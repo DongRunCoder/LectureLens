@@ -1,19 +1,68 @@
 import { safeStorage } from 'electron';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { BlockList, isIP } from 'node:net';
 import { dirname, join } from 'node:path';
 import type { SecretPayload } from './sidecar';
 
-const SECRET_LIKE_RE = /^(?:sk|ds)-[A-Za-z0-9_-]{8,}$/i;
+const SECRET_LIKE_RE = /(?:^|[^a-z0-9])(?:sk|ds)-[A-Za-z0-9_-]{8,}/i;
+const BAILIAN_WORKSPACE_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const keyFields = ['custom_llm_api_key', 'deepseek', 'siliconflow', 'vision', 'cloud_asr', 'bailian_asr', 'embedding', 'canvas_token'] as const;
+const advanced = ['deepseek_chat_model', 'deepseek_reasoner_model', 'deepseek_ocr_model', 'siliconflow_chat_model', 'siliconflow_ocr_model', 'dashscope_chat_model', 'dashscope_ocr_model', 'custom_llm_base_url', 'custom_llm_model', 'local_llm_base_url', 'local_llm_model', 'proxy_mode', 'proxy_url'] as const;
+const optionalFields = new Set<string>(['custom_llm_api_key', ...advanced]);
+const settingFields = [...advanced, 'embedding_base_url', 'embedding_model', 'canvas_base_url', 'bailian_asr_workspace', 'bailian_asr_region'] as const;
+const fields = [...keyFields, ...settingFields] as const;
 
 function isSecretLike(value: string | undefined): boolean {
   const s = (value ?? '').trim();
   return SECRET_LIKE_RE.test(s) || s.toLowerCase().startsWith('bearer ');
 }
 
-function cleanNonSecretField(value: string | undefined): string | undefined {
-  const s = (value ?? '').trim();
+// Reject invalid destinations before persisting a key. Go also checks and
+// pins all resolved addresses at request time, including DNS hostnames.
+const blocked = new BlockList();
+for (const [ip, prefix] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.168.0.0', 16],
+  ['198.18.0.0', 15], ['224.0.0.0', 3], ['168.63.129.16', 32],
+] as const) blocked.addSubnet(ip, prefix);
+for (const [ip, prefix] of [
+  ['::', 128], ['::1', 128], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8],
+  ['2001::', 32], ['2002::', 16], ['64:ff9b::', 96],
+] as const) blocked.addSubnet(ip, prefix, 'ipv6');
+
+function publicHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$|\.$/g, '');
+  const family = isIP(host);
+  if (family) return !blocked.check(host, family === 6 ? 'ipv6' : 'ipv4');
+  return host.includes('.') && !/\.(localhost|local)$/i.test(host);
+}
+
+function cleanNonSecretField(key: (typeof settingFields)[number], value: string | undefined): string | undefined {
+  const s = typeof value === 'string' ? value.trim() : '';
   if (!s || isSecretLike(s)) return undefined;
+  if (key === 'proxy_mode' && !['follow_system', 'direct', 'custom'].includes(s)) return undefined;
+  if (key.endsWith('_model') && !/^[a-z0-9_.:/@+-]{1,160}$/i.test(s)) return undefined;
+  if (key === 'proxy_url' || key === 'embedding_base_url' || key === 'custom_llm_base_url' || key === 'local_llm_base_url') {
+    try {
+      const u = new URL(s);
+      if (!u.hostname || u.port === '0' || s.includes('?') || u.username || u.password || u.search || u.hash || isSecretLike(decodeURIComponent(u.pathname))) return undefined;
+      if (key === 'proxy_url' && (!['http:', 'https:', 'socks5:'].includes(u.protocol) || (u.pathname && u.pathname !== '/'))) return undefined;
+      if ((key === 'custom_llm_base_url' || key === 'embedding_base_url') && (u.protocol !== 'https:' || !publicHost(u.hostname))) return undefined;
+      if (key === 'local_llm_base_url' && (!['http:', 'https:'].includes(u.protocol) || !['127.0.0.1', 'localhost'].includes(u.hostname))) return undefined;
+    } catch { return undefined; }
+  }
+  if (key === 'bailian_asr_workspace' && !BAILIAN_WORKSPACE_RE.test(s)) return undefined;
+  if (key === 'bailian_asr_region' && s !== 'cn-beijing' && s !== 'ap-southeast-1') return undefined;
   return s;
+}
+
+function applyOptions(dst: SecretPayload, src: SecretPayload) {
+  for (const name of ['local_llm_enabled', 'rerank_enabled'] as const) {
+    if (typeof src[name] === 'boolean') dst[name] = src[name];
+  }
+  const n = src.local_llm_num_ctx;
+  if (typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 1048576) dst.local_llm_num_ctx = n || 8192;
 }
 
 export class SecretStore {
@@ -25,72 +74,90 @@ export class SecretStore {
   }
 
   load(): SecretPayload {
-    if (!safeStorage.isEncryptionAvailable() || !existsSync(this.filePath)) {
-      return { ...this.memoryCache };
-    }
     try {
-      const cipher = readFileSync(this.filePath);
-      const plain = safeStorage.decryptString(cipher);
-      const parsed = JSON.parse(plain) as SecretPayload;
-      const embUrl = cleanNonSecretField(parsed.embedding_base_url);
-      const embModel = cleanNonSecretField(parsed.embedding_model);
-      const canvasUrl = cleanNonSecretField(parsed.canvas_base_url);
-      const needsAutoHeal =
-        Boolean(parsed.embedding_base_url && !embUrl) ||
-        Boolean(parsed.embedding_model && !embModel) ||
-        Boolean(parsed.canvas_base_url && !canvasUrl);
-      this.memoryCache = {
-        ...(parsed.deepseek ? { deepseek: parsed.deepseek } : {}),
-        ...(parsed.siliconflow ? { siliconflow: parsed.siliconflow } : {}),
-        ...(parsed.vision ? { vision: parsed.vision } : {}),
-        ...(parsed.cloud_asr ? { cloud_asr: parsed.cloud_asr } : {}),
-        ...(parsed.embedding ? { embedding: parsed.embedding } : {}),
-        ...(embUrl ? { embedding_base_url: embUrl } : {}),
-        ...(embModel ? { embedding_model: embModel } : {}),
-        ...(parsed.canvas_token ? { canvas_token: parsed.canvas_token } : {}),
-        ...(canvasUrl ? { canvas_base_url: canvasUrl } : {}),
-      };
-      if (needsAutoHeal) {
-        mkdirSync(dirname(this.filePath), { recursive: true });
-        writeFileSync(this.filePath, safeStorage.encryptString(JSON.stringify(this.memoryCache)), { mode: 0o600 });
-      }
+      this.memoryCache = this.read();
       return { ...this.memoryCache };
     } catch {
       return {};
     }
   }
 
-  save(patch: SecretPayload): { encryptedWithOS: boolean; merged: SecretPayload } {
-    const merged: SecretPayload = { ...this.load() };
-    const nonSecretKeys = new Set(['embedding_base_url', 'embedding_model', 'canvas_base_url']);
-    for (const key of [
-      'deepseek',
-      'siliconflow',
-      'vision',
-      'cloud_asr',
-      'embedding',
-      'embedding_base_url',
-      'embedding_model',
-      'canvas_token',
-      'canvas_base_url',
-    ] as const) {
-      if (typeof patch[key] === 'string') {
-        const trimmed = patch[key].trim();
-        if (nonSecretKeys.has(key) && isSecretLike(trimmed)) {
-          continue;
-        }
-        if (trimmed) merged[key] = trimmed;
-        else delete merged[key];
+  private read(): SecretPayload {
+    if (!existsSync(this.filePath)) return { ...this.memoryCache };
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('系统加密存储暂不可用。');
+    const stored = JSON.parse(safeStorage.decryptString(readFileSync(this.filePath))) as SecretPayload;
+    const clean: SecretPayload = {};
+    for (const key of keyFields) {
+      if (typeof stored[key] === 'string' && stored[key].trim()) clean[key] = stored[key].trim();
+    }
+    for (const key of settingFields) {
+      const value = cleanNonSecretField(key, stored[key]);
+      if (value) clean[key] = value;
+    }
+    if (stored.embedding_base_url && !clean.embedding_base_url) delete clean.embedding;
+    applyOptions(clean, stored);
+    return clean;
+  }
+
+  save(patch: SecretPayload): { encryptedWithOS: boolean; syncPayload: SecretPayload } {
+    const current = this.read();
+    const merged = { ...current };
+    applyOptions(merged, patch);
+    const revoked = new Set<string>();
+    for (const key of keyFields) {
+      if (typeof patch[key] === 'string' && patch[key].trim() === '' && current[key]) revoked.add(current[key]);
+    }
+    if (typeof patch.siliconflow === 'string' && patch.siliconflow.trim() === '' && current.embedding && /siliconflow/i.test(current.embedding_base_url ?? '')) {
+      revoked.add(current.embedding);
+    }
+    if (typeof patch.vision === 'string' && patch.vision.trim() === '' && current.embedding && /dashscope/i.test(current.embedding_base_url ?? '')) {
+      revoked.add(current.embedding);
+    }
+    for (const key of keyFields) {
+      const value = patch[key];
+      if (typeof value !== 'string') continue;
+      const trimmed = value.trim();
+      if (trimmed) merged[key] = trimmed;
+      else delete merged[key];
+    }
+    for (const key of settingFields) {
+      const value = patch[key];
+      if (typeof value !== 'string') continue;
+      if (!value.trim()) {
+        delete merged[key];
+        continue;
+      }
+      const cleaned = cleanNonSecretField(key, value);
+      if (cleaned) merged[key] = cleaned;
+      else if (key === 'custom_llm_base_url' || key === 'embedding_base_url') throw new Error('自定义模型地址必须是有效的公网 HTTPS 地址。');
+    }
+    for (const key of keyFields) {
+      if (merged[key] && revoked.has(merged[key])) delete merged[key];
+    }
+
+    if (merged.embedding_base_url !== current.embedding_base_url && patch.embedding === undefined) delete merged.embedding;
+    if (merged.custom_llm_base_url !== current.custom_llm_base_url && patch.custom_llm_api_key === undefined) {
+      delete merged.custom_llm_api_key;
+    }
+
+    const encryptedWithOS = safeStorage.isEncryptionAvailable();
+    if (encryptedWithOS) {
+      mkdirSync(dirname(this.filePath), { recursive: true });
+      const temporary = `${this.filePath}.${randomUUID()}.tmp`;
+      try {
+        const cipher = safeStorage.encryptString(JSON.stringify(merged));
+        writeFileSync(temporary, cipher, { flag: 'wx', mode: 0o600, flush: true });
+        renameSync(temporary, this.filePath);
+      } finally {
+        if (existsSync(temporary)) unlinkSync(temporary);
       }
     }
     this.memoryCache = merged;
-
-    if (!safeStorage.isEncryptionAvailable()) {
-      return { encryptedWithOS: false, merged };
-    }
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const cipher = safeStorage.encryptString(JSON.stringify(merged));
-    writeFileSync(this.filePath, cipher, { mode: 0o600 });
-    return { encryptedWithOS: true, merged };
+    // Send explicit empty fields so a running Core can discard previously loaded values.
+    const syncPayload = Object.fromEntries(fields
+      .filter(key => !optionalFields.has(key) || key in current || key in patch || key in merged)
+      .map(key => [key, merged[key] ?? ''])) as SecretPayload;
+    applyOptions(syncPayload, merged);
+    return { encryptedWithOS, syncPayload };
   }
 }

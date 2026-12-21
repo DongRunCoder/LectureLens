@@ -7,11 +7,41 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/db"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 )
+
+func TestCloudQueryExpansionRequiresSearchableCourseMaterial(t *testing.T) {
+	ctx := context.Background()
+	engine, repository, courseID := embeddingTestCourse(t)
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"queries\":[\"thermal insulation\"]}"},"finish_reason":"stop"}]}`))
+	}))
+	defer provider.Close()
+	engine.deepseek = llm.NewDeepSeekClient(provider.URL, nil)
+	opts := SearchOptions{TeachingOnly: true, DeepSeekKey: "fixture"}
+	for i, kind := range []string{"", "past_exam", "slides"} {
+		if kind != "" {
+			_, _, err := repository.CreateDocumentWithPages(ctx, repo.Document{
+				CourseID: courseID, DocType: kind, Title: kind, SHA256: kind, FilePath: kind + ".pdf",
+			}, []repo.DocumentPage{{PageNo: 1, RawText: "Thermal insulation minimizes heat loss."}})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		result, err := engine.HybridSearch(ctx, courseID, "什么是保温？", 5, opts)
+		want := max(0, i-1)
+		if err != nil || int(calls.Load()) != want || len(result.Hits) != want || len(result.ExpandedQueries) != want {
+			t.Fatalf("search with %q: calls=%d, hits=%+v, err=%v", kind, calls.Load(), result, err)
+		}
+	}
+}
 
 func TestHybridSearchBilingualFallbackAndCloudEmbeddings(t *testing.T) {
 	store, err := db.Open(filepath.Join(t.TempDir(), "rag.db"))

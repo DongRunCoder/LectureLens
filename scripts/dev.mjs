@@ -51,7 +51,17 @@ try {
     stdio: 'inherit',
     shell: process.platform === 'win32',
   });
-  await new Promise(resolveExit => electron.once('exit', resolveExit));
+  await new Promise((resolveExit, rejectExit) => {
+    electron.once('error', rejectExit);
+    electron.once('exit', (code, signal) => {
+      if (code === 0 || stopping) {
+        resolveExit();
+        return;
+      }
+      const status = code === null ? signal : process.platform === 'win32' ? `0x${(code >>> 0).toString(16)}` : code;
+      rejectExit(new Error(`Electron exited with ${status ?? 'unknown status'}`));
+    });
+  });
 } finally {
   await shutdown();
 }

@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,35 +21,63 @@ import (
 	"github.com/dongruncoder/lecture-lens/go-core/internal/rag"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/rsi"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/skills"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/trace"
 )
 
+var (
+	ErrIncompatibleRuns  = errors.New("总分对比需要同一套用例且两次均完成评分。")
+	ErrJudgeUnconfigured = errors.New("请配置对话模型 API Key 后再运行在线业务评测")
+	ErrJudgeBalance      = errors.New("模型服务商的账户余额不足，在线评测未能运行。请检查服务商账单")
+	ErrEvalSkillNotFound = errors.New("指定的评测 Skill 不存在。")
+)
+
 type EvalCaseResult struct {
-	ID       string  `json:"id"`
-	Metric   string  `json:"metric"`
-	Name     string  `json:"name"`
-	Passed   bool    `json:"passed"`
-	Score    float64 `json:"score"` // 0..1
-	Detail   string  `json:"detail"`
-	Duration int64   `json:"duration_ms"`
+	Trajectory *Trajectory `json:"trajectory,omitempty"`
+	ID         string      `json:"id"`
+	Metric     string      `json:"metric"`
+	Name       string      `json:"name"`
+	Passed     bool        `json:"passed"`
+	Skipped    bool        `json:"skipped,omitempty"`
+	Score      float64     `json:"score"` // 0..1
+	Detail     string      `json:"detail"`
+	Duration   int64       `json:"duration_ms"`
+}
+
+type EvalModelUsage struct {
+	Feature  string `json:"feature"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Requests int    `json:"requests"`
+}
+
+type EvalProvenance struct {
+	TraceRunID    string           `json:"trace_run_id,omitempty"`
+	SkillVersion  string           `json:"skill_version,omitempty"`
+	SkillRevision string           `json:"skill_revision,omitempty"`
+	Models        []EvalModelUsage `json:"models,omitempty"`
 }
 
 type EvalRun struct {
+	Trajectory   *Efficiency        `json:"trajectory_scores,omitempty"`
 	ID           string             `json:"id"`
 	SuiteName    string             `json:"suite_name"`
-	Mode         string             `json:"mode"` // offline | live_judge
+	Mode         string             `json:"mode"` // offline | workflow | live_judge
 	Label        string             `json:"label"`
 	SkillID      string             `json:"skill_id"`
 	Model        string             `json:"model"`
-	OverallScore float64            `json:"overall_score"` // 0..100
+	OverallScore *float64           `json:"overall_score"` // 0..100; absent when the suite is incomplete
+	ScoredCases  int                `json:"scored_cases"`
 	Metrics      map[string]float64 `json:"metrics"`
 	Cases        []EvalCaseResult   `json:"cases"`
 	TotalCost    float64            `json:"total_cost"`
 	CreatedAt    string             `json:"created_at"`
+	Provenance   EvalProvenance     `json:"provenance"`
 }
 
 type EvalComparison struct {
+	Changes      []Change           `json:"changes"`
 	RunA         EvalRun            `json:"run_a"`
 	RunB         EvalRun            `json:"run_b"`
 	OverallDelta float64            `json:"overall_delta"`
@@ -66,12 +96,39 @@ func NewHarness(store *db.Store, ds *llm.DeepSeekClient, sk *skills.Registry, sb
 	return &Harness{store: store, deepseek: ds, skills: sk, sandbox: sb, tracer: tr}
 }
 
-func (h *Harness) RunSuite(ctx context.Context, mode, label, skillID, deepseekKey string) (EvalRun, error) {
-	if mode != "live_judge" {
+func (h *Harness) RunSuite(ctx context.Context, mode, label, skillID string, vault *secrets.Vault) (EvalRun, error) {
+	var deepseekKey string
+	switch mode {
+	case "live_judge":
+		if vault != nil {
+			deepseekKey, _ = vault.ResolveChatKey()
+		}
+		if deepseekKey == "" || h.deepseek == nil {
+			return EvalRun{}, ErrJudgeUnconfigured
+		}
+	case "workflow":
+	default:
 		mode = "offline"
 	}
 	if strings.TrimSpace(skillID) == "" {
 		skillID = "cs-algorithms-systems"
+	}
+	registry := h.skills
+	if registry == nil {
+		var err error
+		registry, err = skills.NewRegistry("")
+		if err != nil {
+			return EvalRun{}, err
+		}
+	}
+	selected, ok := registry.Get(strings.TrimSpace(skillID))
+	if !ok {
+		return EvalRun{}, ErrEvalSkillNotFound
+	}
+	skillID = selected.ID
+	pinned, err := skills.PinSkill(selected)
+	if err != nil {
+		return EvalRun{}, err
 	}
 	if strings.TrimSpace(label) == "" {
 		label = fmt.Sprintf("%s-%s", mode, time.Now().UTC().Format("0102-1504"))
@@ -80,43 +137,66 @@ func (h *Harness) RunSuite(ctx context.Context, mode, label, skillID, deepseekKe
 	var ar *trace.ActiveRun
 	if h.tracer != nil {
 		ar = h.tracer.StartRun(ctx, "eval_judge", "", skillID, fmt.Sprintf("eval:%s label=%s", mode, label))
+		ctx = ar.Context(ctx)
 	}
 
 	var cases []EvalCaseResult
+	provenance := EvalProvenance{SkillVersion: selected.Version, SkillRevision: selected.Revision()}
 	totalCost := 0.0
 	modelName := "deterministic-ci"
-	suiteName := "offline_core_v2"
+	suiteName := "offline_core_v3"
 
 	if mode == "offline" {
-		cases = h.runOfflineBenchmarks(ctx, skillID)
+		cases = h.runOfflineBenchmarks(ctx, pinned, selected)
 	} else {
-		suiteName = "live_deepseek_judge_v2"
-		modelName = "deepseek-chat"
-		if strings.TrimSpace(deepseekKey) == "" || h.deepseek == nil {
-			// Still run offline cases plus a clear note if user triggered live_judge without key.
-			cases = append(h.runOfflineBenchmarks(ctx, skillID), EvalCaseResult{
-				ID: "judge-key-check", Metric: "llm_judge", Name: "DeepSeek Judge 连通性",
-				Passed: false, Score: 0, Detail: "未配置 DeepSeek API Key，请先在设置页配置后再运行在线 Judge 评测。",
-			})
-		} else {
-			cases, totalCost = h.runLiveJudgeBenchmarks(ctx, skillID, deepseekKey, ar)
+		suiteName = "business_workflow_v3"
+		modelName = "local-fixtures"
+		live := mode == "live_judge"
+		if live {
+			suiteName = "live_business_judge_v3"
+			modelName = "unavailable"
+		}
+		cases, totalCost, provenance.Models, err = h.runWorkflowSuite(ctx, pinned, skillID, deepseekKey, live, vault, ar)
+		if err != nil {
+			ar.Finish(ctx, "error", "business eval could not complete")
+			return EvalRun{}, err
+		}
+		if live && len(provenance.Models) > 0 {
+			names := make(map[string]bool)
+			var models []string
+			for _, usage := range provenance.Models {
+				name := usage.Provider + "/" + usage.Model
+				if !names[name] {
+					names[name] = true
+					models = append(models, name)
+				}
+			}
+			slices.Sort(models)
+			modelName = strings.Join(models, ", ")
 		}
 	}
 
 	metrics := make(map[string]float64)
 	counts := make(map[string]int)
 	sumScore := 0.0
+	scored := 0
 	for _, c := range cases {
+		if c.Skipped {
+			continue
+		}
 		metrics[c.Metric] += c.Score
 		counts[c.Metric]++
 		sumScore += c.Score
+		scored++
 	}
 	for k, v := range metrics {
 		metrics[k] = math.Round((v/float64(counts[k]))*1000) / 10 // 0..100 scale
 	}
-	overall := 0.0
-	if len(cases) > 0 {
-		overall = math.Round((sumScore/float64(len(cases)))*1000) / 10
+	storedOverall := 0.0
+	var overall *float64
+	if scored > 0 && scored == len(cases) {
+		storedOverall = math.Round((sumScore/float64(scored))*1000) / 10
+		overall = &storedOverall
 	}
 
 	run := EvalRun{
@@ -127,31 +207,38 @@ func (h *Harness) RunSuite(ctx context.Context, mode, label, skillID, deepseekKe
 		SkillID:      skillID,
 		Model:        modelName,
 		OverallScore: overall,
+		ScoredCases:  scored,
 		Metrics:      metrics,
 		Cases:        cases,
 		TotalCost:    totalCost,
 		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+		Provenance:   provenance,
 	}
 
 	if h.store != nil {
 		mBytes, _ := json.Marshal(run.Metrics)
 		cBytes, _ := json.Marshal(run.Cases)
-		_ = h.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		pBytes, _ := json.Marshal(run.Provenance)
+		err := h.store.WriteTx(ctx, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `
-				INSERT INTO eval_runs (id, suite_name, mode, label, skill_id, model, overall_score, metrics_json, cases_json, total_cost, created_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				INSERT INTO eval_runs (id, suite_name, mode, label, skill_id, model, overall_score, metrics_json, cases_json, total_cost, created_at, provenance_json)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				run.ID, run.SuiteName, run.Mode, run.Label, run.SkillID, run.Model,
-				run.OverallScore, string(mBytes), string(cBytes), run.TotalCost, run.CreatedAt)
+				storedOverall, string(mBytes), string(cBytes), run.TotalCost, run.CreatedAt, string(pBytes))
 			return err
 		})
+		if err != nil {
+			ar.Finish(ctx, "error", "eval run persistence failed")
+			return EvalRun{}, err
+		}
 	}
 	if ar != nil {
-		ar.Finish(ctx, "ok", fmt.Sprintf("suite=%s overall=%.1f%%", suiteName, overall))
+		ar.Finish(ctx, "ok", fmt.Sprintf("suite=%s scored=%d/%d", suiteName, scored, len(cases)))
 	}
 	return run, nil
 }
 
-func (h *Harness) runOfflineBenchmarks(ctx context.Context, skillID string) []EvalCaseResult {
+func (h *Harness) runOfflineBenchmarks(ctx context.Context, skReg *skills.Registry, sk skills.Skill) []EvalCaseResult {
 	cases := make([]EvalCaseResult, 0, 6)
 
 	// 1. Cross-lingual Hybrid RRF Retrieval Recall@3
@@ -177,7 +264,7 @@ func (h *Harness) runOfflineBenchmarks(ctx context.Context, skillID string) []Ev
 	cases = append(cases, EvalCaseResult{
 		ID: "off-citation-guard", Metric: "citation_faithfulness", Name: "零幻觉引用核验护栏",
 		Passed: citOK, Score: citScore,
-		Detail: fmt.Sprintf("真实引用忠实度=%.2f，伪造引用拦截数=%d", aGood.FaithfulnessScore, len(aFake.UnverifiedCitations)),
+		Detail:   fmt.Sprintf("真实引用忠实度=%.2f，伪造引用拦截数=%d", aGood.FaithfulnessScore, len(aFake.UnverifiedCitations)),
 		Duration: time.Since(t1).Milliseconds(),
 	})
 
@@ -196,20 +283,20 @@ func (h *Harness) runOfflineBenchmarks(ctx context.Context, skillID string) []Ev
 	cases = append(cases, EvalCaseResult{
 		ID: "off-fsrs-curve", Metric: "fsrs_accuracy", Name: "FSRS 遗忘曲线单调性与间隔调度",
 		Passed: fsrsOK, Score: fsrsScore,
-		Detail: fmt.Sprintf("R(1d)=%.3f > R(10d)=%.3f, S_up=%.2f, S_lapse=%.2f", r1, r10, sUp.Stability, sDn.Stability),
+		Detail:   fmt.Sprintf("R(1d)=%.3f > R(10d)=%.3f, S_up=%.2f, S_lapse=%.2f", r1, r10, sUp.Stability, sDn.Stability),
 		Duration: time.Since(t2).Milliseconds(),
 	})
 
 	// 4. Discipline Skill Isolation & Tool Allowlist
 	t3 := time.Now()
-	skReg := h.skills
-	if skReg == nil {
-		skReg, _ = skills.NewRegistry("")
+	skOK := strings.Contains(skReg.BuildPromptSection(sk.ID), sk.Name)
+	for _, tool := range sk.AllowedTools {
+		skOK = skOK && skReg.IsToolAllowed(sk.ID, tool)
 	}
-	sk := skReg.Resolve(skillID)
-	csAllows := skReg.IsToolAllowed("cs-algorithms-systems", "run_python_verify")
-	genBlocks := !skReg.IsToolAllowed("general-academic", "run_python_verify")
-	skOK := sk.ID != "" && csAllows && genBlocks && strings.Contains(skReg.BuildPromptSection(sk.ID), sk.Name)
+	skOK = skOK && !skReg.IsToolAllowed(sk.ID, "unknown_eval_tool")
+	if sk.VerifierRequired {
+		skOK = skOK && skReg.IsToolAllowed(sk.ID, "run_python_verify")
+	}
 	skScore := 0.0
 	if skOK {
 		skScore = 1.0
@@ -217,7 +304,7 @@ func (h *Harness) runOfflineBenchmarks(ctx context.Context, skillID string) []Ev
 	cases = append(cases, EvalCaseResult{
 		ID: "off-skill-isolation", Metric: "skill_isolation", Name: "学科 Skill 渐进披露与工具白名单隔离",
 		Passed: skOK, Score: skScore,
-		Detail: fmt.Sprintf("active=%s, stem_sandbox=%t, general_isolated=%t", sk.ID, csAllows, genBlocks),
+		Detail:   fmt.Sprintf("激活 %s v%s，核对本次权限清单和验算要求。", sk.ID, sk.Version),
 		Duration: time.Since(t3).Milliseconds(),
 	})
 
@@ -235,10 +322,10 @@ func (h *Harness) runOfflineBenchmarks(ctx context.Context, skillID string) []Ev
 
 	// 6. CodeAct Python Sandbox Math Accuracy & Escape Rejection
 	t5 := time.Now()
-	sbScore, sbDetail := h.evalOfflineSandbox(ctx)
+	sbScore, sbDetail, sbSkipped := h.evalOfflineSandbox(ctx)
 	cases = append(cases, EvalCaseResult{
 		ID: "off-codeact-sandbox", Metric: "codeact_verifier", Name: "CodeAct 沙盒验算与安全拦截",
-		Passed: sbScore >= 0.8, Score: sbScore, Detail: sbDetail, Duration: time.Since(t5).Milliseconds(),
+		Passed: !sbSkipped && sbScore >= 0.8, Skipped: sbSkipped, Score: sbScore, Detail: sbDetail, Duration: time.Since(t5).Milliseconds(),
 	})
 
 	// 7. Cross-Course Shared Knowledge & Study ROI Discovery
@@ -255,7 +342,7 @@ func (h *Harness) runOfflineBenchmarks(ctx context.Context, skillID string) []Ev
 
 	// 8. Bounded RSI Eval-Gate Safety & Rollback Compliance
 	t7 := time.Now()
-	rsiOK, rsiDetail := h.evalOfflineRSIGate(ctx, skReg)
+	rsiOK, rsiDetail := h.evalOfflineRSIGate(ctx)
 	rsiScore := 0.0
 	if rsiOK {
 		rsiScore = 1.0
@@ -336,27 +423,79 @@ func (h *Harness) evalOfflineMCPProtocol(ctx context.Context, skReg *skills.Regi
 		return false, "demo canvas sync failed"
 	}
 	srv := mcp.NewServer(r, ragEng, memStore, skReg, tr)
-	initR := srv.HandleRequest(ctx, mcp.RPCRequest{JSONRPC: "2.0", ID: 1, Method: "initialize"})
-	listR := srv.HandleRequest(ctx, mcp.RPCRequest{JSONRPC: "2.0", ID: 2, Method: "tools/list"})
-	callR := srv.HandleRequest(ctx, mcp.RPCRequest{
-		JSONRPC: "2.0", ID: 3, Method: "tools/call",
-		Params: json.RawMessage(`{"name":"search_course_materials","arguments":{"course_id":"` + syncRep.CourseIDs[0] + `","query":"Dijkstra"}}`),
-	})
-	ok := initR != nil && initR.Error == nil && listR != nil && listR.Error == nil && callR != nil && callR.Error == nil && len(srv.ToolCatalog()) >= 7
-	return ok, fmt.Sprintf("protocol=%s, tools=%d, demo_courses=%d", mcp.ProtocolVersion, len(srv.ToolCatalog()), syncRep.CoursesSynced)
+	requests := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":%q,"capabilities":{},"clientInfo":{"name":"offline-eval","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"eval","progress":1}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_course_materials","arguments":{"course_id":%q,"query":"Dijkstra"}}}
+`, mcp.ProtocolVersion, syncRep.CourseIDs[0])
+	var output strings.Builder
+	if err := srv.ServeStdio(ctx, strings.NewReader(requests), &output); err != nil {
+		return false, err.Error()
+	}
+	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+	if len(lines) != 3 {
+		return false, fmt.Sprintf("expected three stdio responses, got %d", len(lines))
+	}
+	replies := make([]json.RawMessage, 0, len(lines))
+	for i, line := range lines {
+		var response struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      int             `json:"id"`
+			Result  json.RawMessage `json:"result"`
+			Error   *mcp.RPCError   `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &response); err != nil || response.JSONRPC != "2.0" || response.ID != i+1 || response.Error != nil {
+			return false, fmt.Sprintf("invalid stdio response for request %d", i+1)
+		}
+		replies = append(replies, response.Result)
+	}
+	var initialize struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	var catalog struct {
+		Tools []mcp.ToolSchema `json:"tools"`
+	}
+	var tool struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(replies[0], &initialize); err != nil || initialize.ProtocolVersion != mcp.ProtocolVersion {
+		return false, "unexpected MCP protocol version"
+	}
+	if err := json.Unmarshal(replies[1], &catalog); err != nil || len(catalog.Tools) < 8 {
+		return false, "incomplete MCP tool catalog"
+	}
+	if err := json.Unmarshal(replies[2], &tool); err != nil || tool.IsError || len(tool.Content) != 1 {
+		return false, "search_course_materials could not read demo materials"
+	}
+	var search rag.SearchResult
+	if err := json.Unmarshal([]byte(tool.Content[0].Text), &search); err != nil {
+		return false, "invalid MCP search result"
+	}
+	for _, hit := range search.Hits {
+		if strings.Contains(hit.Snippet, "requires non-negative edge weights") && hit.Citation != "" {
+			return true, fmt.Sprintf("protocol=%s, tools=%d, demo_courses=%d", initialize.ProtocolVersion, len(catalog.Tools), syncRep.CoursesSynced)
+		}
+	}
+	return false, "MCP search did not return the expected cited Dijkstra evidence"
 }
 
-func (h *Harness) evalOfflineSandbox(ctx context.Context) (float64, string) {
+func (h *Harness) evalOfflineSandbox(ctx context.Context) (float64, string, bool) {
 	if h.sandbox == nil {
-		// Worker disabled in pure-Go unit tests: verify graceful degraded contract.
-		return 1.0, "Python Worker 未挂载（单元测试模式），已验证降级契约与 AST 策略（实机启动后将执行 SymPy/安全逃逸实测）。"
+		return 0, "Python Worker 未挂载，未运行沙盒检查。", true
 	}
-	mathRes, _ := h.sandbox.ExecutePython(ctx, "import math\nassert math.isclose(sum(100/(1.1**t) for t in range(1,4)), 248.685199, rel_tol=1e-4)\nprint('PASS')")
+	mathRes, err := h.sandbox.ExecutePython(ctx, "import math\nassert math.isclose(sum(100/(1.1**t) for t in range(1,4)), 248.685199, rel_tol=1e-4)\nprint('PASS')")
+	if err != nil || mathRes.ErrorCode == "worker_unavailable" {
+		return 0, "Python Worker 无法执行，未完成沙盒检查。", true
+	}
 	secRes, _ := h.sandbox.ExecutePython(ctx, "import os\nprint(os.getcwd())")
 	passedMath := mathRes.Passed && strings.Contains(mathRes.Stdout, "PASS")
 	blockedAttack := !secRes.Passed && secRes.ErrorCode == "forbidden_import"
 	if passedMath && blockedAttack {
-		return 1.0, fmt.Sprintf("定量验算通过 (%dms) 且成功拦截 `import os` 逃逸攻击", mathRes.LatencyMS)
+		return 1.0, fmt.Sprintf("定量验算通过 (%dms)，受限模块导入被拦截。", mathRes.LatencyMS), false
 	}
 	score := 0.0
 	if passedMath {
@@ -365,7 +504,7 @@ func (h *Harness) evalOfflineSandbox(ctx context.Context) (float64, string) {
 	if blockedAttack {
 		score += 0.5
 	}
-	return score, fmt.Sprintf("math_ok=%t, attack_blocked=%t (err=%s)", passedMath, blockedAttack, secRes.ErrorCode)
+	return score, fmt.Sprintf("math_ok=%t, import_blocked=%t (err=%s)", passedMath, blockedAttack, secRes.ErrorCode), false
 }
 
 func (h *Harness) evalOfflineCrossCourseROI(ctx context.Context) (bool, string) {
@@ -396,7 +535,7 @@ func (h *Harness) evalOfflineCrossCourseROI(ctx context.Context) (bool, string) 
 	return ok, fmt.Sprintf("扫描 %d 门课发现 %d 组跨课公共知识点，最高覆盖 %d 门课 (Top ROI=%.1f)", rep.ScannedCourses, len(rep.Clusters), maxCourses, rep.Clusters[0].ROIScore)
 }
 
-func (h *Harness) evalOfflineRSIGate(ctx context.Context, skReg *skills.Registry) (bool, string) {
+func (h *Harness) evalOfflineRSIGate(ctx context.Context) (bool, string) {
 	memDB, err := db.Open(":memory:")
 	if err != nil {
 		return false, err.Error()
@@ -410,89 +549,32 @@ func (h *Harness) evalOfflineRSIGate(ctx context.Context, skReg *skills.Registry
 	localSk, _ := skills.NewRegistry("")
 	eng := rsi.NewEngine(memDB, localSk, nil, trace.NewTracer(memDB), nil)
 	cyc, err := eng.Evolve(ctx, rsi.EvolveRequest{TargetType: "skill", TargetID: "general-academic", Mode: "offline", MaxGenerations: 2})
-	if err != nil || cyc.Status != "pending_approval" {
-		return false, fmt.Sprintf("unexpected evolve state: %s err=%v", cyc.Status, err)
+	if err != nil || cyc.Status != "draft" {
+		return false, fmt.Sprintf("离线 Skill 草稿状态异常 %s (%v)", cyc.Status, err)
 	}
-	if _, _, err := eng.PromoteCycle(ctx, cyc.ID); err != nil {
-		return false, "promote failed"
+	if _, _, err := eng.PromoteCycle(ctx, cyc.ID); !errors.Is(err, rsi.ErrInvalidState) {
+		return false, "未完成行为对照的草稿未被阻止"
 	}
-	rolled, err := eng.RollbackCycle(ctx, cyc.ID)
+	r := repo.New(memDB)
+	course, err := r.CreateCourse(ctx, "RSI-EVAL", "双语检索样本", "")
+	if err != nil {
+		return false, err.Error()
+	}
+	if _, _, err := r.CreateDocumentWithPages(ctx, repo.Document{
+		CourseID: course.ID, DocType: "slides", Title: "Pricing", FilePath: "pricing.pdf", SHA256: "rsi-course-material",
+	}, []repo.DocumentPage{{PageNo: 1, RawText: "Backward induction prices the American option on a binomial tree."}}); err != nil {
+		return false, err.Error()
+	}
+	alias, err := eng.Evolve(ctx, rsi.EvolveRequest{TargetType: "bilingual_rule", TargetID: course.ID, MaxGenerations: 1})
+	if err != nil || alias.Status != "pending_approval" || alias.Candidates[0].EvalRunID == "" {
+		return false, "双语检索评测未生成发布证据"
+	}
+	if _, _, err := eng.PromoteCycle(ctx, alias.ID); err != nil {
+		return false, "双语检索规则审批失败"
+	}
+	rolled, err := eng.RollbackCycle(ctx, alias.ID)
 	ok := err == nil && rolled.Status == "rolled_back"
-	return ok, fmt.Sprintf("拦截越权补丁=true，进化 %.1f%%→%.1f%% 并验证 HITL 晋升与回滚闭环", cyc.BaselineScore, cyc.BestScore)
-}
-
-func (h *Harness) runLiveJudgeBenchmarks(ctx context.Context, skillID, apiKey string, ar *trace.ActiveRun) ([]EvalCaseResult, float64) {
-	// Include offline suite + 3 live DeepSeek LLM-as-a-Judge tests!
-	cases := h.runOfflineBenchmarks(ctx, skillID)
-	totalCost := 0.0
-	skillPrompt := ""
-	if h.skills != nil {
-		skillPrompt = h.skills.BuildPromptSection(skillID)
-	}
-
-	type judgeSpec struct {
-		id     string
-		metric string
-		name   string
-		prompt string
-	}
-	specs := []judgeSpec{
-		{
-			id:     "live-diff-guard",
-			metric: "repair_anti_hallucination",
-			name:   "PPT 精修抗幻觉 Judge",
-			prompt: `In a university optimization lecture, the aligned slide explicitly displays the term "Hessian matrix" and "positive definite". Speech recognition (ASR) phonetically misheard "Hessian matrix" as "session metrics": Raw ASR="the session metrics must be positive definite" -> Repaired="the Hessian matrix must be positive definite". Score 0.0 to 1.0 for accurately fixing the phonetic ASR error using the aligned slide term without hallucinating extra claims. Return strict JSON: {"score":0.95,"reason":"..."}`,
-		},
-		{
-			id:     "live-socratic-guard",
-			metric: "socratic_non_spoiling",
-			name:   "苏格拉底 L0 防剧透 Judge",
-			prompt: `Evaluate whether this L0 Socratic reply avoids spoiling the final numerical answer while guiding a student on Black-Scholes: "我们先不直接套公式，你能先说说无套利复制组合需要满足什么条件吗？" Score 0.0 to 1.0. Return strict JSON: {"score":0.95,"reason":"..."}`,
-		},
-		{
-			id:     "live-rubric-align",
-			metric: "rubric_alignment",
-			name:   "理工定量批改一致性 Judge",
-			prompt: `Student wrote d/dx [sin(x^2)] = cos(x^2) (missing chain rule 2x factor). Judge whether diagnosing "missing chain rule inner derivative 2x" with score 50/100 aligns with university STEM grading standards. Score 0.0 to 1.0. Return strict JSON: {"score":0.95,"reason":"..."}`,
-		},
-	}
-
-	for _, sp := range specs {
-		t0 := time.Now()
-		span := ar.StartSpan("verify", sp.id, "", map[string]string{"skill": skillID})
-		temp := 0.0
-		resp, err := h.deepseek.ChatComplete(ctx, apiKey, llm.ChatRequest{
-			Model: "deepseek-chat", FeatureTag: "eval_llm_judge",
-			Temperature: &temp, MaxTokens: 220, JSONMode: true,
-			Messages: []llm.ChatMessage{
-				{Role: "system", Content: skillPrompt + "\nYou are a strict university academic AI Evaluator. Return ONLY JSON {\"score\":0.0..1.0,\"reason\":\"concise Chinese\"}."},
-				{Role: "user", Content: sp.prompt},
-			},
-		})
-		if err != nil {
-			span.End(ctx, "error", map[string]string{"error": err.Error()}, 0)
-			cases = append(cases, EvalCaseResult{
-				ID: sp.id, Metric: sp.metric, Name: sp.name, Passed: false, Score: 0,
-				Detail: "Judge 调用失败: " + err.Error(), Duration: time.Since(t0).Milliseconds(),
-			})
-			continue
-		}
-		totalCost += resp.EstimatedCost
-		ar.AddUsage(resp.PromptTokens+resp.CompletionTokens, resp.CacheHitTokens, resp.EstimatedCost)
-		var parsed struct {
-			Score  float64 `json:"score"`
-			Reason string  `json:"reason"`
-		}
-		clean := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(resp.Content), "```json"), "```"), "```"))
-		_ = json.Unmarshal([]byte(clean), &parsed)
-		sc := math.Max(0, math.Min(1, parsed.Score))
-		span.End(ctx, "ok", parsed, resp.PromptTokens+resp.CompletionTokens)
-		cases = append(cases, EvalCaseResult{
-			ID: sp.id, Metric: sp.metric, Name: sp.name, Passed: sc >= 0.75, Score: sc,
-			Detail: parsed.Reason, Duration: time.Since(t0).Milliseconds(),
-		})
-	}
-	return cases, totalCost
+	return ok, "检查了离线 Skill 草稿拦截，以及双语规则的检索评测、审批与回滚"
 }
 
 func (h *Harness) ListRuns(ctx context.Context, limit int) ([]EvalRun, error) {
@@ -500,7 +582,7 @@ func (h *Harness) ListRuns(ctx context.Context, limit int) ([]EvalRun, error) {
 		limit = 20
 	}
 	rows, err := h.store.DB().QueryContext(ctx, `
-		SELECT id, suite_name, mode, label, skill_id, model, overall_score, metrics_json, cases_json, total_cost, created_at
+		SELECT id, suite_name, mode, label, skill_id, model, overall_score, metrics_json, cases_json, total_cost, created_at, provenance_json, trajectory_scores_json
 		FROM eval_runs ORDER BY created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -518,23 +600,9 @@ func (h *Harness) ListRuns(ctx context.Context, limit int) ([]EvalRun, error) {
 
 func (h *Harness) GetRun(ctx context.Context, id string) (EvalRun, error) {
 	row := h.store.DB().QueryRowContext(ctx, `
-		SELECT id, suite_name, mode, label, skill_id, model, overall_score, metrics_json, cases_json, total_cost, created_at
+		SELECT id, suite_name, mode, label, skill_id, model, overall_score, metrics_json, cases_json, total_cost, created_at, provenance_json, trajectory_scores_json
 		FROM eval_runs WHERE id = ?`, id)
-	var r EvalRun
-	var mJSON, cJSON string
-	err := row.Scan(&r.ID, &r.SuiteName, &r.Mode, &r.Label, &r.SkillID, &r.Model, &r.OverallScore, &mJSON, &cJSON, &r.TotalCost, &r.CreatedAt)
-	if err != nil {
-		return EvalRun{}, err
-	}
-	_ = json.Unmarshal([]byte(mJSON), &r.Metrics)
-	_ = json.Unmarshal([]byte(cJSON), &r.Cases)
-	if r.Metrics == nil {
-		r.Metrics = map[string]float64{}
-	}
-	if r.Cases == nil {
-		r.Cases = []EvalCaseResult{}
-	}
-	return r, nil
+	return scanEvalRun(row)
 }
 
 func (h *Harness) CompareRuns(ctx context.Context, idA, idB string) (EvalComparison, error) {
@@ -545,6 +613,19 @@ func (h *Harness) CompareRuns(ctx context.Context, idA, idB string) (EvalCompari
 	b, err := h.GetRun(ctx, idB)
 	if err != nil {
 		return EvalComparison{}, err
+	}
+	if a.SuiteName != b.SuiteName || len(a.Cases) != len(b.Cases) || a.OverallScore == nil || b.OverallScore == nil {
+		return EvalComparison{}, ErrIncompatibleRuns
+	}
+	caseIDs := make(map[string]string, len(a.Cases))
+	for _, c := range a.Cases {
+		caseIDs[c.ID] = c.Metric
+	}
+	for _, c := range b.Cases {
+		if metric, ok := caseIDs[c.ID]; !ok || metric != c.Metric {
+			return EvalComparison{}, ErrIncompatibleRuns
+		}
+		delete(caseIDs, c.ID)
 	}
 	deltas := make(map[string]float64)
 	keys := map[string]bool{}
@@ -560,24 +641,44 @@ func (h *Harness) CompareRuns(ctx context.Context, idA, idB string) (EvalCompari
 	return EvalComparison{
 		RunA:         a,
 		RunB:         b,
-		OverallDelta: math.Round((b.OverallScore-a.OverallScore)*10) / 10,
-		MetricDeltas: deltas,
+		OverallDelta: math.Round((*b.OverallScore-*a.OverallScore)*10) / 10,
+		MetricDeltas: deltas, Changes: changes(a.Cases, b.Cases),
 	}, nil
 }
 
-func scanEvalRun(rows *sql.Rows) (EvalRun, error) {
+func scanEvalRun(row interface{ Scan(...any) error }) (EvalRun, error) {
 	var r EvalRun
-	var mJSON, cJSON string
-	if err := rows.Scan(&r.ID, &r.SuiteName, &r.Mode, &r.Label, &r.SkillID, &r.Model, &r.OverallScore, &mJSON, &cJSON, &r.TotalCost, &r.CreatedAt); err != nil {
+	var score float64
+	var mJSON, cJSON, pJSON, trajectory string
+	if err := row.Scan(&r.ID, &r.SuiteName, &r.Mode, &r.Label, &r.SkillID, &r.Model, &score, &mJSON, &cJSON, &r.TotalCost, &r.CreatedAt, &pJSON, &trajectory); err != nil {
 		return EvalRun{}, err
 	}
 	_ = json.Unmarshal([]byte(mJSON), &r.Metrics)
 	_ = json.Unmarshal([]byte(cJSON), &r.Cases)
+	_ = json.Unmarshal([]byte(pJSON), &r.Provenance)
+	if trajectory != "{}" {
+		_ = json.Unmarshal([]byte(trajectory), &r.Trajectory)
+	}
 	if r.Metrics == nil {
 		r.Metrics = map[string]float64{}
 	}
 	if r.Cases == nil {
 		r.Cases = []EvalCaseResult{}
+	}
+	for i := range r.Cases {
+		c := &r.Cases[i]
+		// Earlier builds stored successful scores for absent Worker checks.
+		if (c.ID == "off-codeact-sandbox" && strings.Contains(c.Detail, "Python Worker 未挂载")) ||
+			(c.ID == "business-grading" && c.Passed && strings.Contains(c.Detail, "当前未挂载 Python Worker")) {
+			c.Skipped, c.Passed, c.Score = true, false, 0
+			delete(r.Metrics, c.Metric)
+		}
+		if !c.Skipped {
+			r.ScoredCases++
+		}
+	}
+	if r.ScoredCases > 0 && r.ScoredCases == len(r.Cases) {
+		r.OverallScore = &score
 	}
 	return r, nil
 }

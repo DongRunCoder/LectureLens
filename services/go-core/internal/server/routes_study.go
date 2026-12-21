@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/rag"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/study"
 )
@@ -85,13 +87,6 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	existing, _ := s.deps.Repo.ListSnapshots(r.Context(), lec.ID)
-	filePath, _, err := writeAtomicAudioFile(s.snapshotsDir(lec.ID), fmt.Sprintf("snap-%04d%s", len(existing)+1, ext), rawBytes)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "snapshot_write_failed", "保存黑板截图失败。")
-		return
-	}
-
 	ocrMarkdown := ""
 	parseSource := "saved_only"
 	workerCaller := s.deps.DocWorker
@@ -99,9 +94,22 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		workerCaller = s.deps.Worker
 	}
 	if workerCaller != nil {
+		staged, err := os.CreateTemp("", "lecture-lens-snapshot-*"+ext)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "snapshot_write_failed", "保存黑板截图失败。")
+			return
+		}
+		defer os.Remove(staged.Name())
+		_, writeErr := staged.Write(rawBytes)
+		closeErr := staged.Close()
+		if writeErr != nil || closeErr != nil {
+			writeError(w, http.StatusInternalServerError, "snapshot_write_failed", "保存黑板截图失败。")
+			return
+		}
 		var ocrOut struct {
-			OCRMarkdown string `json:"ocr_markdown"`
-			ParseSource string `json:"parse_source"`
+			OCRAttempts map[string]int `json:"ocr_attempts"`
+			OCRMarkdown string         `json:"ocr_markdown"`
+			ParseSource string         `json:"parse_source"`
 			Usage       *struct {
 				Provider         string `json:"provider"`
 				Model            string `json:"model"`
@@ -109,13 +117,15 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 				CompletionTokens int64  `json:"completion_tokens"`
 			} `json:"usage"`
 		}
-		headers := s.ocrHeaders()
+		ocr := s.captureOCRRequest()
 		payload := map[string]any{
-			"image_path":      filePath,
+			"image_path":      staged.Name(),
 			"vision_base_url": os.Getenv("LECTURE_LENS_VISION_BASE_URL"),
 			"vision_model":    os.Getenv("LECTURE_LENS_VISION_MODEL"),
 		}
-		if err := workerCaller.PostJSONWithHeaders(r.Context(), "/v1/ocr/image", payload, headers, &ocrOut); err == nil {
+		ocrErr := workerCaller.PostJSONWithHeaders(r.Context(), "/v1/ocr/image", payload, ocr.headers, &ocrOut)
+		ocr.finish(ocrOut.OCRAttempts)
+		if ocrErr == nil {
 			ocrMarkdown = strings.TrimSpace(ocrOut.OCRMarkdown)
 			if ocrOut.ParseSource != "" {
 				parseSource = ocrOut.ParseSource
@@ -136,11 +146,28 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.storageFilesMu.Lock()
+	defer s.storageFilesMu.Unlock()
+	if _, err := s.deps.Repo.GetLecture(r.Context(), lec.ID); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	existing, err := s.deps.Repo.ListSnapshots(r.Context(), lec.ID)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	filePath, _, err := writeAtomicAudioFile(s.snapshotsDir(lec.ID), fmt.Sprintf("snap-%04d%s", len(existing)+1, ext), rawBytes)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "snapshot_write_failed", "保存黑板截图失败。")
+		return
+	}
 	snap, err := s.deps.Repo.CreateSnapshot(r.Context(), repo.Snapshot{
 		LectureID: lec.ID, TimestampMS: tsMS, ImagePath: filePath,
 		OCRMarkdown: ocrMarkdown, ParseSource: parseSource,
 	})
 	if err != nil {
+		s.discardUnreferencedUpload(r.Context(), filePath)
 		writeRepoError(w, err)
 		return
 	}
@@ -175,12 +202,17 @@ func (s *Server) handleServeSnapshotImage(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer f.Close()
-	stat, _ := f.Stat()
+	stat, err := f.Stat()
+	if err != nil || !stat.Mode().IsRegular() {
+		writeError(w, http.StatusNotFound, "snapshot_missing", "截图文件不存在。")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(w, r, filepath.Base(actualPath), stat.ModTime(), f)
 }
 
 func (s *Server) studyAssistant() *study.Assistant {
-	return study.NewAssistant(s.deps.Repo, s.deps.DeepSeek)
+	return study.NewAssistant(s.deps.Repo, s.deps.DeepSeek, s.deps.RAG)
 }
 
 func (s *Server) handlePreclassPrep(w http.ResponseWriter, r *http.Request) {
@@ -193,10 +225,14 @@ func (s *Server) handlePreclassPrep(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_document_id", "请先上传并选择要预习的课件。")
 		return
 	}
-	dsKey, _ := s.resolveChatKey()
-	res, err := s.studyAssistant().GeneratePreclassPrep(r.Context(), courseID, strings.TrimSpace(body.DocumentID), dsKey)
+	dsKey, credential := s.deps.Vault.CaptureChatCredential()
+	guard := s.deps.Repo.NewResultGuard(credential)
+	res, err := s.studyAssistant().GeneratePreclassPrep(r.Context(), courseID, strings.TrimSpace(body.DocumentID), dsKey, guard)
+	if err == nil {
+		err = guard.Check(r.Context())
+	}
 	if err != nil {
-		writeRepoError(w, err)
+		writeCourseResultError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -212,12 +248,35 @@ func (s *Server) handleGroundedQA(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_question", "请输入你想检索和提问的课程问题。")
 		return
 	}
-	dsKey, _ := s.resolveChatKey()
-	res, err := s.studyAssistant().AnswerGroundedQuestion(r.Context(), courseID, body.Question, dsKey)
+	dsKey, embedding, credential := s.deps.Vault.CaptureRetrievalCredentials()
+	guard := s.deps.Repo.NewResultGuard(credential)
+	opts := rag.SearchOptions{EmbeddingKey: embedding.APIKey, EmbeddingBaseURL: embedding.BaseURL, EmbeddingModel: embedding.Model, CheckCredential: func() error { return guard.CheckCredential(r.Context()) }}
+	course, err := s.deps.Repo.GetCourse(r.Context(), courseID)
 	if err != nil {
-		writeRepoError(w, err)
+		writeCourseResultError(w, err)
 		return
 	}
+	ar := s.deps.Tracer.StartRun(r.Context(), "grounded_qa", courseID, course.SkillID, body.Question)
+	ctx := ar.Context(r.Context())
+	search := ar.StartSpan("retrieval", "hybrid_search", "", nil)
+	res, err := s.studyAssistant().AnswerGroundedQuestion(ctx, courseID, body.Question, dsKey, guard, opts)
+	if err == nil {
+		err = guard.Check(r.Context())
+	}
+	if err != nil {
+		search.End(ctx, "error", nil, 0)
+		ar.Finish(ctx, "error", "inputs changed")
+		writeCourseResultError(w, err)
+		return
+	}
+	labels := []string{}
+	for _, hit := range res.Citations {
+		labels = append(labels, hit.Citation)
+	}
+	search.End(ctx, "ok", map[string]int{"hits": len(labels)}, 0)
+	ar.RecordAnswer(ctx, body.Question, res.AnswerZh, labels)
+	ar.Finish(ctx, "ok", "grounded_qa")
+	res.TraceRunID = ar.ID()
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -229,11 +288,22 @@ func (s *Server) handleDraftEmail(w http.ResponseWriter, r *http.Request) {
 		Mode        string `json:"mode"` // email | office_hour
 		StudentName string `json:"student_name"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
-	dsKey, _ := s.resolveChatKey()
-	res, err := s.studyAssistant().DraftProfessorEmail(r.Context(), courseID, body.LectureID, body.Mode, body.StudentName, dsKey)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid_email_draft", "邮件或 Office Hour 提纲参数无效。")
+		return
+	}
+	if body.Mode != "" && body.Mode != "email" && body.Mode != "office_hour" {
+		writeError(w, http.StatusBadRequest, "invalid_email_draft", "请选择邮件或 Office Hour 提纲。")
+		return
+	}
+	dsKey, credential := s.deps.Vault.CaptureChatCredential()
+	guard := s.deps.Repo.NewResultGuard(credential)
+	res, err := s.studyAssistant().DraftProfessorEmail(r.Context(), courseID, body.LectureID, body.Mode, body.StudentName, dsKey, guard)
+	if err == nil {
+		err = guard.Check(r.Context())
+	}
 	if err != nil {
-		writeRepoError(w, err)
+		writeCourseResultError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

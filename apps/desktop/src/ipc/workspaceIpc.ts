@@ -1,0 +1,308 @@
+import { app, type BrowserWindow, desktopCapturer, dialog, ipcMain, session, shell } from 'electron';
+import { join, resolve } from 'node:path';
+import { registerProxyIpc, withSystemProxy } from './proxyIpc';
+import { holdWorkspace, runDataBackup, type DataBackupReport } from '../dataBackup';
+import { RecordingSpool, type RecordingChunk } from '../recordingSpool';
+import { SecretStore } from '../secretStore';
+import { SidecarManager, type SecretPayload } from '../sidecar';
+
+let sidecar: SidecarManager | null = null;
+let secretStore: SecretStore | null = null;
+let recordingSpool: RecordingSpool | null = null;
+let workspaceLease: Awaited<ReturnType<typeof holdWorkspace>> | null = null;
+let acquiringLease: Promise<void> | undefined;
+let preferredCaptureSourceId: string | null = null;
+export let recordingActive = false;
+let recordingLectureId: string | undefined;
+let captureRevision = 0;
+let captureRecovery = Promise.resolve();
+export let dataMaintenance = false;
+
+function resolveRepoRoot(): string {
+  return resolve(__dirname, '../../../..');
+}
+
+function resolveCoreBinary(): string {
+  const binName = process.platform === 'win32' ? 'lecture-lens-core.exe' : 'lecture-lens-core';
+  if (app.isPackaged) return join(process.resourcesPath, binName);
+  return process.env.LECTURE_LENS_CORE_BIN ?? join(resolveRepoRoot(), '.tools', 'bin', binName);
+}
+
+function resolveWorkerDir(): string {
+  if (app.isPackaged) return join(process.resourcesPath, 'worker');
+  return process.env.LECTURE_LENS_WORKER_DIR ?? join(resolveRepoRoot(), 'services', 'py-worker');
+}
+
+function setCaptureIntent(active: boolean, lectureId?: string): void {
+  recordingActive = active;
+  recordingLectureId = active ? lectureId : undefined;
+  captureRevision++;
+}
+
+export function abandonCapture(): Promise<void> {
+  const lectureId = recordingLectureId;
+  setCaptureIntent(false);
+  captureRecovery = captureRecovery.then(async () => {
+    if (dataMaintenance) return;
+    try {
+      await recordingSpool?.recoverDrafts();
+    } catch (err) {
+      console.error('LectureLens could not yet recover the recording checkpoint:', err);
+    }
+    if (!lectureId || !sidecar) return;
+    try {
+      const ep = sidecar.getEndpoint();
+      await captureRequest(ep, lectureId, 'stop', AbortSignal.timeout(5000));
+    } catch {
+      // When Core is unavailable its next startup recovers interrupted lectures.
+    }
+  });
+  return captureRecovery;
+}
+
+async function captureRequest(endpoint: { baseUrl: string; token: string }, lectureId: string, action: 'start' | 'stop', signal: AbortSignal) {
+  const response = await fetch(`${endpoint.baseUrl}/api/v1/lectures/${encodeURIComponent(lectureId)}/live/${action}`, {
+    method: 'POST', headers: { Authorization: `Bearer ${endpoint.token}` }, signal,
+  });
+  await response.body?.cancel();
+  return response.status;
+}
+
+async function chooseBackupFile(win: BrowserWindow, operation: 'backup' | 'restore' | 'restore-previous'): Promise<string | undefined> {
+  const filters = [{ name: 'LectureLens 备份', extensions: ['zip'] }];
+  if (operation === 'backup') {
+    const result = await dialog.showSaveDialog(win, {
+      title: '保存 LectureLens 备份', defaultPath: `LectureLens-${new Date().toISOString().slice(0, 10)}.zip`, filters,
+    });
+    return result.canceled ? undefined : result.filePath;
+  }
+  const result = operation === 'restore-previous'
+    ? await dialog.showOpenDialog(win, { title: '选择恢复前保留的工作区目录', properties: ['openDirectory'] })
+    : await dialog.showOpenDialog(win, { title: '选择 LectureLens 备份', properties: ['openFile'], filters });
+  if (result.canceled || !result.filePaths[0]) return undefined;
+  const confirmation = await dialog.showMessageBox(win, {
+    type: 'warning', buttons: ['取消', '恢复备份'], cancelId: 0, defaultId: 0,
+    message: '用选定的资料恢复工作区？',
+    detail: '恢复会替换当前工作区。本机密钥将继续使用，恢复前的数据会另存到同级目录。',
+  });
+  return confirmation.response === 1 ? result.filePaths[0] : undefined;
+}
+
+export async function startWorkspaceIpc(
+  mainWindow: () => BrowserWindow | null,
+  overlayWindow: () => BrowserWindow | null,
+  preparingQuit: () => boolean,
+): Promise<void> {
+  registerProxyIpc(mainWindow);
+  const dataDir = join(app.getPath('userData'), 'data');
+  secretStore = new SecretStore(dataDir);
+  sidecar = new SidecarManager({
+    binaryPath: resolveCoreBinary(),
+    dataDir,
+    workerDir: resolveWorkerDir(),
+    workerPython: app.isPackaged && process.platform === 'win32' ? join(process.resourcesPath, 'python', 'python.exe') : undefined,
+    autoRestart: true,
+    onReady: async (endpoint, signal) => {
+      const cachedSecrets = secretStore!.load();
+      await core.syncSecrets(await withSystemProxy(cachedSecrets), endpoint, signal);
+      let restored: string | undefined;
+      for (;;) {
+        const revision = captureRevision;
+        const desired = recordingLectureId;
+        const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+        if (restored && restored !== desired) {
+          const status = await captureRequest(endpoint, restored, 'stop', requestSignal);
+          if (status >= 500) throw new Error(`Go Core could not stop the previous recording (HTTP ${status})`);
+          restored = undefined;
+        }
+        if (desired && desired !== restored) {
+          const status = await captureRequest(endpoint, desired, 'start', requestSignal);
+          if (status >= 500) throw new Error(`Go Core could not resume the recording (HTTP ${status})`);
+          if (status === 200) restored = desired;
+          else console.error(`LectureLens could not reconnect the active recording (HTTP ${status})`);
+        }
+        if (revision === captureRevision) return;
+      }
+    },
+    onConnectionChange: endpoint => {
+      if (endpoint) recordingSpool?.retryPending();
+      for (const win of [mainWindow(), overlayWindow()]) {
+        if (win && !win.isDestroyed() && !win.webContents.isCrashed()) {
+          win.webContents.send('core:connection', endpoint ? { baseUrl: endpoint.baseUrl, token: endpoint.token } : null);
+        }
+      }
+    },
+  });
+  const core = sidecar;
+  const ensureWorkspaceLease = async () => {
+    if (workspaceLease?.held()) return;
+    acquiringLease ??= holdWorkspace(resolveCoreBinary(), dataDir).then(lease => { workspaceLease = lease; })
+      .finally(() => { acquiringLease = undefined; });
+    await acquiringLease;
+  };
+  const startWorkspace = async () => {
+    await ensureWorkspaceLease();
+    await core.start();
+  };
+  const startSpool = async () => {
+    const spool = new RecordingSpool(join(dataDir, 'recording-pending'), () => core.getEndpoint());
+    await spool.start();
+    recordingSpool = spool;
+  };
+  await startWorkspace();
+  await startSpool();
+
+  for (const [channel, method] of [['recording:save-chunk', 'save'], ['recording:checkpoint', 'checkpoint']] as const) {
+    ipcMain.handle(channel, async (event, chunk: RecordingChunk) => {
+      if (event.sender !== mainWindow()?.webContents || event.sender.isCrashed()) throw new Error('录音请求必须来自课程窗口。');
+      if (!workspaceLease?.held() && !dataMaintenance) await ensureWorkspaceLease();
+      if (dataMaintenance || !recordingSpool || !workspaceLease?.held()) throw new Error('录音队列暂不可用，请等待数据维护完成或重新打开应用。');
+      return recordingSpool[method](chunk);
+    });
+  }
+  ipcMain.handle('recording:pending-position', (event, lectureId: string) => {
+    if (event.sender !== mainWindow()?.webContents) throw new Error('录音请求必须来自课程窗口。');
+    if (!recordingSpool) throw new Error('录音队列暂不可用。');
+    return recordingSpool.getPendingPosition(lectureId);
+  });
+  ipcMain.handle('recording:spool-issues', (event, lectureId: string) => {
+    if (event.sender !== mainWindow()?.webContents) throw new Error('录音请求必须来自课程窗口。');
+    if (!recordingSpool) throw new Error('录音队列暂不可用。');
+    return recordingSpool.getRecordingIssues(lectureId);
+  });
+  ipcMain.handle('recording:set-active', async (event, active: boolean, lectureId?: string) => {
+    if (event.sender !== mainWindow()?.webContents) throw new Error('录音请求必须来自课程窗口。');
+    if (active) {
+      await captureRecovery;
+      if (!dataMaintenance && !workspaceLease?.held()) await ensureWorkspaceLease();
+      if (event.sender.isCrashed() || dataMaintenance || !workspaceLease?.held()) throw new Error('请等待工作区就绪后再开始录音。');
+    }
+    setCaptureIntent(active === true, typeof lectureId === 'string' && /^[\w-]{1,128}$/.test(lectureId) ? lectureId : undefined);
+  });
+
+  let secretWrites = Promise.resolve();
+  for (const operation of ['backup', 'restore', 'restore-previous'] as const) {
+    ipcMain.handle(`data:${operation}`, async (event): Promise<DataBackupReport | null> => {
+      const win = mainWindow();
+      if (!win || event.sender !== win.webContents) throw new Error('请从主窗口管理备份。');
+      if (recordingActive || preparingQuit() || dataMaintenance) throw new Error('请结束录音和正在进行的数据操作后重试。');
+      dataMaintenance = true;
+      try {
+        const archive = await chooseBackupFile(win, operation);
+        if (!archive) return null;
+        if (recordingActive) throw new Error('请先保存并结束录音。');
+        win.setEnabled(false);
+        let stopped = false;
+        let report: DataBackupReport | undefined;
+        try {
+          await secretWrites;
+          await captureRecovery;
+          await acquiringLease?.catch(() => undefined);
+          await recordingSpool?.stop();
+          recordingSpool = null;
+          await core.stop();
+          stopped = true;
+          await workspaceLease?.stop();
+          workspaceLease = null;
+          report = await runDataBackup(resolveCoreBinary(), dataDir, operation === 'backup' ? 'backup' : 'restore', archive);
+        } finally {
+          try {
+            if (stopped || !recordingSpool) await startWorkspace();
+            if (!recordingSpool && workspaceLease?.held()) await startSpool();
+          } catch (err) {
+            console.error('LectureLens could not restart after data maintenance:', err);
+            if (report) report.restartError = '本地服务未能重新连接，请退出后重新打开应用。';
+          }
+        }
+        return report;
+      } finally {
+        if (!win.isDestroyed()) win.setEnabled(true);
+        dataMaintenance = false;
+      }
+    });
+  }
+
+  ipcMain.handle('core:get-endpoint', async () => {
+    const ep = await core.waitForEndpoint();
+    return { baseUrl: ep.baseUrl, token: ep.token };
+  });
+  ipcMain.handle('secrets:save', (event, payload: SecretPayload) => {
+    if (event.sender !== mainWindow()?.webContents) throw new Error('请从主窗口管理密钥。');
+    const write = secretWrites.then(async () => {
+      if (dataMaintenance) throw new Error('请等待数据维护完成再保存设置。');
+      const saved = secretStore!.save(payload);
+      const snapshot = await withSystemProxy(saved.syncPayload);
+      let synced = false;
+      try {
+        await core.syncSecrets(snapshot);
+        synced = true;
+      } catch {
+        try {
+          await core.syncSecrets(snapshot, await core.waitForEndpoint());
+          synced = true;
+        } catch {
+          // Each Core startup reloads the current encrypted or in-memory snapshot.
+        }
+      }
+      return { saved: true, encryptedWithOS: saved.encryptedWithOS, synced };
+    });
+    secretWrites = write.then(() => undefined, () => undefined);
+    return write;
+  });
+  ipcMain.handle('shell:open-external', async (_event, rawUrl: string) => {
+    const allowed = ['https://bailian.console.aliyun.com/', 'https://platform.deepseek.com/', 'https://cloud.siliconflow.cn/'];
+    if (typeof rawUrl !== 'string' || !allowed.some(prefix => rawUrl.startsWith(prefix))) {
+      return { opened: false };
+    }
+    await shell.openExternal(rawUrl);
+    return { opened: true };
+  });
+  ipcMain.handle('audio:list-sources', async () => {
+    const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
+    return sources.slice(0, 24).map(src => ({
+      id: src.id,
+      name: src.name,
+      kind: src.id.startsWith('screen:') ? 'screen' : 'window',
+    }));
+  });
+  ipcMain.handle('audio:select-source', (_event, sourceId: string | null) => {
+    preferredCaptureSourceId = typeof sourceId === 'string' && sourceId.trim() ? sourceId.trim() : null;
+    return { selected: preferredCaptureSourceId };
+  });
+  ipcMain.handle('screen:capture-png', async () => {
+    const sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: { width: 1600, height: 1000 },
+    });
+    const primary = sources[0];
+    if (!primary) return { ok: false, pngBase64: '' };
+    return { ok: true, pngBase64: primary.thumbnail.toPNG().toString('base64') };
+  });
+
+  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+    try {
+      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
+      const chosen = (preferredCaptureSourceId && sources.find(s => s.id === preferredCaptureSourceId))
+        ?? sources.find(s => s.id.startsWith('screen:'))
+        ?? sources[0];
+      if (!chosen) {
+        callback({});
+        return;
+      }
+      callback({ video: chosen, audio: 'loopback' });
+    } catch {
+      callback({});
+    }
+  });
+}
+
+export async function stopWorkspace(): Promise<void> {
+  try {
+    await captureRecovery;
+    await acquiringLease?.catch(() => undefined);
+    await recordingSpool?.stop();
+    await sidecar?.stop();
+  } finally {
+    await workspaceLease?.stop();
+  }
+}

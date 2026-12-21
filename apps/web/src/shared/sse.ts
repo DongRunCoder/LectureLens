@@ -1,8 +1,108 @@
 import type { CoreEndpoint } from './desktop';
 
 export interface LiveEventMessage {
-  type: 'session' | 'segment' | 'bookmark' | 'catchup' | 'status';
+  type:
+    | 'session'
+    | 'segment'
+    | 'asr_draft'
+    | 'asr_final_preview'
+    | 'asr_translation_delta'
+    | 'asr_translation_final'
+    | 'audio_processing'
+    | 'bookmark'
+    | 'catchup'
+    | 'status';
   data: unknown;
+}
+
+export interface NamedSSEFrame {
+  event: string;
+  id?: string;
+  data: string;
+}
+
+export async function consumeSSEStream(
+  endpoint: CoreEndpoint,
+  path: string,
+  options: {
+    method?: 'GET' | 'POST';
+    body?: unknown;
+    lastEventId?: string;
+    signal?: AbortSignal;
+    onFrame: (frame: NamedSSEFrame) => void;
+  },
+): Promise<void> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${endpoint.token}`,
+    Accept: 'text/event-stream',
+  };
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (options.lastEventId) {
+    headers['Last-Event-ID'] = options.lastEventId;
+  }
+
+  const res = await fetch(`${endpoint.baseUrl}${path}`, {
+    method: options.method ?? 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    signal: options.signal,
+  });
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    let message = `流式请求失败（HTTP ${res.status}）`;
+    try {
+      const parsed = text ? JSON.parse(text) : null;
+      if (parsed?.error?.message) message = parsed.error.message;
+    } catch {
+      // Keep default status message.
+    }
+    throw new Error(message);
+  }
+  if (!res.body) {
+    throw new Error('后端未返回流式响应体。');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const flushBlock = (rawBlock: string) => {
+    const block = rawBlock.replace(/\r\n/g, '\n');
+    let eventName = 'message';
+    let id: string | undefined;
+    const dataLines: string[] = [];
+    for (const line of block.split('\n')) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim() || 'message';
+      } else if (line.startsWith('id:')) {
+        id = line.slice(3).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length > 0) {
+      options.onFrame({ event: eventName, id, data: dataLines.join('\n') });
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const normalized = buffer.replace(/\r\n/g, '\n');
+    const blocks = normalized.split('\n\n');
+    buffer = blocks.pop() ?? '';
+    for (const block of blocks) {
+      flushBlock(block);
+    }
+  }
+  if (buffer.trim()) {
+    flushBlock(buffer);
+  }
 }
 
 export function subscribeLiveEvents(
@@ -17,42 +117,24 @@ export function subscribeLiveEvents(
     let attempt = 0;
     while (!stopped) {
       try {
-        const res = await fetch(`${endpoint.baseUrl}/api/v1/live/stream`, {
-          headers: { Authorization: `Bearer ${endpoint.token}` },
+        await consumeSSEStream(endpoint, '/api/v1/live/stream', {
+          method: 'GET',
           signal: controller.signal,
-        });
-        if (!res.ok || !res.body) {
-          throw new Error(`SSE HTTP ${res.status}`);
-        }
-        attempt = 0;
-        onConnectionChange?.(true);
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
-        while (!stopped) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split('\n\n');
-          buffer = frames.pop() ?? '';
-          for (const frame of frames) {
-            const dataLines = frame
-              .split('\n')
-              .filter(line => line.startsWith('data:'))
-              .map(line => line.slice(5).trim());
-            if (dataLines.length === 0) continue;
+          onFrame: frame => {
+            if (attempt !== 0) {
+              attempt = 0;
+            }
+            onConnectionChange?.(true);
             try {
-              const parsed = JSON.parse(dataLines.join('\n')) as LiveEventMessage;
+              const parsed = JSON.parse(frame.data) as LiveEventMessage;
               if (parsed && typeof parsed.type === 'string') {
                 onEvent(parsed);
               }
             } catch {
               // Ignore malformed frames or heartbeats.
             }
-          }
-        }
+          },
+        });
       } catch {
         // Reconnect with bounded backoff unless explicitly unsubscribed.
       }

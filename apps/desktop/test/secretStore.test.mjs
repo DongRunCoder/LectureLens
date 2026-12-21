@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import Module, { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+const require = createRequire(import.meta.url);
+const originalLoad = Module._load;
+const safeStorage = {
+  isEncryptionAvailable: () => true,
+  encryptString: (text) => Buffer.from(text.split('').reverse().join('')),
+  decryptString: (buffer) => buffer.toString().split('').reverse().join(''),
+};
+test('advanced routes keep typed values and revoke an encrypted custom key', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lecture-lens-advanced-'));
+  try {
+    const store = new SecretStore(dir);
+    const patch = { custom_llm_api_key: 'sk-fixture-gateway', custom_llm_base_url: 'https://gateway.example/v1',
+      local_llm_enabled: false, local_llm_num_ctx: 8192, rerank_enabled: true, proxy_mode: 'direct' };
+    store.save({ ...patch, deepseek_chat_model: 'sk-fixture-gateway', embedding_model: 'invalid model?' });
+    assert.deepEqual(new SecretStore(dir).load(), patch);
+    for (const bad of ['http://gateway.example', 'https://169.254.169.254', 'https://[::1]', 'https://127.1']) {
+      assert.throws(() => store.save({ custom_llm_base_url: bad, custom_llm_api_key: 'new-key' }));
+      assert.throws(() => store.save({ embedding_base_url: bad, embedding: 'new-key' }));
+      assert.deepEqual(new SecretStore(dir).load(), patch);
+    }
+    assert.equal(store.save({ custom_llm_api_key: '' }).syncPayload.custom_llm_api_key, '');
+    assert.doesNotMatch(readFileSync(join(dir, 'secrets.enc'), 'utf8'), /sk-fixture/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+let SecretStore;
+try {
+  Module._load = function (specifier, ...args) {
+    if (specifier === 'electron') return { safeStorage };
+    return originalLoad.call(this, specifier, ...args);
+  };
+  ({ SecretStore } = require('../dist/secretStore.js'));
+} finally {
+  Module._load = originalLoad;
+}
+
+test('revocation persists across desktop sessions and emits explicit Go Core deletion fields', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lecture-lens-key-test-'));
+  try {
+    const store = new SecretStore(dir);
+    const key = 'sk-fixture-alias-0123';
+    const retained = 'sk-fixture-other-4567';
+    store.save({ embedding: key, embedding_base_url: 'https://api.siliconflow.cn/v1', deepseek: key, vision: retained });
+    const result = store.save({ siliconflow: '', embedding_base_url: '', embedding_model: '' });
+    assert.equal(result.encryptedWithOS, true);
+    assert.deepEqual(result.syncPayload, {
+      deepseek: '', siliconflow: '', vision: retained, cloud_asr: '', bailian_asr: '', embedding: '', canvas_token: '',
+      embedding_base_url: '', embedding_model: '', canvas_base_url: '', bailian_asr_workspace: '', bailian_asr_region: '',
+    });
+    assert.deepEqual(new SecretStore(dir).load(), { vision: retained });
+    assert.doesNotMatch(readFileSync(join(dir, 'secrets.enc'), 'utf8'), /sk-fixture/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('saves independent Bailian ASR credentials and cancels them without clearing Deepgram', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lecture-lens-key-test-'));
+  try {
+    const store = new SecretStore(dir);
+    const key = 'sk-bailian-fixture-only';
+    store.save({ bailian_asr: key, bailian_asr_workspace: 'llm-fixture', bailian_asr_region: 'ap-southeast-1', cloud_asr: 'fixture-deepgram' });
+    assert.doesNotMatch(readFileSync(join(dir, 'secrets.enc'), 'utf8'), /sk-bailian/);
+    const reopened = new SecretStore(dir);
+    assert.equal(reopened.load().bailian_asr, key);
+    const invalid = reopened.save({ bailian_asr_workspace: 'https://example.invalid', bailian_asr_region: key });
+    assert.equal(invalid.syncPayload.bailian_asr_workspace, 'llm-fixture');
+    assert.equal(invalid.syncPayload.bailian_asr_region, 'ap-southeast-1');
+    const revoked = reopened.save({ bailian_asr: '', bailian_asr_workspace: '', bailian_asr_region: '' });
+    assert.equal(revoked.syncPayload.bailian_asr, '');
+    assert.equal(revoked.syncPayload.bailian_asr_workspace, '');
+    assert.equal(revoked.syncPayload.bailian_asr_region, '');
+    assert.deepEqual(new SecretStore(dir).load(), { cloud_asr: 'fixture-deepgram' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

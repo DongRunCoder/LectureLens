@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -32,7 +34,7 @@ type RPCError struct {
 
 type RPCResponse struct {
 	JSONRPC string    `json:"jsonrpc"`
-	ID      any       `json:"id,omitempty"`
+	ID      any       `json:"id"`
 	Result  any       `json:"result,omitempty"`
 	Error   *RPCError `json:"error,omitempty"`
 }
@@ -48,19 +50,36 @@ type CrossCourseROIProvider interface {
 }
 
 type Server struct {
+	Version     string
 	repo        *repo.Repository
 	rag         *rag.Engine
 	mem         *memory.CognitiveStore
 	skills      *skills.Registry
 	tracer      *trace.Tracer
 	crossCourse CrossCourseROIProvider
+	reloadSkill bool
 }
 
 func NewServer(r *repo.Repository, ragEng *rag.Engine, mem *memory.CognitiveStore, sk *skills.Registry, tr *trace.Tracer) *Server {
-	return &Server{repo: r, rag: ragEng, mem: mem, skills: sk, tracer: tr}
+	return &Server{Version: "dev", repo: r, rag: ragEng, mem: mem, skills: sk, tracer: tr}
 }
 
 func (s *Server) SetCrossCourseProvider(p CrossCourseROIProvider) { s.crossCourse = p }
+
+// EnableSkillReload lets a standalone stdio process see desktop skill edits.
+func (s *Server) EnableSkillReload() { s.reloadSkill = true }
+
+func (s *Server) resolveCourseSkill(id string) (skills.Skill, error) {
+	if s.skills == nil {
+		return skills.Skill{}, fmt.Errorf("skill registry is unavailable")
+	}
+	if s.reloadSkill {
+		if err := s.skills.ReloadCustom(); err != nil {
+			return skills.Skill{}, err
+		}
+	}
+	return s.skills.Resolve(id), nil
+}
 
 func (s *Server) ToolCatalog() []ToolSchema {
 	return []ToolSchema{
@@ -77,7 +96,7 @@ func (s *Server) ToolCatalog() []ToolSchema {
 				"properties": map[string]any{
 					"course_id": map[string]any{"type": "string", "description": "Course UUID from list_courses"},
 					"query":     map[string]any{"type": "string", "description": "Search query in English or Chinese"},
-					"limit":     map[string]any{"type": "integer", "description": "Max hits (default 6)"},
+					"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 15, "description": "Max hits (default 6)"},
 				},
 				"required": []string{"course_id", "query"},
 			},
@@ -89,7 +108,7 @@ func (s *Server) ToolCatalog() []ToolSchema {
 				"type": "object",
 				"properties": map[string]any{
 					"lecture_id":   map[string]any{"type": "string"},
-					"timestamp_ms": map[string]any{"type": "integer", "description": "Center timestamp in milliseconds (0 returns first 12 segments)"},
+					"timestamp_ms": map[string]any{"type": "integer", "minimum": 0, "description": "Center timestamp in milliseconds (0 returns first 12 segments)"},
 				},
 				"required": []string{"lecture_id"},
 			},
@@ -145,17 +164,65 @@ func (s *Server) ToolCatalog() []ToolSchema {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"limit": map[string]any{"type": "integer", "description": "Max high-ROI cross-course clusters (default 10)"},
+					"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 25, "description": "Max high-ROI cross-course clusters (default 10)"},
 				},
 			},
 		},
 	}
 }
 
-// HandleRequest processes a single MCP JSON-RPC 2.0 request. Returns nil for notifications without an ID.
+// ParseRequest decodes the envelope shared by the stdio and local HTTP transports.
+func ParseRequest(raw []byte) (RPCRequest, *RPCError) {
+	var wire struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Method  string          `json:"method"`
+		Params  json.RawMessage `json:"params"`
+	}
+	invalidRequest := &RPCError{Code: -32600, Message: "Invalid Request"}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) {
+			return RPCRequest{}, &RPCError{Code: -32700, Message: "Parse error"}
+		}
+		return RPCRequest{}, invalidRequest
+	}
+	if wire.JSONRPC != "2.0" || strings.TrimSpace(wire.Method) == "" {
+		return RPCRequest{}, invalidRequest
+	}
+	req := RPCRequest{JSONRPC: wire.JSONRPC, Method: wire.Method, Params: wire.Params}
+	if len(wire.ID) > 0 {
+		// Keep numeric identifiers exact even if they exceed float64 precision.
+		switch first := wire.ID[0]; {
+		case first == '"':
+			var id string
+			if err := json.Unmarshal(wire.ID, &id); err != nil {
+				return RPCRequest{}, invalidRequest
+			}
+			req.ID = id
+		case first == '-' || first >= '0' && first <= '9':
+			if bytes.ContainsAny(wire.ID, ".eE") {
+				return RPCRequest{}, invalidRequest
+			}
+			req.ID = json.Number(wire.ID)
+		default:
+			return RPCRequest{}, invalidRequest
+		}
+	}
+	return req, nil
+}
+
+func rpcError(id any, code int, message string) *RPCResponse {
+	return &RPCResponse{JSONRPC: "2.0", ID: id, Error: &RPCError{Code: code, Message: message}}
+}
+
+// HandleRequest processes a single MCP JSON-RPC 2.0 request.
 func (s *Server) HandleRequest(ctx context.Context, req RPCRequest) *RPCResponse {
-	if req.JSONRPC == "" {
-		req.JSONRPC = "2.0"
+	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+		return rpcError(nil, -32600, "Invalid Request")
+	}
+	if req.ID == nil {
+		return nil
 	}
 	switch req.Method {
 	case "initialize":
@@ -170,12 +237,10 @@ func (s *Server) HandleRequest(ctx context.Context, req RPCRequest) *RPCResponse
 				},
 				"serverInfo": map[string]any{
 					"name":    "lecturelens-mcp",
-					"version": "0.2.1",
+					"version": s.Version,
 				},
 			},
 		}
-	case "notifications/initialized":
-		return nil
 	case "ping":
 		return &RPCResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 	case "tools/list":
@@ -184,6 +249,13 @@ func (s *Server) HandleRequest(ctx context.Context, req RPCRequest) *RPCResponse
 		return s.handleToolsCall(ctx, req)
 	case "resources/list":
 		return s.handleResourcesList(ctx, req)
+	case "resources/templates/list":
+		return &RPCResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"resourceTemplates": []map[string]string{{
+			"uriTemplate": "lecturelens://course/{courseId}/overview",
+			"name":        "Course overview",
+			"description": "Syllabus, active skill, lectures and mastery for a local course",
+			"mimeType":    "application/json",
+		}}}}
 	case "resources/read":
 		return s.handleResourcesRead(ctx, req)
 	default:
@@ -200,8 +272,13 @@ func (s *Server) handleToolsCall(ctx context.Context, req RPCRequest) *RPCRespon
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`
 	}
-	if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
-		return &RPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: -32602, Message: "Invalid tools/call params"}}
+	decoder := json.NewDecoder(bytes.NewReader(req.Params))
+	decoder.UseNumber()
+	if err := decoder.Decode(&params); err != nil || params.Name == "" {
+		return rpcError(req.ID, -32602, "Invalid tools/call params")
+	}
+	if err := s.validateToolArguments(params.Name, params.Arguments); err != nil {
+		return rpcError(req.ID, -32602, err.Error())
 	}
 	courseID, _ := params.Arguments["course_id"].(string)
 	var ar *trace.ActiveRun
@@ -223,7 +300,12 @@ func (s *Server) handleToolsCall(ctx context.Context, req RPCRequest) *RPCRespon
 			},
 		}
 	}
-	payloadBytes, _ := json.MarshalIndent(data, "", "  ")
+	payloadBytes, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		sp.End(ctx, "error", map[string]string{"error": err.Error()}, 0)
+		ar.Finish(ctx, "error", "could not encode tool result")
+		return rpcError(req.ID, -32603, "Could not encode tool result")
+	}
 	sp.End(ctx, "ok", map[string]int{"bytes": len(payloadBytes)}, 0)
 	ar.Finish(ctx, "ok", "mcp tool "+params.Name+" ok")
 
@@ -237,10 +319,66 @@ func (s *Server) handleToolsCall(ctx context.Context, req RPCRequest) *RPCRespon
 	}
 }
 
+func (s *Server) validateToolArguments(name string, args map[string]any) error {
+	for _, tool := range s.ToolCatalog() {
+		if tool.Name != name {
+			continue
+		}
+		if required, ok := tool.InputSchema["required"].([]string); ok {
+			for _, key := range required {
+				v, _ := args[key].(string)
+				if strings.TrimSpace(v) == "" {
+					return fmt.Errorf("%s must be a non-empty string", key)
+				}
+			}
+		}
+		properties, _ := tool.InputSchema["properties"].(map[string]any)
+		for key, raw := range properties {
+			rule, _ := raw.(map[string]any)
+			arg, exists := args[key]
+			if !exists || rule["type"] != "integer" {
+				continue
+			}
+			n, ok := arg.(json.Number)
+			value, err := n.Int64()
+			if !ok || err != nil {
+				return fmt.Errorf("%s must be an integer", key)
+			}
+			if lower, ok := rule["minimum"].(int); ok && value < int64(lower) {
+				return fmt.Errorf("%s must be at least %d", key, lower)
+			}
+			if upper, ok := rule["maximum"].(int); ok && value > int64(upper) {
+				return fmt.Errorf("%s must be at most %d", key, upper)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("unknown tool: %s", name)
+}
+
 func (s *Server) executeTool(ctx context.Context, name string, args map[string]any) (any, error) {
 	strArg := func(k string) string {
 		v, _ := args[k].(string)
 		return strings.TrimSpace(v)
+	}
+	integerArg := func(k string, fallback int64) int64 {
+		if n, ok := args[k].(json.Number); ok {
+			value, _ := n.Int64()
+			return value
+		}
+		return fallback
+	}
+	var course repo.Course
+	switch name {
+	case "search_course_materials", "get_course_exam_constraints", "get_weak_topics_and_errors", "get_course_skill_profile", "trace_concept_prerequisites":
+		var err error
+		course, err = s.repo.GetCourse(ctx, strArg("course_id"))
+		if errors.Is(err, repo.ErrNotFound) {
+			return nil, fmt.Errorf("course not found")
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	switch name {
 	case "list_courses":
@@ -251,50 +389,31 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		return map[string]any{"courses": courses}, nil
 
 	case "search_course_materials":
-		cid := strArg("course_id")
-		q := strArg("query")
-		if cid == "" || q == "" {
-			return nil, fmt.Errorf("course_id and query are required")
-		}
-		limit := 6
-		if v, ok := args["limit"].(float64); ok && int(v) > 0 && int(v) <= 15 {
-			limit = int(v)
-		}
-		return s.rag.HybridSearch(ctx, cid, q, limit, rag.SearchOptions{})
+		return s.rag.HybridSearch(ctx, course.ID, strArg("query"), int(integerArg("limit", 6)), rag.SearchOptions{LocalOnly: true})
 
 	case "get_lecture_transcript_clip":
 		lid := strArg("lecture_id")
-		if lid == "" {
-			return nil, fmt.Errorf("lecture_id is required")
+		if _, err := s.repo.GetLecture(ctx, lid); errors.Is(err, repo.ErrNotFound) {
+			return nil, fmt.Errorf("lecture not found")
+		} else if err != nil {
+			return nil, err
 		}
-		ts := int64(0)
-		if v, ok := args["timestamp_ms"].(float64); ok {
-			ts = int64(v)
-		}
-		segs, err := s.repo.ListTranscriptSegments(ctx, lid)
+		segs, err := s.repo.ListEvidenceClip(ctx, lid, integerArg("timestamp_ms", 0))
 		if err != nil {
 			return nil, err
 		}
-		out := make([]repo.TranscriptSegment, 0, 12)
-		for _, sg := range segs {
-			if ts == 0 || (sg.StartMS >= ts-90_000 && sg.StartMS <= ts+90_000) {
-				out = append(out, sg)
-				if len(out) >= 12 {
-					break
-				}
-			}
-		}
-		return map[string]any{"lecture_id": lid, "segments": out}, nil
+		return map[string]any{"lecture_id": lid, "segments": segs}, nil
 
 	case "get_course_exam_constraints":
-		cid := strArg("course_id")
-		course, err := s.repo.GetCourse(ctx, cid)
+		eng := exam.NewEngine(s.repo, nil)
+		hm, err := eng.ComputeHeatmap(ctx, course.ID)
 		if err != nil {
 			return nil, err
 		}
-		eng := exam.NewEngine(s.repo, nil)
-		hm, _ := eng.ComputeHeatmap(ctx, cid)
-		items, _ := s.repo.ListCourseExamItems(ctx, cid)
+		items, err := s.repo.ListCourseExamItems(ctx, course.ID)
+		if err != nil {
+			return nil, err
+		}
 		if len(items) > 15 {
 			items = items[:15]
 		}
@@ -306,8 +425,7 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}, nil
 
 	case "get_weak_topics_and_errors":
-		cid := strArg("course_id")
-		mastery, err := s.repo.ListTopicMastery(ctx, cid)
+		mastery, err := s.repo.ListTopicMastery(ctx, course.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -317,38 +435,26 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 				weakOrDue = append(weakOrDue, m)
 			}
 		}
-		var memories []memory.MemoryItem
+		memories := []memory.MemoryItem{}
 		if s.mem != nil {
-			memories, _ = s.mem.Recall(ctx, cid, 10)
+			memories, err = s.mem.Recall(ctx, course.ID, 10)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return map[string]any{"weak_or_due_topics": weakOrDue, "cognitive_memories": memories}, nil
 
 	case "get_course_skill_profile":
-		cid := strArg("course_id")
-		course, err := s.repo.GetCourse(ctx, cid)
-		if err != nil {
-			return nil, err
-		}
-		sk := s.skills.Resolve(course.SkillID)
-		return sk, nil
+		return s.resolveCourseSkill(course.SkillID)
 
 	case "trace_concept_prerequisites":
-		cid := strArg("course_id")
-		topic := strArg("topic")
-		if cid == "" || topic == "" {
-			return nil, fmt.Errorf("course_id and topic are required")
-		}
-		return s.rag.TracePrerequisites(ctx, cid, topic, 3)
+		return s.rag.TracePrerequisites(ctx, course.ID, strArg("topic"), 3)
 
 	case "get_cross_course_high_roi_topics":
-		limit := 10
-		if v, ok := args["limit"].(float64); ok && int(v) > 0 && int(v) <= 25 {
-			limit = int(v)
-		}
 		if s.crossCourse == nil {
 			return map[string]any{"clusters": []any{}}, nil
 		}
-		return s.crossCourse.ListHighROISummary(ctx, limit)
+		return s.crossCourse.ListHighROISummary(ctx, int(integerArg("limit", 10)))
 
 	default:
 		return nil, fmt.Errorf("unknown tool: %s", name)
@@ -356,7 +462,10 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 }
 
 func (s *Server) handleResourcesList(ctx context.Context, req RPCRequest) *RPCResponse {
-	courses, _ := s.repo.ListCourses(ctx)
+	courses, err := s.repo.ListCourses(ctx)
+	if err != nil {
+		return rpcError(req.ID, -32603, "Could not list local courses")
+	}
 	resources := []map[string]string{
 		{
 			"uri":         "lecturelens://courses",
@@ -384,32 +493,55 @@ func (s *Server) handleResourcesRead(ctx context.Context, req RPCRequest) *RPCRe
 		return &RPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: -32602, Message: "uri is required"}}
 	}
 	if params.URI == "lecturelens://courses" {
-		courses, _ := s.repo.ListCourses(ctx)
-		b, _ := json.MarshalIndent(courses, "", "  ")
-		return &RPCResponse{
-			JSONRPC: "2.0", ID: req.ID,
-			Result: map[string]any{"contents": []map[string]string{{"uri": params.URI, "mimeType": "application/json", "text": string(b)}}},
+		courses, err := s.repo.ListCourses(ctx)
+		if err != nil {
+			return rpcError(req.ID, -32603, "Could not read local courses")
 		}
+		return resourceContents(req.ID, params.URI, courses)
 	}
 	const prefix = "lecturelens://course/"
 	const suffix = "/overview"
 	if strings.HasPrefix(params.URI, prefix) && strings.HasSuffix(params.URI, suffix) {
 		cid := strings.TrimSuffix(strings.TrimPrefix(params.URI, prefix), suffix)
 		course, err := s.repo.GetCourse(ctx, cid)
+		if errors.Is(err, repo.ErrNotFound) {
+			return rpcError(req.ID, -32002, "Course not found")
+		}
 		if err != nil {
-			return &RPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: -32002, Message: "Course not found"}}
+			return rpcError(req.ID, -32603, "Could not read course overview")
 		}
-		lectures, _ := s.repo.ListLectures(ctx, cid)
-		mastery, _ := s.repo.ListTopicMastery(ctx, cid)
-		b, _ := json.MarshalIndent(map[string]any{
+		lectures, err := s.repo.ListLectures(ctx, cid)
+		if err != nil {
+			return rpcError(req.ID, -32603, "Could not read course lectures")
+		}
+		mastery, err := s.repo.ListTopicMastery(ctx, cid)
+		if err != nil {
+			return rpcError(req.ID, -32603, "Could not read course mastery")
+		}
+		data := map[string]any{
 			"course": course, "lectures": lectures, "mastery": mastery,
-		}, "", "  ")
-		return &RPCResponse{
-			JSONRPC: "2.0", ID: req.ID,
-			Result: map[string]any{"contents": []map[string]string{{"uri": params.URI, "mimeType": "application/json", "text": string(b)}}},
 		}
+		if s.skills != nil {
+			skill, err := s.resolveCourseSkill(course.SkillID)
+			if err != nil {
+				return rpcError(req.ID, -32603, "Could not read course skill")
+			}
+			data["skill"] = skill
+		}
+		return resourceContents(req.ID, params.URI, data)
 	}
-	return &RPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: -32002, Message: "Unknown resource URI"}}
+	return rpcError(req.ID, -32002, "Unknown resource URI")
+}
+
+func resourceContents(id any, uri string, data any) *RPCResponse {
+	body, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return rpcError(id, -32603, "Could not encode resource")
+	}
+	return &RPCResponse{
+		JSONRPC: "2.0", ID: id,
+		Result: map[string]any{"contents": []map[string]string{{"uri": uri, "mimeType": "application/json", "text": string(body)}}},
+	}
 }
 
 // ServeStdio speaks newline-delimited MCP JSON-RPC 2.0 over stdin/stdout (used directly by Codex CLI).
@@ -427,9 +559,11 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 		if line == "" {
 			continue
 		}
-		var req RPCRequest
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_ = enc.Encode(RPCResponse{JSONRPC: "2.0", Error: &RPCError{Code: -32700, Message: "Parse error"}})
+		req, rpcErr := ParseRequest([]byte(line))
+		if rpcErr != nil {
+			if err := enc.Encode(RPCResponse{JSONRPC: "2.0", Error: rpcErr}); err != nil {
+				return err
+			}
 			continue
 		}
 		if resp := s.HandleRequest(ctx, req); resp != nil {

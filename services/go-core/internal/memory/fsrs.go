@@ -51,7 +51,7 @@ func NextIntervalDays(stability, targetR float64) float64 {
 	return days
 }
 
-// UpdateFSRS evolves memory stability, difficulty, lapses and next review timestamp after a practice/tutoring outcome.
+// UpdateFSRS evolves memory stability, difficulty, lapses and the next review timestamp after a scored outcome.
 func UpdateFSRS(curStability, curDifficulty float64, curLapses int, outcome, lastPracticedAt string, now time.Time) FSRSState {
 	s := curStability
 	if s <= 0 {

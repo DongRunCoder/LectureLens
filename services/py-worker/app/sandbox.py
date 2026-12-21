@@ -198,7 +198,9 @@ def run_sandboxed_python(code: str, timeout_sec: float = 5.0) -> SandboxExecResu
             latency_ms=int((time.perf_counter() - start) * 1000),
         )
 
-    clamped_timeout = max(0.5, min(float(timeout_sec), 8.0))
+    # Legacy Worker clients can request up to 8s. Enforce the same hard
+    # execution cap here even when the caller did not go through Go Core.
+    clamped_timeout = max(0.5, min(float(timeout_sec), 5.0))
     minimal_env = {
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",

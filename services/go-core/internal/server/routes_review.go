@@ -6,13 +6,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
-	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repair"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 )
@@ -24,7 +26,10 @@ type WorkerHeaderCaller interface {
 func (s *Server) registerReviewRoutes() {
 	s.mux.HandleFunc("POST /api/v1/courses/{courseId}/documents", s.requireAuth(s.handleUploadDocument))
 	s.mux.HandleFunc("GET /api/v1/courses/{courseId}/documents", s.requireAuth(s.handleListDocuments))
+	s.registerPagePreviews()
 	s.mux.HandleFunc("GET /api/v1/documents/{docId}/pages", s.requireAuth(s.handleListDocumentPages))
+	s.mux.HandleFunc("GET /api/v1/documents/{docId}/process", s.requireAuth(s.handleGetDocumentProcessing))
+	s.mux.HandleFunc("POST /api/v1/documents/{docId}/process", s.requireAuth(s.handleResumeDocumentProcessing))
 	s.mux.HandleFunc("DELETE /api/v1/documents/{docId}", s.requireAuth(s.handleDeleteDocument))
 
 	s.mux.HandleFunc("GET /api/v1/lectures/{id}/review", s.requireAuth(s.handleGetLectureReview))
@@ -62,6 +67,7 @@ func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_multipart", "文档上传表单无效或超出 60MB 限制。")
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "missing_file", "请选择 .pptx 或 .pdf 文档。")
@@ -92,102 +98,163 @@ func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sum := sha256.Sum256(rawBytes)
-	sumHex := hex.EncodeToString(sum[:])
-
-	// SHA-256 deduplication avoids re-parsing and double Vision/LLM billing.
-	if existing, found, err := s.deps.Repo.FindDocumentBySHA256(r.Context(), courseID, docType, sumHex); err == nil && found {
-		pages, _ := s.deps.Repo.ListDocumentPages(r.Context(), existing.ID)
-		writeJSON(w, http.StatusOK, map[string]any{"document": existing, "pages": pages, "deduplicated": true})
-		return
-	}
-
-	filePath, _, err := writeAtomicAudioFile(s.docsDir(courseID), sumHex[:16]+ext, rawBytes)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "doc_write_failed", "保存本地文档失败。")
-		return
-	}
-
-	workerCaller := s.deps.DocWorker
-	if workerCaller == nil && s.deps.Worker != nil {
-		workerCaller = s.deps.Worker
-	}
-	if workerCaller == nil {
-		writeError(w, http.StatusServiceUnavailable, "worker_unavailable", "Python 文档解析 Worker 未就绪，请检查系统自检状态。")
-		return
-	}
-
-	var parsed struct {
-		DocKind      string `json:"doc_kind"`
-		PageCount    int    `json:"page_count"`
-		Pages        []struct {
-			PageNo           int      `json:"page_no"`
-			RawText          string   `json:"raw_text"`
-			EnhancedMarkdown string   `json:"enhanced_markdown"`
-			NeedsVision      bool     `json:"needs_vision"`
-			VisionStatus     string   `json:"vision_status"`
-			Keywords         []string `json:"keywords"`
-		} `json:"pages"`
-		VisionUsages []struct {
-			Provider         string `json:"provider"`
-			Model            string `json:"model"`
-			PromptTokens     int64  `json:"prompt_tokens"`
-			CompletionTokens int64  `json:"completion_tokens"`
-		} `json:"vision_usages"`
-	}
-	headers := s.ocrHeaders()
-	payload := map[string]any{
-		"file_path":       filePath,
-		"vision_base_url": os.Getenv("LECTURE_LENS_VISION_BASE_URL"),
-		"vision_model":    os.Getenv("LECTURE_LENS_VISION_MODEL"),
-	}
-	if err := workerCaller.PostJSONWithHeaders(r.Context(), "/v1/documents/parse", payload, headers, &parsed); err != nil {
-		_ = os.Remove(filePath)
-		writeError(w, http.StatusBadRequest, "document_parse_failed", "文档解析失败：请确认文件未损坏、未加密且页数不超过 300 页。")
-		return
-	}
-
-	// Record any Qwen / Vision API token usage into the local exact ledger.
-	for _, u := range parsed.VisionUsages {
-		cost, currency := llm.EstimateCost(u.Model, u.PromptTokens, 0, u.CompletionTokens)
-		provider := u.Provider
-		if provider == "" {
-			provider = "qwen"
-		}
-		_, _ = s.deps.Repo.RecordUsage(r.Context(), repo.UsageLog{
-			Provider: provider, Model: u.Model, FeatureTag: "ppt_vision",
-			CourseID: courseID, LectureID: lectureID,
-			PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens,
-			EstimatedCost: cost, Currency: currency, Status: "ok",
-		})
-	}
-
-	repoPages := make([]repo.DocumentPage, 0, len(parsed.Pages))
-	for _, pg := range parsed.Pages {
-		repoPages = append(repoPages, repo.DocumentPage{
-			PageNo: pg.PageNo, RawText: pg.RawText, EnhancedMarkdown: pg.EnhancedMarkdown,
-			NeedsVision: pg.NeedsVision, VisionStatus: pg.VisionStatus, Keywords: pg.Keywords,
-		})
-	}
-	doc, savedPages, err := s.deps.Repo.CreateDocumentWithPages(r.Context(), repo.Document{
+	doc := repo.Document{
 		CourseID: courseID, LectureID: lectureID, DocType: docType, Title: title,
-		YearTerm: yearTerm, FilePath: filePath, SHA256: sumHex, ParseStatus: "ready",
-	}, repoPages)
+		YearTerm: yearTerm, SHA256: hex.EncodeToString(sum[:]), ParseStatus: "ready",
+	}
+	if err := s.deps.Repo.ValidateDocumentUpload(r.Context(), doc); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	s.documentUploadMu.Lock()
+	defer s.documentUploadMu.Unlock()
+	var pages []repo.DocumentPage
+	var found, duplicate bool
+	doc, pages, found, duplicate, err = s.reuseDocumentUpload(r.Context(), doc, ext, rawBytes)
 	if err != nil {
 		writeRepoError(w, err)
 		return
 	}
-	extractedCount := 0
-	if docType == "homework" || docType == "past_exam" || docType == "study_guide" {
-		dsKey, _ := s.resolveChatKey()
-		if items, err := s.examEngine().ExtractDocumentItems(r.Context(), courseID, doc, savedPages, dsKey); err == nil {
-			extractedCount = len(items)
+	if !found {
+		s.storageFilesMu.Lock()
+		doc, pages, err = s.persistDocumentUpload(r.Context(), doc, nil, "", ext, rawBytes)
+		s.storageFilesMu.Unlock()
+		if err != nil {
+			writeRepoError(w, err)
+			return
+		}
+	} else if duplicate {
+		if err := s.deps.Repo.QueueDocumentProcessing(r.Context(), doc.ID); err != nil {
+			writeRepoError(w, err)
+			return
 		}
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
+	s.WakeDocumentProcessing()
+	doc, err = s.deps.Repo.GetDocument(r.Context(), doc.ID)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if doc.ParseStatus == "pending" {
+		job, _, err := s.deps.Repo.FindLatestJob(r.Context(), repo.DocumentProcessingJob, doc.ID)
+		if err != nil {
+			writeRepoError(w, err)
+			return
+		}
+		if err := s.processDocumentBase(r.Context(), doc, job); errors.Is(err, errInvalidDocumentOriginal) {
+			writeError(w, http.StatusBadRequest, "document_parse_failed", "文档解析失败：请确认文件未损坏、未加密且页数不超过 300 页。")
+			return
+		}
+		doc, err = s.deps.Repo.GetDocument(r.Context(), doc.ID)
+		if err != nil {
+			writeRepoError(w, err)
+			return
+		}
+		pages, err = s.deps.Repo.ListDocumentPages(r.Context(), doc.ID)
+		if err != nil {
+			writeRepoError(w, err)
+			return
+		}
+	}
+	s.writeUploadedDocument(w, r, doc, pages, duplicate)
+}
+
+func (s *Server) reuseDocumentUpload(ctx context.Context, requested repo.Document, ext string, rawBytes []byte) (repo.Document, []repo.DocumentPage, bool, bool, error) {
+	s.storageFilesMu.Lock()
+	defer s.storageFilesMu.Unlock()
+	if err := s.deps.Repo.ValidateDocumentUpload(ctx, requested); err != nil {
+		return requested, nil, false, false, err
+	}
+	existing, found, err := s.deps.Repo.FindReusableDocument(ctx, requested)
+	if err != nil || !found {
+		return requested, nil, false, false, err
+	}
+	pages, err := s.deps.Repo.ListDocumentPages(ctx, existing.ID)
+	if err != nil {
+		return requested, nil, false, false, err
+	}
+	reusedPath := s.reusableDocumentFile(existing)
+	if existing.LectureID == requested.LectureID && existing.DocType == requested.DocType && reusedPath != "" {
+		// Old versions could unlink a still-referenced original. A re-upload repairs it.
+		_, err := s.ensureDocumentOriginal(requested, reusedPath, ext, rawBytes)
+		return existing, pages, true, true, err
+	}
+	if existing.ParseStatus == "pending" || existing.ParseStatus == "failed" {
+		pages = nil
+	}
+	doc, pages, err := s.persistDocumentUpload(ctx, requested, pages, reusedPath, ext, rawBytes)
+	return doc, pages, true, false, err
+}
+
+func (s *Server) reusableDocumentFile(doc repo.Document) string {
+	dir, err := filepath.Abs(s.docsDir(doc.CourseID))
+	if err != nil || doc.FilePath == "" {
+		return ""
+	}
+	file, err := filepath.Abs(doc.FilePath)
+	if err != nil || filepath.Dir(file) != dir {
+		return ""
+	}
+	return file
+}
+
+func (s *Server) ensureDocumentOriginal(doc repo.Document, reusablePath, ext string, rawBytes []byte) (string, error) {
+	if reusablePath == "" {
+		reusablePath = filepath.Join(s.docsDir(doc.CourseID), doc.SHA256+ext)
+	}
+	if st, err := os.Lstat(reusablePath); err == nil {
+		if !st.Mode().IsRegular() || st.Size() != int64(len(rawBytes)) {
+			return "", fmt.Errorf("document original differs from the uploaded content")
+		}
+		original, err := os.ReadFile(reusablePath)
+		if err != nil {
+			return "", err
+		}
+		if bytes.Equal(original, rawBytes) {
+			return reusablePath, nil
+		}
+		return "", fmt.Errorf("document original differs from the uploaded content")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	file, _, err := writeAtomicAudioFile(filepath.Dir(reusablePath), filepath.Base(reusablePath), rawBytes)
+	return file, err
+}
+
+// persistDocumentUpload runs under storageFilesMu to serialize the creation of
+// a new reference with deletion and collection of the shared original.
+func (s *Server) persistDocumentUpload(ctx context.Context, doc repo.Document, pages []repo.DocumentPage, reusablePath, ext string, rawBytes []byte) (repo.Document, []repo.DocumentPage, error) {
+	if err := s.deps.Repo.ValidateDocumentUpload(ctx, doc); err != nil {
+		return repo.Document{}, nil, err
+	}
+	file, err := s.ensureDocumentOriginal(doc, reusablePath, ext, rawBytes)
+	if err != nil {
+		return repo.Document{}, nil, err
+	}
+	doc.FilePath = file
+	saved, savedPages, err := s.deps.Repo.CreateUploadedDocument(ctx, doc, pages)
+	if err != nil {
+		s.discardUnreferencedUpload(ctx, file)
+	}
+	return saved, savedPages, err
+}
+
+func (s *Server) writeUploadedDocument(w http.ResponseWriter, r *http.Request, doc repo.Document, savedPages []repo.DocumentPage, duplicate bool) {
+	extractedCount := 0
+	if !duplicate && doc.ParseStatus == "ready" {
+		extractedCount = s.extractProcessedDocumentItems(r.Context(), doc, savedPages)
+	}
+	job, _ := s.documentProcessingJob(r.Context(), doc.ID)
+	status := http.StatusCreated
+	if duplicate {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, map[string]any{
 		"document":        doc,
 		"pages":           savedPages,
-		"deduplicated":    false,
+		"deduplicated":    duplicate,
 		"extracted_items": extractedCount,
+		"job":             job,
 	})
 }
 
@@ -210,19 +277,13 @@ func (s *Server) handleListDocumentPages(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
-	doc, err := s.deps.Repo.GetDocument(r.Context(), r.PathValue("docId"))
-	if err != nil {
+	s.storageFilesMu.Lock()
+	defer s.storageFilesMu.Unlock()
+	if err := s.deps.Repo.DeleteDocument(r.Context(), r.PathValue("docId")); err != nil {
 		writeRepoError(w, err)
 		return
 	}
-	if err := s.deps.Repo.DeleteDocument(r.Context(), doc.ID); err != nil {
-		writeRepoError(w, err)
-		return
-	}
-	if doc.FilePath != "" {
-		_ = os.Remove(doc.FilePath)
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	s.writeDeletionResult(w)
 }
 
 func (s *Server) handleGetLectureReview(w http.ResponseWriter, r *http.Request) {
@@ -238,16 +299,22 @@ func (s *Server) handleGetLectureReview(w http.ResponseWriter, r *http.Request) 
 	bookmarks, _ := s.deps.Repo.ListBookmarks(r.Context(), lecID)
 
 	activeDocID := r.URL.Query().Get("document_id")
+	if activeDocID != "" && !slices.ContainsFunc(docs, func(doc repo.Document) bool { return doc.ID == activeDocID }) {
+		writeError(w, http.StatusBadRequest, "invalid_document", "所选课件不属于当前课时。")
+		return
+	}
 	if activeDocID == "" && len(docs) > 0 {
 		activeDocID = docs[0].ID
 	}
 	var pages []repo.DocumentPage
 	var latestJob *repo.Job
+	var documentJob *repo.Job
 	if activeDocID != "" {
 		pages, _ = s.deps.Repo.ListDocumentPages(r.Context(), activeDocID)
 		if j, found, err := s.deps.Repo.FindLatestJob(r.Context(), "ppt_repair", lecID+":"+activeDocID); err == nil && found {
 			latestJob = &j
 		}
+		documentJob, _ = s.documentProcessingJob(r.Context(), activeDocID)
 	}
 	if pages == nil {
 		pages = []repo.DocumentPage{}
@@ -261,6 +328,7 @@ func (s *Server) handleGetLectureReview(w http.ResponseWriter, r *http.Request) 
 		"segments":           segments,
 		"bookmarks":          bookmarks,
 		"latest_job":         latestJob,
+		"document_job":       documentJob,
 	})
 }
 
@@ -293,25 +361,40 @@ func (s *Server) handlePatchLectureSettings(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "invalid_payload", "课时设置参数无效。")
 		return
 	}
-	if err := s.deps.Repo.SetLectureAutoDelete(r.Context(), r.PathValue("id"), body.AudioAutoDelete); err != nil {
+	if body.AudioAutoDelete {
+		writeError(w, http.StatusConflict, "audio_cleanup_retired", "精修会保留原声录音。需要清理时，请在课程工作区删除课时。")
+		return
+	}
+	if err := s.deps.Repo.SetLectureAutoDelete(r.Context(), r.PathValue("id"), false); err != nil {
 		writeRepoError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"updated": true, "audio_auto_delete": body.AudioAutoDelete})
+	writeJSON(w, http.StatusOK, map[string]bool{"updated": true, "audio_auto_delete": false})
 }
 
 func (s *Server) handleRevertSegment(w http.ResponseWriter, r *http.Request) {
-	if err := s.deps.Repo.RevertSegmentRepair(r.Context(), r.PathValue("id")); err != nil {
-		writeRepoError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"reverted": true})
+	s.handleRepairDecision(w, r, s.deps.Repo.RevertSegmentRepair, "reverted")
 }
 
 func (s *Server) handleVerifySegment(w http.ResponseWriter, r *http.Request) {
-	if err := s.deps.Repo.VerifySegmentRepair(r.Context(), r.PathValue("id")); err != nil {
+	s.handleRepairDecision(w, r, s.deps.Repo.VerifySegmentRepair, "verified")
+}
+
+func (s *Server) handleRepairDecision(w http.ResponseWriter, r *http.Request, decide func(context.Context, string, int64) error, result string) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
+	var body struct {
+		Revision *int64 `json:"repair_revision"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Revision == nil || *body.Revision <= 0 {
+		writeError(w, http.StatusBadRequest, "repair_revision_required", "请刷新精修结果后确认或还原当前版本。")
+		return
+	}
+	if err := decide(r.Context(), r.PathValue("id"), *body.Revision); errors.Is(err, repo.ErrRepairRevisionConflict) {
+		writeError(w, http.StatusConflict, "repair_revision_changed", "精修结果已更新，请核对最新字幕后再操作。")
+		return
+	} else if err != nil {
 		writeRepoError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"verified": true})
+	writeJSON(w, http.StatusOK, map[string]bool{result: true})
 }

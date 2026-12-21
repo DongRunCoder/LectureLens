@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/db"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
@@ -19,26 +24,54 @@ import (
 type stubDocWorker struct {
 	sawVisionHeader string
 	calls           int
+	separateOCR     bool
 }
 
-func (s *stubDocWorker) PostJSONWithHeaders(_ context.Context, _ string, _ any, headers map[string]string, out any) error {
+func (s *stubDocWorker) PostJSONWithHeaders(_ context.Context, _ string, payload any, headers map[string]string, out any) error {
 	s.calls++
 	s.sawVisionHeader = headers["X-Vision-Api-Key"]
-	raw, _ := json.Marshal(map[string]any{
-		"doc_kind":   "pdf",
-		"page_count": 2,
-		"pages": []map[string]any{
-			{"page_no": 1, "raw_text": "Eigenvalues and eigenvectors", "enhanced_markdown": "", "needs_vision": false, "vision_status": "none", "keywords": []string{"eigenvalues"}},
-			{"page_no": 2, "raw_text": "", "enhanced_markdown": "$$A v = \\lambda v$$", "needs_vision": true, "vision_status": "vision_api", "keywords": []string{"lambda"}},
-		},
-		"vision_usages": []map[string]any{
-			{"provider": "qwen", "model": "qwen-vl-plus", "prompt_tokens": 420, "completion_tokens": 60},
-		},
+	pages := []repo.DocumentPage{
+		{PageNo: 1, RawText: "Eigenvalues and eigenvectors", VisionStatus: "none", Keywords: []string{"eigenvalues"}},
+		{PageNo: 2, EnhancedMarkdown: `$$A v = \lambda v$$`, NeedsVision: true, VisionStatus: "vision_api", Keywords: []string{"lambda"}},
+	}
+	usage := []map[string]any{
+		{"provider": "qwen", "model": "qwen-vl-plus", "prompt_tokens": 420, "completion_tokens": 60},
+	}
+	if s.separateOCR {
+		var request struct {
+			TextOnly    bool  `json:"text_only"`
+			PageNumbers []int `json:"page_numbers"`
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(raw, &request); err != nil {
+			return err
+		}
+		if request.TextOnly {
+			if len(headers) > 0 {
+				return fmt.Errorf("local parsing received cloud credentials")
+			}
+			pages[1].EnhancedMarkdown, pages[1].VisionStatus = "", "text_only"
+			usage = nil
+		} else {
+			if len(request.PageNumbers) != 1 || request.PageNumbers[0] != 2 {
+				return fmt.Errorf("expected OCR only for page 2")
+			}
+			pages = pages[1:]
+		}
+	}
+	raw, err := json.Marshal(map[string]any{
+		"doc_kind": "pdf", "page_count": 2, "pages": pages, "vision_usages": usage,
 	})
+	if err != nil {
+		return err
+	}
 	return json.Unmarshal(raw, out)
 }
 
-func TestDocumentUploadDedupRepairReviewAndPrivacyToggle(t *testing.T) {
+func TestDocumentUploadDedupRepairReviewAndOriginalPlayback(t *testing.T) {
 	tmp := t.TempDir()
 	store, err := db.Open(filepath.Join(tmp, "review.db"))
 	if err != nil {
@@ -51,20 +84,29 @@ func TestDocumentUploadDedupRepairReviewAndPrivacyToggle(t *testing.T) {
 	vault.Set(secrets.ProviderVision, "sk-qwen-secret")
 	vault.Set(secrets.ProviderDeepSeek, "sk-ds-secret")
 
+	var replacement atomic.Bool
 	dsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var body struct {
-			Messages []struct{ Content string `json:"content"` } `json:"messages"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
 		}
 		_ = json.NewDecoder(req.Body).Decode(&body)
 		var payload struct {
-			Segments []struct{ ID string `json:"id"` } `json:"segments"`
+			Segments []struct {
+				ID string `json:"id"`
+			} `json:"segments"`
 		}
 		_ = json.Unmarshal([]byte(body.Messages[1].Content), &payload)
 		repairs := make([]map[string]any, 0, len(payload.Segments))
 		for _, seg := range payload.Segments {
+			candidate, translation, confidence := "Eigenvalues satisfy A v equals lambda v.", "特征值满足 Av = λv。", 0.93
+			if replacement.Load() {
+				candidate, translation, confidence = "Quantum claims discard every matrix operation.", "量子结论完全无视矩阵运算。", 0.99
+			}
 			repairs = append(repairs, map[string]any{
-				"id": seg.ID, "repaired_text": "Eigenvalues satisfy A v equals lambda v.",
-				"zh": "特征值满足 Av = λv。", "confidence": 0.93,
+				"id": seg.ID, "repaired_text": candidate,
+				"zh": translation, "confidence": confidence,
 				"diffs": []map[string]string{{"from": "Igenvalues", "to": "Eigenvalues", "reason": "依据 Slide 1 术语修正"}},
 			})
 		}
@@ -77,7 +119,7 @@ func TestDocumentUploadDedupRepairReviewAndPrivacyToggle(t *testing.T) {
 	}))
 	defer dsSrv.Close()
 
-	docWorker := &stubDocWorker{}
+	docWorker := &stubDocWorker{separateOCR: true}
 	api := New(Dependencies{
 		Store:     store,
 		Repo:      r,
@@ -92,8 +134,26 @@ func TestDocumentUploadDedupRepairReviewAndPrivacyToggle(t *testing.T) {
 
 	course, _ := r.CreateCourse(context.Background(), "MATH 201", "Linear Algebra", "2026 Fall")
 	lec, _ := r.CreateLecture(context.Background(), course.ID, "Week 5 Eigenvalues", "live")
+	if err := r.SetLectureAutoDelete(context.Background(), lec.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	rawAudio := importWAV(5000)
+	mediaDir := api.mediaDir(lec.ID)
+	if err := os.MkdirAll(mediaDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	audioPath := filepath.Join(mediaDir, "original.wav")
+	if err := os.WriteFile(audioPath, rawAudio, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chunk, err := r.UpsertAudioChunk(context.Background(), repo.AudioChunk{
+		LectureID: lec.ID, SeqIndex: 0, StartMS: 15000, EndMS: 20000, FilePath: audioPath, ASRStatus: "done",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	segs, _ := r.InsertTranscriptSegments(context.Background(), lec.ID, []repo.TranscriptSegment{
-		{StartMS: 0, EndMS: 5000, RawText: "Igenvalues satisfy A v equals lambda v."},
+		{ChunkID: chunk.ID, StartMS: 16750, EndMS: 19250, RawText: "Igenvalues satisfy A v equals lambda v."},
 	})
 
 	uploadPDF := func() (int, map[string]any) {
@@ -118,35 +178,61 @@ func TestDocumentUploadDedupRepairReviewAndPrivacyToggle(t *testing.T) {
 		return resp.StatusCode, out
 	}
 
-	// First upload parses document & records Qwen Vision usage.
+	// Base parsing is local and exposes the pending OCR step.
 	code1, out1 := uploadPDF()
-	if code1 != http.StatusCreated || docWorker.sawVisionHeader != "sk-qwen-secret" {
+	if code1 != http.StatusCreated || docWorker.sawVisionHeader != "" {
 		t.Fatalf("first upload failed: code=%d header=%q out=%+v", code1, docWorker.sawVisionHeader, out1)
 	}
 	docMap := out1["document"].(map[string]any)
 	docID := docMap["id"].(string)
+	usage, err := r.GetUsageSummary(context.Background(), course.ID)
+	if err != nil || usage.AllTime.PromptTokens != 0 || docMap["parse_status"] != "partial" {
+		t.Fatalf("base parse used OCR or reported completion: usage=%+v out=%+v err=%v", usage.AllTime, out1, err)
+	}
 
-	// Second upload hits SHA-256 dedup without re-invoking worker.
+	stopProcessing := runOCRWorkerForTest(t, api)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		job, found, err := r.FindLatestJob(context.Background(), repo.DocumentProcessingJob, docID)
+		usage, usageErr := r.GetUsageSummary(context.Background(), course.ID)
+		if err != nil || usageErr != nil {
+			t.Fatalf("load OCR results: %v %v", err, usageErr)
+		}
+		if found && job.State == "done" && usage.AllTime.PromptTokens == 420 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("OCR did not complete and record usage: %+v %+v", job, usage.AllTime)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	stopProcessing()
+	if docWorker.sawVisionHeader != "sk-qwen-secret" {
+		t.Fatal("background OCR did not receive the configured credential")
+	}
+
 	code2, out2 := uploadPDF()
-	if code2 != http.StatusOK || out2["deduplicated"] != true || docWorker.calls != 1 {
-		t.Fatalf("expected SHA-256 deduplication, got code=%d calls=%d out=%+v", code2, docWorker.calls, out2)
+	if code2 != http.StatusOK || out2["deduplicated"] != true || docWorker.calls != 2 {
+		t.Fatalf("expected SHA-256 deduplication after OCR, got code=%d calls=%d out=%+v", code2, docWorker.calls, out2)
 	}
 
-	// Verify Qwen usage recorded in ledger.
-	usage, _ := r.GetUsageSummary(context.Background(), course.ID)
-	if usage.AllTime.PromptTokens < 420 {
-		t.Fatalf("expected qwen vision tokens logged, got %+v", usage.AllTime)
+	post := func(path, body string, status int) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer tok-rev")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != status {
+			t.Fatalf("POST %s: status %d, want %d", path, resp.StatusCode, status)
+		}
 	}
-
-	// Run repair pipeline.
-	repReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/lectures/"+lec.ID+"/repair", bytes.NewReader([]byte(`{"document_id":"`+docID+`"}`)))
-	repReq.Header.Set("Authorization", "Bearer tok-rev")
-	repReq.Header.Set("Content-Type", "application/json")
-	repResp, _ := http.DefaultClient.Do(repReq)
-	repResp.Body.Close()
-	if repResp.StatusCode != http.StatusOK {
-		t.Fatalf("repair route failed: %d", repResp.StatusCode)
-	}
+	repairPath := "/api/v1/lectures/" + lec.ID + "/repair"
+	repairPayload := fmt.Sprintf(`{"document_id":%q}`, docID)
+	post(repairPath, repairPayload, http.StatusOK)
 
 	// Fetch unified review state.
 	revReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/lectures/"+lec.ID+"/review", nil)
@@ -163,21 +249,72 @@ func TestDocumentUploadDedupRepairReviewAndPrivacyToggle(t *testing.T) {
 		t.Fatalf("unexpected review state: %+v", reviewOut)
 	}
 
-	// Revert segment & toggle audio_auto_delete.
-	revertReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/segments/"+segs[0].ID+"/revert", nil)
-	revertReq.Header.Set("Authorization", "Bearer tok-rev")
-	revertResp, _ := http.DefaultClient.Do(revertReq)
-	revertResp.Body.Close()
-	if revertResp.StatusCode != http.StatusOK {
-		t.Fatalf("revert failed: %d", revertResp.StatusCode)
+	ctx := context.Background()
+	segmentPath := "/api/v1/segments/" + segs[0].ID
+	initial := reviewOut.Segments[0]
+	if initial.ChunkID != chunk.ID || initial.StartMS != segs[0].StartMS || initial.EndMS != segs[0].EndMS {
+		t.Fatalf("repair changed the playback time: %+v", initial)
 	}
+	assertPlayback := func(rangeHeader string, expectedStatus int, expectedBytes []byte) {
+		t.Helper()
+		request, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/lectures/"+lec.ID+"/audio/"+chunk.ID, nil)
+		request.Header.Set("Authorization", "Bearer tok-rev")
+		if rangeHeader != "" {
+			request.Header.Set("Range", rangeHeader)
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		contents, err := io.ReadAll(response.Body)
+		if err != nil || response.StatusCode != expectedStatus || response.Header.Get("X-Audio-Start-Ms") != "15000" || !bytes.Equal(contents, expectedBytes) {
+			t.Fatalf("original playback: HTTP %d start=%q bytes=%d, %v", response.StatusCode, response.Header.Get("X-Audio-Start-Ms"), len(contents), err)
+		}
+	}
+	assertPlayback("", http.StatusOK, rawAudio)
+	assertPlayback("bytes=44-47", http.StatusPartialContent, rawAudio[44:48])
+	initialPayload := fmt.Sprintf(`{"repair_revision":%d}`, initial.RepairRevision)
+	post(segmentPath+"/verify", "{}", http.StatusBadRequest)
+	post(segmentPath+"/verify", initialPayload, http.StatusOK)
+	post(repairPath, repairPayload, http.StatusOK)
+	same, err := r.ListTranscriptSegments(ctx, lec.ID)
+	if err != nil || !same[0].IsUserVerified || same[0].RepairRevision != initial.RepairRevision {
+		t.Fatalf("unchanged repair should preserve verification: %+v, %v", same, err)
+	}
+	replacement.Store(true)
+	post(repairPath, repairPayload, http.StatusOK)
+	post(segmentPath+"/verify", initialPayload, http.StatusConflict)
+	post(segmentPath+"/revert", initialPayload, http.StatusConflict)
+	updated, err := r.ListTranscriptSegments(ctx, lec.ID)
+	if err != nil || updated[0].IsUserVerified || updated[0].RepairRevision <= initial.RepairRevision || updated[0].RepairConfidence != 0.65 {
+		t.Fatalf("changed repair should clear approval and advance revision: %+v, %v", updated, err)
+	}
+	assertEvidence := func(expected bool) {
+		t.Helper()
+		matching, err := r.SearchCourseKnowledge(ctx, course.ID, "quantum", 8)
+		if err != nil || (len(matching) > 0) != expected {
+			t.Fatalf("search quantum: %+v, %v, want hit=%v", matching, err, expected)
+		}
+		evidence, err := r.ListEvidenceSegments(ctx, lec.ID)
+		if err != nil || (evidence[0].RepairedText == updated[0].RepairedText) != expected {
+			t.Fatalf("trusted transcript: %+v, %v, want candidate=%v", evidence, err, expected)
+		}
+	}
+	assertEvidence(false)
+	updatedPayload := fmt.Sprintf(`{"repair_revision":%d}`, updated[0].RepairRevision)
+	post(segmentPath+"/verify", updatedPayload, http.StatusOK)
+	assertEvidence(true)
+	post(segmentPath+"/revert", updatedPayload, http.StatusOK)
+	assertEvidence(false)
 
 	patchReq, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/lectures/"+lec.ID+"/settings", bytes.NewReader([]byte(`{"audio_auto_delete":true}`)))
 	patchReq.Header.Set("Authorization", "Bearer tok-rev")
 	patchReq.Header.Set("Content-Type", "application/json")
 	patchResp, _ := http.DefaultClient.Do(patchReq)
 	patchResp.Body.Close()
-	if patchResp.StatusCode != http.StatusOK {
-		t.Fatalf("patch settings failed: %d", patchResp.StatusCode)
+	if patchResp.StatusCode != http.StatusConflict {
+		t.Fatalf("old client could enable deletion again: %d", patchResp.StatusCode)
 	}
+	assertPlayback("", http.StatusOK, rawAudio)
 }

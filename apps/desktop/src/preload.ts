@@ -1,16 +1,61 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
 contextBridge.exposeInMainWorld('lectureLens', {
+  resolveSystemProxy: (targetUrl: string): Promise<{ proxyUrl: string }> => ipcRenderer.invoke('network:resolve-system-proxy', targetUrl),
   getCoreEndpoint: () => ipcRenderer.invoke('core:get-endpoint'),
+  onCoreConnection: (handler: (endpoint: { baseUrl: string; token: string } | null) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, endpoint: { baseUrl: string; token: string } | null) => handler(endpoint);
+    ipcRenderer.on('core:connection', listener);
+    return () => ipcRenderer.removeListener('core:connection', listener);
+  },
   toggleOverlay: () => ipcRenderer.invoke('overlay:toggle'),
-  saveSecrets: (payload: Record<string, string | undefined>) => ipcRenderer.invoke('secrets:save', payload),
+  saveSecrets: (payload: Record<string, string | boolean | number | undefined>) => ipcRenderer.invoke('secrets:save', payload),
+  createDataBackup: () => ipcRenderer.invoke('data:backup'),
+  restoreDataBackup: () => ipcRenderer.invoke('data:restore'),
+  restorePreviousWorkspace: () => ipcRenderer.invoke('data:restore-previous'),
   openExternal: (url: string) => ipcRenderer.invoke('shell:open-external', url),
   listAudioSources: () => ipcRenderer.invoke('audio:list-sources'),
   selectAudioSource: (sourceId: string | null) => ipcRenderer.invoke('audio:select-source', sourceId),
   captureScreenPng: () => ipcRenderer.invoke('screen:capture-png'),
+  saveRecordingChunk: (chunk: unknown) => ipcRenderer.invoke('recording:save-chunk', chunk),
+  saveRecordingCheckpoint: (chunk: unknown) => ipcRenderer.invoke('recording:checkpoint', chunk),
+  getPendingRecordingPosition: (lectureId: string) => ipcRenderer.invoke('recording:pending-position', lectureId),
+  getRecordingSpoolIssues: (lectureId: string) => ipcRenderer.invoke('recording:spool-issues', lectureId),
+  setRecordingActive: (active: boolean, lectureId?: string) => ipcRenderer.invoke('recording:set-active', active, lectureId),
+  onRecordingClose: (handler: () => Promise<boolean>) => {
+    const listener = (_event: Electron.IpcRendererEvent, requestId: string) => {
+      void handler().then(ready => ipcRenderer.send('recording:close-result', requestId, ready),
+        () => ipcRenderer.send('recording:close-result', requestId, false));
+    };
+    ipcRenderer.on('recording:prepare-close', listener);
+    return () => ipcRenderer.removeListener('recording:prepare-close', listener);
+  },
   onShortcutAction: (handler: (action: string) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, action: string) => handler(action);
     ipcRenderer.on('shortcut:action', listener);
     return () => ipcRenderer.removeListener('shortcut:action', listener);
+  },
+  windowMinimize: () => ipcRenderer.invoke('window:minimize'),
+  windowToggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize'),
+  windowClose: () => ipcRenderer.invoke('window:close'),
+  getPlatformInfo: () => ipcRenderer.invoke('window:platform-info'),
+  onWindowStateChange: (handler: (state: { isMaximized: boolean }) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, state: { isMaximized: boolean }) => handler(state);
+    ipcRenderer.on('window:state', listener);
+    return () => ipcRenderer.removeListener('window:state', listener);
+  },
+  onSystemThemeChange: (handler: (state: { systemTheme: 'light' | 'dark' }) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, state: { systemTheme: 'light' | 'dark' }) => handler(state);
+    ipcRenderer.on('theme:system', listener);
+    return () => ipcRenderer.removeListener('theme:system', listener);
+  },
+  getOverlayPreferences: () => ipcRenderer.invoke('overlay:get-preferences'),
+  setOverlayPreferences: (prefs: { opacity?: number; fontSize?: 'sm' | 'md' | 'lg'; clickThrough?: boolean }) =>
+    ipcRenderer.invoke('overlay:set-preferences', prefs),
+  setOverlayMousePassthrough: (ignore: boolean) => ipcRenderer.invoke('overlay:set-passthrough', ignore),
+  onOverlayPreferencesChange: (handler: (prefs: { opacity: number; fontSize: 'sm' | 'md' | 'lg'; clickThrough: boolean }) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, prefs: { opacity: number; fontSize: 'sm' | 'md' | 'lg'; clickThrough: boolean }) => handler(prefs);
+    ipcRenderer.on('overlay:preferences', listener);
+    return () => ipcRenderer.removeListener('overlay:preferences', listener);
   },
 });

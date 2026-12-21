@@ -32,7 +32,7 @@ export interface RepairDiffItem {
 }
 
 export interface LectureReviewData {
-  lecture: Lecture & { audio_auto_delete?: boolean };
+  lecture: Lecture;
   summary_markdown: string;
   documents: DocumentItem[];
   active_document_id: string;
@@ -40,6 +40,12 @@ export interface LectureReviewData {
   segments: Array<TranscriptSegment & { repair_diff_json?: string }>;
   bookmarks: Bookmark[];
   latest_job?: JobRecord | null;
+  document_job?: JobRecord | null;
+}
+
+export interface DocumentProcessing {
+  document: DocumentItem;
+  job?: JobRecord | null;
 }
 
 export interface RepairRunResult {
@@ -48,7 +54,6 @@ export interface RepairRunResult {
   repaired_count: number;
   needs_review_count: number;
   summary_markdown: string;
-  audio_cleaned: number;
 }
 
 async function revRequest<T>(ep: CoreEndpoint, path: string, init: RequestInit = {}): Promise<T> {
@@ -79,12 +84,18 @@ export const uploadCourseDocument = (
   form.append('doc_type', options.docType ?? 'slides');
   if (options.lectureId) form.append('lecture_id', options.lectureId);
   if (options.yearTerm) form.append('year_term', options.yearTerm);
-  return revRequest<{ document: DocumentItem; pages: DocumentPage[]; deduplicated: boolean }>(
+  return revRequest<DocumentProcessing & { pages: DocumentPage[]; deduplicated: boolean }>(
     ep,
     `/api/v1/courses/${courseId}/documents`,
     { method: 'POST', body: form },
   );
 };
+
+export const fetchDocumentProcessing = (ep: CoreEndpoint, documentId: string, signal?: AbortSignal) =>
+  revRequest<DocumentProcessing>(ep, `/api/v1/documents/${encodeURIComponent(documentId)}/process`, { signal });
+
+export const resumeDocumentProcessing = (ep: CoreEndpoint, documentId: string) =>
+  revRequest<DocumentProcessing>(ep, `/api/v1/documents/${encodeURIComponent(documentId)}/process`, { method: 'POST' });
 
 export const fetchLectureReview = (ep: CoreEndpoint, lectureId: string, documentId = '') =>
   revRequest<LectureReviewData>(
@@ -98,14 +109,12 @@ export const runLectureRepair = (ep: CoreEndpoint, lectureId: string, documentId
     body: JSON.stringify({ document_id: documentId }),
   });
 
-export const revertSegmentRepair = (ep: CoreEndpoint, segmentId: string) =>
-  revRequest<{ reverted: boolean }>(ep, `/api/v1/segments/${segmentId}/revert`, { method: 'POST' });
+export const revertSegmentRepair = (ep: CoreEndpoint, segmentId: string, revision: number) =>
+  revRequest<{ reverted: boolean }>(ep, `/api/v1/segments/${segmentId}/revert`, {
+    method: 'POST', body: JSON.stringify({ repair_revision: revision }),
+  });
 
-export const verifySegmentRepair = (ep: CoreEndpoint, segmentId: string) =>
-  revRequest<{ verified: boolean }>(ep, `/api/v1/segments/${segmentId}/verify`, { method: 'POST' });
-
-export const updateLectureSettings = (ep: CoreEndpoint, lectureId: string, audioAutoDelete: boolean) =>
-  revRequest<{ updated: boolean; audio_auto_delete: boolean }>(ep, `/api/v1/lectures/${lectureId}/settings`, {
-    method: 'PATCH',
-    body: JSON.stringify({ audio_auto_delete: audioAutoDelete }),
+export const verifySegmentRepair = (ep: CoreEndpoint, segmentId: string, revision: number) =>
+  revRequest<{ verified: boolean }>(ep, `/api/v1/segments/${segmentId}/verify`, {
+    method: 'POST', body: JSON.stringify({ repair_revision: revision }),
   });

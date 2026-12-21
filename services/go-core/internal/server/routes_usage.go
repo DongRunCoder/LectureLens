@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -83,6 +84,16 @@ func (s *Server) handleProviderTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	provider := strings.ToLower(strings.TrimSpace(body.Provider))
+	if provider == "dashscope" {
+		provider = "qwen"
+	}
+	if provider != "" {
+		s.deps.DeepSeek.ResetCircuit(provider)
+		s.ocrBreaker.Reset(provider)
+		if provider == "qwen" || provider == "siliconflow" {
+			s.embeddingClient().ResetCircuit(provider)
+		}
+	}
 	switch provider {
 	case "deepseek":
 		s.testDeepSeekProvider(w, r)
@@ -91,6 +102,7 @@ func (s *Server) handleProviderTest(w http.ResponseWriter, r *http.Request) {
 	case "qwen", "dashscope":
 		s.testDashScopeProvider(w, r)
 	case "embedding":
+		s.embeddingClient().ResetCircuit("")
 		s.testEmbeddingProvider(w, r)
 	default:
 		writeError(w, http.StatusBadRequest, "unsupported_provider", "仅支持测试 deepseek / siliconflow / qwen / embedding 连通性。")
@@ -162,7 +174,7 @@ func (s *Server) testSiliconFlowProvider(w http.ResponseWriter, r *http.Request)
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
-	client := &http.Client{Timeout: 12 * time.Second}
+	client := &http.Client{Timeout: 12 * time.Second, Transport: s.deps.Vault.Transport()}
 	// SiliconFlow retired legacy /v1/user/info (HTTP 410 / code 20092); /v1/models is the canonical 0-token auth & catalog probe.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, secrets.DefaultSiliconFlowBaseURL+"/models", nil)
 	if err != nil {
@@ -186,7 +198,7 @@ func (s *Server) testSiliconFlowProvider(w http.ResponseWriter, r *http.Request)
 	defer resp.Body.Close()
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if resp.StatusCode != http.StatusOK {
-		detail := llm.ExtractUpstreamError(bodyBytes)
+		detail := llm.ExtractUpstreamError(bytes.ReplaceAll(bodyBytes, []byte(key), []byte("***")))
 		msg := fmt.Sprintf("硅基流动鉴权或接口异常（HTTP %d）", resp.StatusCode)
 		if detail != "" {
 			msg += "：" + detail

@@ -7,71 +7,137 @@ import (
 	"strings"
 )
 
+const MinSafeRepairConfidence = 0.70
+
+var ErrRepairRevisionConflict = errors.New("transcript repair revision changed")
+
+type SegmentRepair struct {
+	SegmentID        string
+	SlidePageID      string
+	RepairedText     string
+	ZhTranslation    string
+	DiffJSON         string
+	Confidence       float64
+	ExpectedRevision *int64
+}
+
 func (r *Repository) ApplySegmentRepair(
-	ctx context.Context,
-	segmentID, slidePageID, repairedText, zhTranslation, diffJSON string,
-	confidence float64,
+	ctx context.Context, segmentID, slidePageID, repairedText, zhTranslation, diffJSON string, confidence float64,
 ) error {
+	return r.ApplySegmentRepairs(ctx, []SegmentRepair{{
+		SegmentID: segmentID, SlidePageID: slidePageID, RepairedText: repairedText,
+		ZhTranslation: zhTranslation, DiffJSON: diffJSON, Confidence: confidence,
+	}})
+}
+
+func (r *Repository) ApplySegmentRepairs(ctx context.Context, repairs []SegmentRepair) error {
+	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		for _, repair := range repairs {
+			if err := applySegmentRepair(ctx, tx, repair); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func applySegmentRepair(ctx context.Context, tx *sql.Tx, repair SegmentRepair) error {
+	segmentID, slidePageID := repair.SegmentID, repair.SlidePageID
+	repairedText, zhTranslation := repair.RepairedText, repair.ZhTranslation
+	diffJSON, confidence := repair.DiffJSON, repair.Confidence
 	if diffJSON == "" {
 		diffJSON = "[]"
 	}
-	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		var pageArg any
-		if strings.TrimSpace(slidePageID) != "" {
-			pageArg = slidePageID
-		}
-		res, err := tx.ExecContext(ctx, `
+	var pageArg any
+	if strings.TrimSpace(slidePageID) != "" {
+		pageArg = slidePageID
+	}
+	var previousText, previousRepairZh string
+	var revision int64
+	err := tx.QueryRowContext(ctx, `SELECT repaired_text, repair_zh_translation, repair_revision FROM transcript_segments WHERE id = ?`, segmentID).
+		Scan(&previousText, &previousRepairZh, &revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if repair.ExpectedRevision != nil && revision != *repair.ExpectedRevision {
+		return ErrRepairRevisionConflict
+	}
+	baseZh, repairZh := "", zhTranslation
+	if repairedText == "" {
+		baseZh, repairZh = zhTranslation, ""
+	} else if repairZh == "" && repairedText == previousText {
+		repairZh = previousRepairZh
+	}
+	changed := previousText != repairedText || previousRepairZh != repairZh
+	res, err := tx.ExecContext(ctx, `
 			UPDATE transcript_segments
 			SET slide_page_id = COALESCE(?, slide_page_id),
 			    repaired_text = ?,
-			    zh_translation = CASE WHEN ? != '' THEN ? ELSE zh_translation END,
+			    zh_translation = COALESCE(NULLIF(?, ''), zh_translation),
+			    repair_zh_translation = ?,
 			    repair_diff_json = ?,
-			    repair_confidence = ?
-			WHERE id = ?`, pageArg, repairedText, zhTranslation, zhTranslation, diffJSON, confidence, segmentID)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrNotFound
-		}
-		if zhTranslation != "" {
-			_, err = tx.ExecContext(ctx, `UPDATE transcript_fts SET repaired_text = ?, zh_translation = ? WHERE segment_id = ?`,
-				repairedText, zhTranslation, segmentID)
-		} else {
-			_, err = tx.ExecContext(ctx, `UPDATE transcript_fts SET repaired_text = ? WHERE segment_id = ?`,
-				repairedText, segmentID)
-		}
+			    repair_confidence = ?,
+			    repair_revision = repair_revision + ?,
+			    is_user_verified = CASE WHEN ? THEN 0 ELSE is_user_verified END
+			WHERE id = ?`, pageArg, repairedText, baseZh, repairZh, diffJSON, confidence, changed, changed, segmentID)
+	if err != nil {
 		return err
-	})
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
-func (r *Repository) RevertSegmentRepair(ctx context.Context, segmentID string) error {
+func (r *Repository) AlignTranscriptSegments(ctx context.Context, alignment map[string]string) error {
 	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `
-			UPDATE transcript_segments
-			SET repaired_text = '', repair_diff_json = '[]', repair_confidence = 1.0, is_user_verified = 1
-			WHERE id = ?`, segmentID)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrNotFound
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE transcript_fts SET repaired_text = '' WHERE segment_id = ?`, segmentID)
-		return err
-	})
-}
-
-func (r *Repository) VerifySegmentRepair(ctx context.Context, segmentID string) error {
-	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE transcript_segments SET is_user_verified = 1 WHERE id = ?`, segmentID)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrNotFound
+		for segmentID, pageID := range alignment {
+			result, err := tx.ExecContext(ctx, `UPDATE transcript_segments SET slide_page_id = ? WHERE id = ?`, pageID, segmentID)
+			if err != nil {
+				return err
+			}
+			if n, _ := result.RowsAffected(); n == 0 {
+				return ErrNotFound
+			}
 		}
 		return nil
+	})
+}
+
+func (r *Repository) RevertSegmentRepair(ctx context.Context, segmentID string, revision int64) error {
+	return r.decideSegmentRepair(ctx, segmentID, revision, `
+		UPDATE transcript_segments
+		SET repaired_text = '', repair_zh_translation = '', repair_diff_json = '[]',
+		    repair_confidence = 1.0, is_user_verified = 0, repair_revision = repair_revision + 1
+		WHERE id = ? AND repair_revision = ? AND repaired_text != ''`)
+}
+
+func (r *Repository) VerifySegmentRepair(ctx context.Context, segmentID string, revision int64) error {
+	return r.decideSegmentRepair(ctx, segmentID, revision, `
+		UPDATE transcript_segments SET is_user_verified = 1
+		WHERE id = ? AND repair_revision = ? AND repaired_text != ''`)
+}
+
+func (r *Repository) decideSegmentRepair(ctx context.Context, segmentID string, revision int64, statement string) error {
+	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, statement, segmentID, revision)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			return learnAccent(ctx, tx, segmentID)
+		}
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM transcript_segments WHERE id = ?)`, segmentID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			return ErrNotFound
+		}
+		return ErrRepairRevisionConflict
 	})
 }
 
@@ -84,6 +150,31 @@ func (r *Repository) UpdateLectureSummary(ctx context.Context, lectureID, summar
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+func (r *Repository) CompleteLectureRepair(ctx context.Context, lectureID, jobID string, pageCount int, summary, checkpoint string) error {
+	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		now := nowRFC3339()
+		lecture, err := tx.ExecContext(ctx, `
+			UPDATE lectures SET status = 'repaired', summary_markdown = ?, updated_at = ?
+			WHERE id = ? AND status != 'recording'`, summary, now, lectureID)
+		if err != nil {
+			return err
+		}
+		if n, _ := lecture.RowsAffected(); n != 1 {
+			return ErrNotFound
+		}
+		job, err := tx.ExecContext(ctx, `
+			UPDATE jobs SET state = 'done', progress_current = ?, progress_total = ?, checkpoint_json = ?, error_code = '', updated_at = ?
+			WHERE id = ?`, pageCount, pageCount, checkpoint, now, jobID)
+		if err != nil {
+			return err
+		}
+		if n, _ := job.RowsAffected(); n != 1 {
 			return ErrNotFound
 		}
 		return nil

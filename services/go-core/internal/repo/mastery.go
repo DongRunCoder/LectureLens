@@ -37,18 +37,23 @@ type TopicMastery struct {
 }
 
 type PracticeAttempt struct {
-	ID           string   `json:"id"`
-	CourseID     string   `json:"course_id"`
-	MockExamID   string   `json:"mock_exam_id"`
-	QuestionID   string   `json:"question_id"`
-	TopicTags    []string `json:"topic_tags"`
-	UserAnswer   string   `json:"user_answer"`
-	GradingMode  string   `json:"grading_mode"` // self | ai
-	Outcome      string   `json:"outcome"`      // mastered | partial | wrong
-	Score        float64  `json:"score"`        // 0..100
-	ErrorPattern string   `json:"error_pattern"`
-	AIFeedback   string   `json:"ai_feedback"`
-	CreatedAt    string   `json:"created_at"`
+	ID            string   `json:"id"`
+	CourseID      string   `json:"course_id"`
+	MockExamID    string   `json:"mock_exam_id"`
+	QuestionID    string   `json:"question_id"`
+	TopicTags     []string `json:"topic_tags"`
+	UserAnswer    string   `json:"user_answer"`
+	GradingMode   string   `json:"grading_mode"` // self | ai
+	Outcome       string   `json:"outcome"`      // mastered | partial | wrong
+	Score         float64  `json:"score"`        // 0..100
+	ErrorPattern  string   `json:"error_pattern"`
+	AIFeedback    string   `json:"ai_feedback"`
+	CodeActStatus string   `json:"codeact_status,omitempty"`
+	CreatedAt     string   `json:"created_at"`
+}
+
+func ValidateMasteryTopic(topic string) (string, error) {
+	return cleanText(topic, 120, true)
 }
 
 func (r *Repository) ListTopicMastery(ctx context.Context, courseID string) ([]TopicMastery, error) {
@@ -91,8 +96,10 @@ func (r *Repository) ListTopicMastery(ctx context.Context, courseID string) ([]T
 func (r *Repository) ListPracticeAttempts(ctx context.Context, mockExamID string) ([]PracticeAttempt, error) {
 	rows, err := r.store.DB().QueryContext(ctx, `
 		SELECT id, course_id, mock_exam_id, question_id, topic_tags_json, user_answer,
-		       grading_mode, outcome, score, error_pattern, ai_feedback, created_at
-		FROM practice_attempts WHERE mock_exam_id = ? ORDER BY created_at DESC`, mockExamID)
+		       grading_mode, outcome, score, error_pattern, ai_feedback, codeact_status, created_at
+		FROM practice_attempts a WHERE a.mock_exam_id = ? AND EXISTS (
+			SELECT 1 FROM mock_exams m WHERE m.id = a.mock_exam_id AND m.course_id = a.course_id
+		) ORDER BY a.created_at DESC, a.rowid DESC`, mockExamID)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +110,7 @@ func (r *Repository) ListPracticeAttempts(ctx context.Context, mockExamID string
 		var tagsJSON string
 		if err := rows.Scan(
 			&a.ID, &a.CourseID, &a.MockExamID, &a.QuestionID, &tagsJSON, &a.UserAnswer,
-			&a.GradingMode, &a.Outcome, &a.Score, &a.ErrorPattern, &a.AIFeedback, &a.CreatedAt,
+			&a.GradingMode, &a.Outcome, &a.Score, &a.ErrorPattern, &a.AIFeedback, &a.CodeActStatus, &a.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -117,6 +124,10 @@ func (r *Repository) ListPracticeAttempts(ctx context.Context, mockExamID string
 }
 
 func (r *Repository) RecordPracticeAttemptAndEvolve(ctx context.Context, attempt PracticeAttempt) (PracticeAttempt, []TopicMastery, error) {
+	return r.RecordPracticeAttemptAndEvolveGuarded(ctx, attempt, nil)
+}
+
+func (r *Repository) RecordPracticeAttemptAndEvolveGuarded(ctx context.Context, attempt PracticeAttempt, guard *ResultGuard) (PracticeAttempt, []TopicMastery, error) {
 	switch attempt.Outcome {
 	case "mastered", "partial", "wrong":
 	default:
@@ -138,29 +149,42 @@ func (r *Repository) RecordPracticeAttemptAndEvolve(ctx context.Context, attempt
 	tagsJSON, _ := json.Marshal(attempt.TopicTags)
 
 	evolved := make([]TopicMastery, 0, len(attempt.TopicTags))
-	err = r.store.WriteTx(ctx, func(tx *sql.Tx) error {
+	if guard == nil {
+		guard = r.NewResultGuard(nil)
+	}
+	err = guard.Write(ctx, func(tx *sql.Tx) error {
+		var examCourseID string
+		err := tx.QueryRowContext(ctx, `SELECT course_id FROM mock_exams WHERE id = ?`, attempt.MockExamID).Scan(&examCourseID)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && examCourseID != attempt.CourseID {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO practice_attempts
-			(id, course_id, mock_exam_id, question_id, topic_tags_json, user_answer, grading_mode, outcome, score, error_pattern, ai_feedback, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			(id, course_id, mock_exam_id, question_id, topic_tags_json, user_answer, grading_mode, outcome, score, error_pattern, ai_feedback, codeact_status, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			attempt.ID, attempt.CourseID, attempt.MockExamID, attempt.QuestionID, string(tagsJSON),
 			attempt.UserAnswer, attempt.GradingMode, attempt.Outcome, attempt.Score,
-			attempt.ErrorPattern, attempt.AIFeedback, attempt.CreatedAt); err != nil {
+			attempt.ErrorPattern, attempt.AIFeedback, attempt.CodeActStatus, attempt.CreatedAt); err != nil {
 			return err
 		}
 
 		seen := map[string]bool{}
 		for _, rawTopic := range attempt.TopicTags {
 			topic := strings.TrimSpace(rawTopic)
-			if topic == "" || seen[strings.ToLower(topic)] {
+			if topic == "" {
 				continue
 			}
-			seen[strings.ToLower(topic)] = true
-
-			m, err := loadOrInitMasteryTx(tx, attempt.CourseID, topic, now)
+			m, err := loadOrInitMasteryTx(ctx, tx, attempt.CourseID, topic, now)
 			if err != nil {
 				return err
 			}
+			if seen[m.ID] {
+				continue
+			}
+			seen[m.ID] = true
 			evolveMastery(&m, attempt.Outcome, attempt.ErrorPattern, now)
 			epJSON, _ := json.Marshal(m.ErrorPatterns)
 			if _, err := tx.ExecContext(ctx, `
@@ -197,10 +221,14 @@ func (r *Repository) RecordPracticeAttemptAndEvolve(ctx context.Context, attempt
 	return attempt, evolved, err
 }
 
-func loadOrInitMasteryTx(tx *sql.Tx, courseID, topic, now string) (TopicMastery, error) {
+func loadOrInitMasteryTx(ctx context.Context, tx *sql.Tx, courseID, topic, now string) (TopicMastery, error) {
 	var m TopicMastery
 	var epJSON string
-	err := tx.QueryRow(`
+	topic, err := resolveStoredMasteryTopic(ctx, tx, courseID, topic)
+	if err != nil {
+		return TopicMastery{}, err
+	}
+	err = tx.QueryRowContext(ctx, `
 		SELECT id, course_id, topic, mastery_score, status, manual_override, attempts,
 		       correct_count, partial_count, wrong_count, consecutive_correct,
 		       error_patterns_json, fsrs_stability, fsrs_difficulty, fsrs_lapses,
@@ -302,14 +330,14 @@ func evolveMastery(m *TopicMastery, outcome, errPattern, now string) {
 }
 
 func (r *Repository) UpdateTopicManualOverride(ctx context.Context, courseID, topic, action string) (TopicMastery, error) {
-	cleanedTopic, err := cleanText(topic, 120, true)
+	cleanedTopic, err := ValidateMasteryTopic(topic)
 	if err != nil {
 		return TopicMastery{}, err
 	}
 	now := nowRFC3339()
 	var updated TopicMastery
 	err = r.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		m, err := loadOrInitMasteryTx(tx, courseID, cleanedTopic, now)
+		m, err := loadOrInitMasteryTx(ctx, tx, courseID, cleanedTopic, now)
 		if err != nil {
 			return err
 		}
@@ -355,9 +383,33 @@ func (r *Repository) UpdateTopicManualOverride(ctx context.Context, courseID, to
 }
 
 func (r *Repository) RecordTutorTopicOutcome(ctx context.Context, courseID, topic, outcome, errPattern string) (TopicMastery, error) {
-	cleanedTopic, err := cleanText(topic, 120, true)
+	var updated TopicMastery
+	err := r.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		updated, err = RecordTutorTopicOutcomeTx(ctx, tx, courseID, topic, outcome, errPattern)
+		return err
+	})
+	return updated, err
+}
+
+// RecordTutorTopicOutcomeTx records an outcome in the caller's write transaction.
+func RecordTutorTopicOutcomeTx(ctx context.Context, tx *sql.Tx, courseID, topic, outcome, errPattern string) (TopicMastery, error) {
+	cleanedTopic, err := ValidateMasteryTopic(topic)
 	if err != nil {
-		return TopicMastery{}, err
+		// A session saved by an older build may already own a longer topic.
+		// Its exact label is needed to settle without changing its identity.
+		legacyTopic, legacyErr := cleanText(topic, 8*1024, true)
+		if legacyErr != nil {
+			return TopicMastery{}, err
+		}
+		var exists bool
+		if queryErr := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM tutor_sessions WHERE course_id = ? AND topic = ?)", courseID, legacyTopic).Scan(&exists); queryErr != nil {
+			return TopicMastery{}, queryErr
+		}
+		if !exists {
+			return TopicMastery{}, err
+		}
+		cleanedTopic = legacyTopic
 	}
 	switch outcome {
 	case "mastered", "partial", "wrong":
@@ -365,41 +417,36 @@ func (r *Repository) RecordTutorTopicOutcome(ctx context.Context, courseID, topi
 		return TopicMastery{}, fmt.Errorf("%w: invalid outcome", ErrInvalidInput)
 	}
 	now := nowRFC3339()
-	var updated TopicMastery
-	err = r.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		m, err := loadOrInitMasteryTx(tx, courseID, cleanedTopic, now)
-		if err != nil {
-			return err
-		}
-		evolveMastery(&m, outcome, errPattern, now)
-		epJSON, _ := json.Marshal(m.ErrorPatterns)
-		_, err = tx.ExecContext(ctx, `
-			INSERT INTO topic_mastery
-			(id, course_id, topic, mastery_score, status, manual_override, attempts, correct_count, partial_count, wrong_count, consecutive_correct, error_patterns_json, fsrs_stability, fsrs_difficulty, fsrs_lapses, next_review_at, retrievability, last_practiced_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(course_id, topic) DO UPDATE SET
-				mastery_score = excluded.mastery_score,
-				status = excluded.status,
-				manual_override = excluded.manual_override,
-				attempts = excluded.attempts,
-				correct_count = excluded.correct_count,
-				partial_count = excluded.partial_count,
-				wrong_count = excluded.wrong_count,
-				consecutive_correct = excluded.consecutive_correct,
-				error_patterns_json = excluded.error_patterns_json,
-				fsrs_stability = excluded.fsrs_stability,
-				fsrs_difficulty = excluded.fsrs_difficulty,
-				fsrs_lapses = excluded.fsrs_lapses,
-				next_review_at = excluded.next_review_at,
-				retrievability = excluded.retrievability,
-				last_practiced_at = excluded.last_practiced_at,
-				updated_at = excluded.updated_at`,
-			m.ID, m.CourseID, m.Topic, m.MasteryScore, m.Status, m.ManualOverride,
-			m.Attempts, m.CorrectCount, m.PartialCount, m.WrongCount,
-			m.ConsecutiveCorrect, string(epJSON), m.FSRSStability, m.FSRSDifficulty, m.FSRSLapses,
-			m.NextReviewAt, m.Retrievability, m.LastPracticedAt, m.UpdatedAt)
-		updated = m
-		return err
-	})
-	return updated, err
+	m, err := loadOrInitMasteryTx(ctx, tx, courseID, cleanedTopic, now)
+	if err != nil {
+		return TopicMastery{}, err
+	}
+	evolveMastery(&m, outcome, errPattern, now)
+	epJSON, _ := json.Marshal(m.ErrorPatterns)
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO topic_mastery
+		(id, course_id, topic, mastery_score, status, manual_override, attempts, correct_count, partial_count, wrong_count, consecutive_correct, error_patterns_json, fsrs_stability, fsrs_difficulty, fsrs_lapses, next_review_at, retrievability, last_practiced_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(course_id, topic) DO UPDATE SET
+			mastery_score = excluded.mastery_score,
+			status = excluded.status,
+			manual_override = excluded.manual_override,
+			attempts = excluded.attempts,
+			correct_count = excluded.correct_count,
+			partial_count = excluded.partial_count,
+			wrong_count = excluded.wrong_count,
+			consecutive_correct = excluded.consecutive_correct,
+			error_patterns_json = excluded.error_patterns_json,
+			fsrs_stability = excluded.fsrs_stability,
+			fsrs_difficulty = excluded.fsrs_difficulty,
+			fsrs_lapses = excluded.fsrs_lapses,
+			next_review_at = excluded.next_review_at,
+			retrievability = excluded.retrievability,
+			last_practiced_at = excluded.last_practiced_at,
+			updated_at = excluded.updated_at`,
+		m.ID, m.CourseID, m.Topic, m.MasteryScore, m.Status, m.ManualOverride,
+		m.Attempts, m.CorrectCount, m.PartialCount, m.WrongCount,
+		m.ConsecutiveCorrect, string(epJSON), m.FSRSStability, m.FSRSDifficulty, m.FSRSLapses,
+		m.NextReviewAt, m.Retrievability, m.LastPracticedAt, m.UpdatedAt)
+	return m, err
 }

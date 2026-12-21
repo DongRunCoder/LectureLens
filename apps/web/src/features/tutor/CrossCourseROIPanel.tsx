@@ -19,6 +19,7 @@ export function CrossCourseROIPanel({
   const [shortcuts, setShortcuts] = useState<SharedCourseCluster[]>([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [sourceByCluster, setSourceByCluster] = useState<Record<string, string>>({});
 
   const loadClusters = useCallback(async () => {
     const res = await listCrossCourseClusters(endpoint).catch(() => ({ clusters: [], transfer_shortcuts: [] }));
@@ -37,6 +38,7 @@ export function CrossCourseROIPanel({
       const rep = await analyzeCrossCourseROI(endpoint);
       setClusters(rep.clusters);
       setShortcuts(rep.transfer_shortcuts);
+      setSourceByCluster({});
       setNotice(
         `跨课分析完成：扫描 ${rep.scanned_courses} 门课 / ${rep.scanned_concepts} 个概念，发现 ${rep.clusters.length} 组公共高性价比知识点（其中 ${rep.transfer_shortcuts.length} 组具备以熟带生迁移捷径）。`,
       );
@@ -64,18 +66,25 @@ export function CrossCourseROIPanel({
   }
 
   async function handleSoftSync(cl: SharedCourseCluster) {
+    const primary = sourceByCluster[cl.id];
+    if (!cl.members.some(member => member.course_id === primary && member.mastery_status === 'mastered' && !member.due_for_review)) return;
     setBusy(true);
+    setNotice(null);
     try {
-      const primary = cl.members[0]?.course_id;
       const res = await applyCrossCourseBridge(endpoint, cl.id, {
         action: 'soft_sync',
         primary_course_id: primary,
-        outcome: 'mastered',
       });
-      setNotice(res.note_zh ?? '已完成主攻课程更新与兄弟课程软同步。');
-      await handleAnalyze();
+      setNotice(res.note_zh ?? '已保存跨课迁移提示。');
+      if (res.transfer_hints) {
+        const hints = res.transfer_hints;
+        setClusters(previous => previous.map(cluster => cluster.id === cl.id ? {
+          ...cluster,
+          transfer_hints: [...(cluster.transfer_hints ?? []).filter(hint => hint.source_course_id !== primary), ...hints],
+        } : cluster));
+      }
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : '软同步失败');
+      setNotice(err instanceof Error ? err.message : '保存迁移提示失败');
     } finally {
       setBusy(false);
     }
@@ -116,7 +125,10 @@ export function CrossCourseROIPanel({
         </p>
       ) : (
         <ul className="item-list">
-          {clusters.map((cl, idx) => (
+          {clusters.map((cl, idx) => {
+            const sources = cl.members.filter(member => member.mastery_status === 'mastered' && !member.due_for_review);
+            const source = sourceByCluster[cl.id] ?? '';
+            return (
             <li key={cl.id} className="list-item">
               <div className="stack-sm">
                 <div>
@@ -135,17 +147,32 @@ export function CrossCourseROIPanel({
                   ))}
                 </div>
                 <p className="hint">{cl.transfer_tip_zh}</p>
+                {cl.transfer_hints?.length ? (
+                  <ul className="catchup-points" aria-label={`${cl.canonical_name}的迁移提示`}>
+                    {cl.transfer_hints.map(hint => (
+                      <li key={JSON.stringify([hint.source_course_id, hint.source_topic, hint.target_course_id, hint.target_topic])}>
+                        从 {hint.source_course_code} 的「{hint.source_topic}」复习 {hint.target_course_code} 的「{hint.target_topic}」，再做一道快检。
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
               </div>
               <div className="override-group">
                 <button type="button" className="btn primary small" disabled={busy} onClick={() => void handleStartBridgeTutor(cl)}>
                   联合苏格拉底辅导
                 </button>
-                <button type="button" className="btn secondary small" disabled={busy} onClick={() => void handleSoftSync(cl)}>
-                  ✅ 已吃透（兄弟课软同步）
+                <select aria-label={`${cl.canonical_name}的迁移来源课程`} disabled={busy || sources.length === 0} value={source}
+                  onChange={event => setSourceByCluster(prev => ({ ...prev, [cl.id]: event.target.value }))}>
+                  <option value="">{sources.length ? '选择已掌握的来源课程' : '暂无已掌握且未到期的来源考点'}</option>
+                  {sources.map(member => <option key={member.id} value={member.course_id}>{member.course_code} · {member.local_name}</option>)}
+                </select>
+                <button type="button" className="btn secondary small" disabled={busy || !sources.some(member => member.course_id === source)} onClick={() => void handleSoftSync(cl)}>
+                  保存迁移提示
                 </button>
               </div>
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
     </section>

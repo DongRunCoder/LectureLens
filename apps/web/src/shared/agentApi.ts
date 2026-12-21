@@ -1,6 +1,15 @@
 import type { CoreEndpoint } from './desktop';
 import type { Course } from './api';
 
+export class AgentApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function req<T>(ep: CoreEndpoint, path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${ep.baseUrl}${path}`, {
     ...init,
@@ -13,7 +22,7 @@ async function req<T>(ep: CoreEndpoint, path: string, init: RequestInit = {}): P
   const text = await res.text();
   const data = text ? JSON.parse(text) : {};
   if (!res.ok) {
-    throw new Error(data?.error?.message ?? `请求失败（HTTP ${res.status}）`);
+    throw new AgentApiError(data?.error?.message ?? `请求失败（HTTP ${res.status}）`, res.status);
   }
   return data as T;
 }
@@ -33,6 +42,8 @@ export interface SkillProfile {
 
 export interface HybridHit {
   kind: string;
+  doc_type?: string;
+  source_id?: string;
   citation: string;
   title: string;
   snippet: string;
@@ -141,20 +152,27 @@ export interface FSRSMasteryItem {
   error_patterns: string[];
 }
 
+export type TutorSelfAssessment = 'understood' | 'still_confused' | 'partial';
+
 export interface TutorSession {
   id: string;
   course_id: string;
   topic: string;
   skill_id: string;
+  effective_skill_id?: string;
+  skill_version?: string;
+  skill_revision?: string;
   mode: string;
   hint_level: number;
   compacted_summary?: string;
   status: string;
+  self_assessment?: TutorSelfAssessment;
   updated_at: string;
 }
 
 export interface TutorMessage {
   id: string;
+  session_id: string;
   role: 'user' | 'assistant';
   content: string;
   hint_level: number;
@@ -180,6 +198,7 @@ export interface CanvasSyncReport {
   courses_synced: number;
   slides_imported: number;
   assignments_synced: number;
+  courses_failed?: number;
   graph_edges_added: number;
   notes: string[];
   trace_run_id: string;
@@ -228,6 +247,7 @@ export interface EvalCaseResult {
   metric: string;
   name: string;
   passed: boolean;
+  skipped?: boolean;
   score: number;
   detail: string;
   duration_ms: number;
@@ -240,7 +260,13 @@ export interface EvalRun {
   label: string;
   skill_id: string;
   model: string;
-  overall_score: number;
+  overall_score: number | null;
+  scored_cases?: number;
+  provenance?: {
+    skill_version?: string;
+    skill_revision?: string;
+    models?: Array<{ feature: string; provider: string; model: string; requests: number }>;
+  };
   metrics: Record<string, number>;
   cases: EvalCaseResult[];
   total_cost: number;
@@ -264,8 +290,17 @@ export const updateCourseSkill = (ep: CoreEndpoint, courseId: string, skillId: s
   req<Course>(ep, `/api/v1/courses/${courseId}/skill`, { method: 'PATCH', body: JSON.stringify({ skill_id: skillId }) });
 
 // RAG, Concept Graph & CodeAct Sandbox
+export interface RAGIndexCoverage {
+  total_items: number;
+  indexed_items: number;
+  targets: Array<{ provider: string; model: string; indexed_items: number; active?: boolean }>;
+}
+
+export const fetchRAGIndexCoverage = (ep: CoreEndpoint, courseId: string) =>
+  req<RAGIndexCoverage>(ep, `/api/v1/courses/${courseId}/rag/index`);
 export const indexCourseRAG = (ep: CoreEndpoint, courseId: string) =>
-  req<{ total_items: number; embedded_new: number; skipped_cached: number; degraded_reason?: string }>(
+  req<{ total_items: number; embedded_new: number; skipped_cached: number; resumed_passages?: number;
+    provider?: string; model: string; failover_log?: string[]; degraded_reason?: string }>(
     ep,
     `/api/v1/courses/${courseId}/rag/index`,
     { method: 'POST' },
@@ -284,8 +319,10 @@ export const verifyStudentExpr = (ep: CoreEndpoint, courseId: string, body: { qu
   req<StudentVerifyResult>(ep, `/api/v1/courses/${courseId}/agent/verify-answer`, { method: 'POST', body: JSON.stringify(body) });
 
 // Socratic Tutor & FSRS Cognitive Memory
-export const fetchCourseMemory = (ep: CoreEndpoint, courseId: string) =>
-  req<{ memories: MemoryItem[]; mastery: FSRSMasteryItem[]; due_count: number }>(ep, `/api/v1/courses/${courseId}/memory`);
+export const fetchCourseMemory = (ep: CoreEndpoint, courseId: string, offset = 0) =>
+  req<{ memories: MemoryItem[]; mastery: FSRSMasteryItem[]; due_count: number; next_offset?: number }>(
+    ep, `/api/v1/courses/${courseId}/memory${offset > 0 ? `?offset=${offset}` : ''}`,
+  );
 export const addCourseMemory = (ep: CoreEndpoint, courseId: string, body: { category: string; content: string; global?: boolean }) =>
   req<MemoryItem>(ep, `/api/v1/courses/${courseId}/memory`, { method: 'POST', body: JSON.stringify(body) });
 export const deleteMemoryItem = (ep: CoreEndpoint, id: string) =>
@@ -299,18 +336,18 @@ export const fetchTutorSession = (ep: CoreEndpoint, sessionId: string) =>
 export const sendTutorTurn = (
   ep: CoreEndpoint,
   sessionId: string,
-  body: { message: string; request_hint?: boolean; request_reveal?: boolean; student_expr?: string; expected_expr?: string },
+  body: { course_id: string; message: string; request_hint?: boolean; request_reveal?: boolean; student_expr?: string; expected_expr?: string },
 ) =>
   req<{ session: TutorSession; user_message: TutorMessage; reply_message: TutorMessage; compacted_now: boolean }>(
     ep,
     `/api/v1/tutor/sessions/${sessionId}/messages`,
     { method: 'POST', body: JSON.stringify(body) },
   );
-export const completeTutorSession = (ep: CoreEndpoint, sessionId: string, outcome: string, note: string) =>
-  req<{ session: TutorSession; evolved_topic: FSRSMasteryItem }>(
+export const completeTutorSession = (ep: CoreEndpoint, sessionId: string, outcome: TutorSelfAssessment, note: string, courseId: string) =>
+  req<{ session: TutorSession }>(
     ep,
     `/api/v1/tutor/sessions/${sessionId}/complete`,
-    { method: 'POST', body: JSON.stringify({ outcome, note }) },
+    { method: 'POST', body: JSON.stringify({ course_id: courseId, outcome, note }) },
   );
 
 // MCP Codex & Canvas LMS
@@ -323,12 +360,12 @@ export const triggerCanvasSync = (ep: CoreEndpoint, body: { mode: 'demo' | 'real
 
 // AgentOps Traces & Evals
 export const listAgentTraces = (ep: CoreEndpoint, agentType = '') =>
-  req<{ runs: AgentRun[] }>(ep, `/api/v1/agent/traces${agentType ? `?agent_type=${encodeURIComponent(agentType)}` : ''}`).then(r => r.runs);
+  req<{ runs?: AgentRun[] | null }>(ep, `/api/v1/agent/traces${agentType ? `?agent_type=${encodeURIComponent(agentType)}` : ''}`).then(r => r.runs ?? []);
 export const fetchAgentTraceDetail = (ep: CoreEndpoint, runId: string) =>
   req<{ run: AgentRun; spans: AgentSpan[] }>(ep, `/api/v1/agent/traces/${runId}`);
 export const listEvalRuns = (ep: CoreEndpoint) =>
-  req<{ runs: EvalRun[] }>(ep, '/api/v1/evals/runs').then(r => r.runs);
-export const triggerEvalRun = (ep: CoreEndpoint, body: { mode: 'offline' | 'live_judge'; label: string; skill_id: string }) =>
+  req<{ runs?: EvalRun[] | null }>(ep, '/api/v1/evals/runs').then(r => r.runs ?? []);
+export const triggerEvalRun = (ep: CoreEndpoint, body: { mode: 'offline' | 'workflow' | 'live_judge'; label: string; skill_id: string }) =>
   req<EvalRun>(ep, '/api/v1/evals/run', { method: 'POST', body: JSON.stringify(body) });
 export const compareEvalRuns = (ep: CoreEndpoint, runA: string, runB: string) =>
   req<EvalComparison>(ep, `/api/v1/evals/compare?run_a=${encodeURIComponent(runA)}&run_b=${encodeURIComponent(runB)}`);
@@ -348,6 +385,16 @@ export interface CrossCourseMember {
   similarity: number;
 }
 
+export interface CrossCourseTransferHint {
+  source_course_id: string;
+  source_course_code: string;
+  source_topic: string;
+  target_course_id: string;
+  target_course_code: string;
+  target_topic: string;
+  created_at: string;
+}
+
 export interface SharedCourseCluster {
   id: string;
   canonical_name: string;
@@ -361,6 +408,7 @@ export interface SharedCourseCluster {
   notation_map: Array<{ course_code: string; local_term: string; perspective_zh: string }>;
   transfer_tip_zh: string;
   members: CrossCourseMember[];
+  transfer_hints?: CrossCourseTransferHint[];
   updated_at: string;
 }
 
@@ -368,6 +416,7 @@ export const analyzeCrossCourseROI = (ep: CoreEndpoint, courseIds: string[] = []
   req<{
     clusters: SharedCourseCluster[];
     transfer_shortcuts: SharedCourseCluster[];
+    persisted: boolean;
     scanned_courses: number;
     scanned_concepts: number;
     used_semantic_vectors: boolean;
@@ -379,9 +428,9 @@ export const listCrossCourseClusters = (ep: CoreEndpoint) =>
 export const applyCrossCourseBridge = (
   ep: CoreEndpoint,
   clusterId: string,
-  body: { action: 'soft_sync' | 'start_tutor'; primary_course_id?: string; outcome?: string },
+  body: { action: 'soft_sync'; primary_course_id: string } | { action: 'start_tutor'; primary_course_id?: string },
 ) =>
-  req<{ note_zh?: string; session?: TutorSession }>(ep, `/api/v1/cross-course/clusters/${clusterId}/study-bridge`, {
+  req<{ note_zh?: string; session?: TutorSession; transfer_hints?: CrossCourseTransferHint[]; created_count?: number }>(ep, `/api/v1/cross-course/clusters/${clusterId}/study-bridge`, {
     method: 'POST',
     body: JSON.stringify(body),
   });
@@ -405,6 +454,7 @@ export interface RSICandidate {
   safety_passed: boolean;
   decision: string;
   decision_reason: string;
+  eval_run_id?: string;
 }
 
 export interface RSICycle {
@@ -417,6 +467,7 @@ export interface RSICycle {
   baseline_score: number;
   best_score: number;
   status: string;
+  can_rollback?: boolean;
   summary_zh: string;
   cost_usd: number;
   budget_cap_usd: number;
@@ -436,7 +487,7 @@ export interface RSILearnedRule {
 }
 
 export const fetchRSISignals = (ep: CoreEndpoint) =>
-  req<{ signals: RSISignal[] }>(ep, '/api/v1/rsi/signals').then(r => r.signals);
+  req<{ signals?: RSISignal[] | null }>(ep, '/api/v1/rsi/signals').then(r => r.signals ?? []);
 export const triggerRSIEvolve = (
   ep: CoreEndpoint,
   body: {
@@ -449,10 +500,10 @@ export const triggerRSIEvolve = (
   },
 ) => req<RSICycle>(ep, '/api/v1/rsi/evolve', { method: 'POST', body: JSON.stringify(body) });
 export const listRSICycles = (ep: CoreEndpoint) =>
-  req<{ cycles: RSICycle[] }>(ep, '/api/v1/rsi/cycles').then(r => r.cycles);
+  req<{ cycles?: RSICycle[] | null }>(ep, '/api/v1/rsi/cycles').then(r => r.cycles ?? []);
 export const promoteRSICycle = (ep: CoreEndpoint, id: string) =>
   req<{ cycle: RSICycle; rule: RSILearnedRule }>(ep, `/api/v1/rsi/cycles/${id}/promote`, { method: 'POST' });
 export const rollbackRSICycle = (ep: CoreEndpoint, id: string) =>
   req<{ cycle: RSICycle }>(ep, `/api/v1/rsi/cycles/${id}/rollback`, { method: 'POST' });
 export const listRSIRules = (ep: CoreEndpoint) =>
-  req<{ rules: RSILearnedRule[] }>(ep, '/api/v1/rsi/rules').then(r => r.rules);
+  req<{ rules?: RSILearnedRule[] | null }>(ep, '/api/v1/rsi/rules').then(r => r.rules ?? []);

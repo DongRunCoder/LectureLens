@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/agent"
@@ -17,6 +18,7 @@ import (
 	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/mcp"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/memory"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/models"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/rag"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/rsi"
@@ -26,7 +28,7 @@ import (
 	"github.com/dongruncoder/lecture-lens/go-core/internal/worker"
 )
 
-const Version = "0.2.1"
+var Version = "dev"
 
 type Dependencies struct {
 	Store             *db.Store
@@ -57,8 +59,24 @@ type Dependencies struct {
 }
 
 type Server struct {
-	deps Dependencies
-	mux  *http.ServeMux
+	models               *models.Manager
+	localMu              sync.Mutex
+	lastProbe            time.Time
+	deps                 Dependencies
+	mux                  *http.ServeMux
+	storageFilesMu       sync.Mutex
+	documentUploadMu     sync.Mutex
+	documentAvailable    chan struct{}
+	documentClaims       sync.Map
+	audioSessionMu       sync.Mutex
+	audioClaimsMu        sync.Mutex
+	audioClaims          map[string]bool
+	audioAvailable       chan struct{}
+	audioRecover         chan struct{}
+	translationAvailable chan struct{}
+	liveASR              liveASRRegistry
+	liveBreaker          llm.Breaker
+	ocrBreaker           llm.Breaker
 }
 
 func New(deps Dependencies) *Server {
@@ -82,6 +100,9 @@ func New(deps Dependencies) *Server {
 		deps.Vault = secrets.NewVault()
 	}
 	if deps.DeepSeek != nil && deps.Vault != nil {
+		transport := deps.Vault.Transport()
+		deps.DeepSeek.SetTransport(transport)
+		deps.ASR.SetTransport(transport)
 		baseDS := deps.DeepSeek.BaseURL()
 		vault := deps.Vault
 		deps.DeepSeek.SetChainResolver(func(reqModel string) []llm.ChatRouteTarget {
@@ -93,7 +114,7 @@ func New(deps Dependencies) *Server {
 					u = baseDS
 				}
 				out = append(out, llm.ChatRouteTarget{
-					Provider: t.Provider, Label: t.Label, BaseURL: u, APIKey: t.APIKey, Model: t.Model,
+					Provider: t.Provider, Label: t.Label, BaseURL: u, APIKey: t.APIKey, Model: t.Model, Thinking: t.Thinking, NumCtx: t.NumCtx,
 				})
 			}
 			return out
@@ -107,11 +128,15 @@ func New(deps Dependencies) *Server {
 	if deps.Tracer == nil && deps.Store != nil {
 		deps.Tracer = trace.NewTracer(deps.Store)
 	}
+	if deps.Tracer != nil {
+		deps.Tracer.SetRedactor(deps.Vault.Redact)
+	}
 	if deps.RAG == nil && deps.Store != nil {
 		deps.RAG = rag.NewEngine(deps.Store, deps.Repo, deps.DeepSeek)
 	}
 	if deps.RAG != nil && deps.Vault != nil {
 		vault := deps.Vault
+		deps.RAG.SetReranker(vault)
 		deps.RAG.SetEmbeddingChainResolver(func() []rag.EmbeddingRouteTarget {
 			raw := vault.ResolveEmbeddingChain()
 			out := make([]rag.EmbeddingRouteTarget, 0, len(raw))
@@ -122,6 +147,26 @@ func New(deps Dependencies) *Server {
 			}
 			return out
 		})
+		deps.RAG.Embedder().SetTransport(llm.PublicTransport{Base: vault.Transport()})
+		deps.RAG.Embedder().SetCredentialCheck(func(key, endpoint, model string) bool {
+			// The direct DashScope connectivity probe may test the standard model
+			// even when a separate credential occupies that target in failover.
+			if endpoint == secrets.DefaultDashScopeBaseURL+"/embeddings" && model == secrets.DefaultEmbeddingModel {
+				if current, ok := vault.Get(secrets.ProviderVision); ok && key == current {
+					return true
+				}
+			}
+			for _, target := range vault.ResolveEmbeddingChain() {
+				base := strings.TrimRight(target.BaseURL, "/")
+				if !strings.HasSuffix(base, "/embeddings") {
+					base += "/embeddings"
+				}
+				if endpoint == base && model == target.Model && key == target.APIKey {
+					return true
+				}
+			}
+			return false
+		})
 	}
 	if deps.Sandbox == nil && deps.Worker != nil {
 		deps.Sandbox = agent.NewWorkerSandbox(deps.Worker)
@@ -130,7 +175,7 @@ func New(deps Dependencies) *Server {
 		deps.RAGAgent = agent.NewRAGAgent(deps.Repo, deps.RAG, deps.DeepSeek, deps.Skills, deps.Tracer, deps.Sandbox)
 	}
 	if deps.Verifier == nil {
-		deps.Verifier = agent.NewVerifierAgent(deps.Repo, deps.DeepSeek, deps.Skills, deps.Tracer, deps.Sandbox)
+		deps.Verifier = agent.NewVerifierAgent(deps.Repo, deps.DeepSeek, deps.Tracer, deps.Sandbox)
 	}
 	if deps.Memory == nil && deps.Store != nil {
 		deps.Memory = memory.NewCognitiveStore(deps.Store)
@@ -143,6 +188,7 @@ func New(deps Dependencies) *Server {
 	}
 	if deps.MCPServer == nil && deps.Store != nil {
 		deps.MCPServer = mcp.NewServer(deps.Repo, deps.RAG, deps.Memory, deps.Skills, deps.Tracer)
+		deps.MCPServer.Version = Version
 	}
 	if deps.MCPServer != nil && deps.CrossCourse != nil {
 		deps.MCPServer.SetCrossCourseProvider(deps.CrossCourse)
@@ -156,11 +202,22 @@ func New(deps Dependencies) *Server {
 	if deps.Eval == nil && deps.Store != nil {
 		deps.Eval = eval.NewHarness(deps.Store, deps.DeepSeek, deps.Skills, deps.Sandbox, deps.Tracer)
 	}
-	s := &Server{deps: deps, mux: http.NewServeMux()}
+	if deps.RSI != nil && deps.Eval != nil {
+		deps.RSI.SetGoldenGate(deps.Eval.PromotionGate(deps.Vault))
+	}
+	s := &Server{
+		deps: deps, mux: http.NewServeMux(),
+		audioClaims:    make(map[string]bool),
+		audioAvailable: make(chan struct{}, 1), audioRecover: make(chan struct{}, 1), translationAvailable: make(chan struct{}, 1),
+		documentAvailable: make(chan struct{}, 1),
+	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v1/system/status", s.requireAuth(s.handleSystemStatus))
 	s.mux.HandleFunc("POST /api/v1/secrets/sync", s.requireAuth(s.handleSecretsSync))
 	s.mux.HandleFunc("POST /api/v1/system/shutdown", s.requireAuth(s.handleShutdown))
+	s.mux.HandleFunc("POST /api/v1/tutor/sessions/{sessionId}/messages/stream", s.stream("socratic_tutor", 900, s.handleSendTutorTurn))
+	s.mux.HandleFunc("POST /api/v1/courses/{courseId}/qa/stream", s.stream("grounded_qa", 900, s.handleGroundedQA))
+	s.mux.HandleFunc("POST /api/v1/lectures/{id}/catchup/stream", s.stream("live_catchup", 700, s.handleLectureCatchup))
 	s.registerCourseRoutes()
 	s.registerUsageRoutes()
 	s.registerLiveRoutes()
@@ -176,6 +233,9 @@ func New(deps Dependencies) *Server {
 	s.registerCrossCourseRoutes()
 	s.registerRSIRoutes()
 	s.registerEvalRoutes()
+	s.registerGolden()
+	s.registerWorkflows()
+	s.registerModels()
 	return s
 }
 
@@ -205,7 +265,7 @@ func allowedOrigin(origin string) bool {
 func (s *Server) corsAndOriginMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if origin != "" && !allowedOrigin(origin) {
+		if origin != "" && !allowedOrigin(origin) && !isLiveASRFileSocket(r) {
 			writeError(w, http.StatusForbidden, "origin_rejected", "Origin is not allowed")
 			return
 		}
@@ -250,6 +310,9 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	dbHealth := s.deps.Store.HealthCheck(ctx)
+	s.refreshLocal(ctx, false)
+	courses, err := s.deps.Repo.ListCourses(ctx)
+	providers := s.deps.Vault.Status()
 	var workerStatus worker.Status
 	if s.deps.Worker != nil {
 		workerStatus = s.deps.Worker.Status()
@@ -260,7 +323,11 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		"version":            Version,
 		"db":                 dbHealth,
 		"worker":             workerStatus,
-		"providers":          s.deps.Vault.Status(),
+		"providers":          providers,
+		"features":           features,
+		"routes_health":      s.routeHealth(),
+		"local_llm":          s.deps.Vault.LocalInfo(),
+		"onboarding_needed":  err == nil && len(courses) == 0 && len(providers.ChatChain) == 0 && !providers.CloudASR && !providers.BailianASRConfigured,
 		"recovered_lectures": s.deps.RecoveredLectures,
 		"checked_at":         time.Now().UTC().Format(time.RFC3339),
 	})
@@ -273,76 +340,34 @@ func (s *Server) resolveChatKey() (string, bool) {
 	return s.deps.Vault.ResolveChatKey()
 }
 
-func (s *Server) ocrHeaders() map[string]string {
-	headers := map[string]string{}
-	if s.deps.Vault == nil {
-		return headers
-	}
-	if dsKey, ok := s.deps.Vault.Get(secrets.ProviderDeepSeek); ok && strings.TrimSpace(dsKey) != "" {
-		headers["X-DeepSeek-Api-Key"] = dsKey
-	}
-	if sfKey, ok := s.deps.Vault.ResolveSiliconFlowKey(); ok && strings.TrimSpace(sfKey) != "" {
-		headers["X-SiliconFlow-Api-Key"] = sfKey
-	}
-	if vKey, ok := s.deps.Vault.Get(secrets.ProviderVision); ok && strings.TrimSpace(vKey) != "" {
-		headers["X-Vision-Api-Key"] = vKey
-	}
-	return headers
-}
-
 func (s *Server) handleSecretsSync(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
-	var payload struct {
-		DeepSeek         *string `json:"deepseek"`
-		SiliconFlow      *string `json:"siliconflow"`
-		Vision           *string `json:"vision"`
-		CloudASR         *string `json:"cloud_asr"`
-		Embedding        *string `json:"embedding"`
-		EmbeddingBaseURL *string `json:"embedding_base_url"`
-		EmbeddingModel   *string `json:"embedding_model"`
-		CanvasToken      *string `json:"canvas_token"`
-		CanvasBaseURL    *string `json:"canvas_base_url"`
-	}
+	var payload secrets.Patch
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_payload", "Invalid secret sync payload")
 		return
 	}
-	if payload.DeepSeek != nil {
-		s.deps.Vault.Set(secrets.ProviderDeepSeek, *payload.DeepSeek)
+	if payload.Validate() != nil {
+		writeError(w, 400, "invalid_route", "Invalid model, proxy or endpoint")
+		return
 	}
-	if payload.SiliconFlow != nil {
-		s.deps.Vault.Set(secrets.ProviderSiliconFlow, *payload.SiliconFlow)
+	rev := s.deps.Vault.ChatRevision()
+	cloudASRChanged := s.applyRoutes(payload)
+	if payload.LocalLLMBaseURL != nil || payload.LocalLLMEnabled != nil || payload.LocalLLMModel != nil {
+		s.refreshLocal(r.Context(), true)
 	}
-	if payload.Vision != nil {
-		s.deps.Vault.Set(secrets.ProviderVision, *payload.Vision)
+	status := s.deps.Vault.Status()
+	if cloudASRChanged {
+		notifyAudioWorker(s.audioRecover)
 	}
-	if payload.CloudASR != nil {
-		s.deps.Vault.Set(secrets.ProviderCloudASR, *payload.CloudASR)
-	}
-	if payload.Embedding != nil {
-		s.deps.Vault.Set(secrets.ProviderEmbedding, *payload.Embedding)
-	}
-	if payload.CanvasToken != nil {
-		s.deps.Vault.Set(secrets.ProviderCanvasToken, *payload.CanvasToken)
-	}
-	if payload.EmbeddingBaseURL != nil || payload.EmbeddingModel != nil {
-		st := s.deps.Vault.Status()
-		baseURL, model := st.EmbeddingBaseURL, st.EmbeddingModel
-		if payload.EmbeddingBaseURL != nil {
-			baseURL = *payload.EmbeddingBaseURL
-			if payload.EmbeddingModel == nil {
-				model = ""
-			}
+	if rev != s.deps.Vault.ChatRevision() || payload.DeepSeek != nil || payload.Vision != nil || payload.SiliconFlow != nil || payload.Embedding != nil {
+		notifyAudioWorker(s.translationAvailable)
+		if len(status.OCRChain) > 0 && s.deps.Repo != nil {
+			_ = s.deps.Repo.ResumeDocumentOCRWithCredentials(r.Context())
 		}
-		if payload.EmbeddingModel != nil {
-			model = *payload.EmbeddingModel
-		}
-		s.deps.Vault.SetEmbeddingEndpoint(baseURL, model)
+		s.WakeDocumentProcessing()
 	}
-	if payload.CanvasBaseURL != nil {
-		s.deps.Vault.SetCanvasBaseURL(*payload.CanvasBaseURL)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"providers": s.deps.Vault.Status()})
+	writeJSON(w, http.StatusOK, map[string]any{"providers": status})
 }
 
 func (s *Server) handleShutdown(w http.ResponseWriter, _ *http.Request) {
@@ -356,6 +381,10 @@ func (s *Server) handleShutdown(w http.ResponseWriter, _ *http.Request) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
+	if stream, ok := w.(*replyStream); ok {
+		stream.finish(status, data)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)

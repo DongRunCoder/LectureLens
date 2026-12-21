@@ -1,5 +1,37 @@
 import type { CoreEndpoint } from './desktop';
 
+export interface RouteHealthItem {
+  capability: string;
+  provider: string;
+  model: string;
+  circuit_state: 'healthy' | 'degraded' | 'open' | string;
+  cooldown_until?: string | null;
+  last_error?: string;
+}
+
+export interface LocalLLMInfo {
+  detected: boolean;
+  runtime: string;
+  mode?: string;
+  notice?: string;
+  base_url: string;
+  models: string[];
+}
+
+export interface SystemFeatures {
+  streaming_llm?: boolean;
+  deepgram_live?: boolean;
+  circuit_breaker?: boolean;
+  local_ollama?: boolean;
+  auto_rag?: boolean;
+  reranker?: boolean;
+  durable_workflow?: boolean;
+  context_engineering?: boolean;
+  golden_eval?: boolean;
+  otel_export?: boolean;
+  model_manager?: boolean;
+}
+
 export interface SystemStatus {
   version: string;
   db: { ok: boolean; journal_mode: string; fts5_enabled: boolean; schema_version: number };
@@ -9,6 +41,9 @@ export interface SystemStatus {
     siliconflow?: boolean;
     vision: boolean;
     cloud_asr: boolean;
+    bailian_asr_configured?: boolean;
+    bailian_asr_workspace?: string;
+    bailian_asr_region?: string;
     embedding?: boolean;
     embedding_via_qwen?: boolean;
     embedding_via_siliconflow?: boolean;
@@ -20,6 +55,10 @@ export interface SystemStatus {
     ocr_chain?: string[];
     embedding_chain?: string[];
   };
+  features?: SystemFeatures;
+  routes_health?: RouteHealthItem[];
+  local_llm?: LocalLLMInfo;
+  onboarding_needed?: boolean;
   recovered_lectures?: number;
   checked_at: string;
 }
@@ -68,6 +107,7 @@ export interface JobRecord {
   state: string;
   progress_current: number;
   progress_total: number;
+  error_code?: string;
 }
 
 export interface UsageTotals {
@@ -159,13 +199,15 @@ export const fetchSystemStatus = (ep: CoreEndpoint) => request<SystemStatus>(ep,
 export const listCourses = (ep: CoreEndpoint) => request<{ courses: Course[] }>(ep, '/api/v1/courses').then(r => r.courses);
 export const createCourse = (ep: CoreEndpoint, body: { code: string; title: string; term: string }) =>
   request<Course>(ep, '/api/v1/courses', { method: 'POST', body: JSON.stringify(body) });
-export const deleteCourse = (ep: CoreEndpoint, id: string) => request(ep, `/api/v1/courses/${id}`, { method: 'DELETE' });
+type DeletionResult = { deleted: boolean; cleanup_pending?: boolean };
+
+export const deleteCourse = (ep: CoreEndpoint, id: string) => request<DeletionResult>(ep, `/api/v1/courses/${id}`, { method: 'DELETE' });
 
 export const listLectures = (ep: CoreEndpoint, courseId: string) =>
   request<{ lectures: Lecture[] }>(ep, `/api/v1/courses/${courseId}/lectures`).then(r => r.lectures);
 export const createLecture = (ep: CoreEndpoint, courseId: string, body: { title: string; source_type?: string }) =>
   request<Lecture>(ep, `/api/v1/courses/${courseId}/lectures`, { method: 'POST', body: JSON.stringify(body) });
-export const deleteLecture = (ep: CoreEndpoint, id: string) => request(ep, `/api/v1/lectures/${id}`, { method: 'DELETE' });
+export const deleteLecture = (ep: CoreEndpoint, id: string) => request<DeletionResult>(ep, `/api/v1/lectures/${id}`, { method: 'DELETE' });
 
 export const listBookmarks = (ep: CoreEndpoint, lectureId: string) =>
   request<{ bookmarks: Bookmark[] }>(ep, `/api/v1/lectures/${lectureId}/bookmarks`).then(r => r.bookmarks);

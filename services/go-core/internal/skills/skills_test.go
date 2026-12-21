@@ -2,9 +2,74 @@ package skills
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestRegistryKeepsBuiltinsAndLegacyCustomFilesStable(t *testing.T) {
+	dir := t.TempDir()
+	customDir := filepath.Join(dir, "skills")
+	if err := os.Mkdir(customDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	shadow := Skill{ID: "general-academic", Name: "Shadow", Instructions: "Overwritten", AllowedTools: []string{"run_python_verify"}}
+	if err := os.WriteFile(filepath.Join(customDir, "shadow.md"), []byte(FormatSkillMarkdown(shadow)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(customDir, "user-renamed-file.md")
+	custom := Skill{ID: "stable-fixture", Name: `"Methods"`, Domain: "custom", Version: "2.0", Description: "first line\nsecond line",
+		SocraticStyle: "guided_concepts", Instructions: "Keep the stated domain.\n\nCheck the conclusion.", AllowedTools: []string{"hybrid_search"}}
+	if err := os.WriteFile(legacyPath, []byte(FormatSkillMarkdown(custom)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := NewRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.SaveCustom(shadow); !errors.Is(err, ErrBuiltinProtect) {
+		t.Errorf("saving a built-in shadow returned %v", err)
+	}
+	if loaded, ok := reg.Get(shadow.ID); !ok || !loaded.Builtin || reg.IsToolAllowed(shadow.ID, "run_python_verify") {
+		t.Errorf("built-in shadow loaded: %+v", loaded)
+	}
+	got, ok := reg.Get(custom.ID)
+	if !ok || got.Snapshot() != custom.Snapshot() {
+		t.Errorf("metadata changed over a file round trip: %+v", got)
+	}
+	custom.Description += "\nthird line"
+	if _, err := reg.SaveCustom(custom); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := NewRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := reloaded.Get(custom.ID); !ok || got.Snapshot() != custom.Snapshot() || got.SourcePath != legacyPath {
+		t.Errorf("editing a renamed existing skill changed its identity: %+v", got)
+	}
+	if err := reloaded.DeleteCustom(custom.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.ReloadCustom(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reloaded.Get(custom.ID); ok {
+		t.Error("deleted skill reappeared after reload")
+	}
+	for _, filename := range []string{"stable-fixture.md", "second-copy.md"} {
+		if err := os.WriteFile(filepath.Join(customDir, filename), []byte(FormatSkillMarkdown(custom)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reloaded.ReloadCustom(); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.DeleteCustom(custom.ID); !errors.Is(err, ErrSkillFileConflict) {
+		t.Fatalf("deletion could expose a second file with the same ID: %v", err)
+	}
+}
 
 func TestRegistryBuiltinsAndToolIsolation(t *testing.T) {
 	reg, err := NewRegistry(t.TempDir())

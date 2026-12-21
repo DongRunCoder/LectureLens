@@ -2,9 +2,12 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/crosscourse"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 )
 
 func (s *Server) registerCrossCourseRoutes() {
@@ -18,7 +21,12 @@ func (s *Server) handleCrossCourseAnalyze(w http.ResponseWriter, r *http.Request
 	var body struct {
 		CourseIDs []string `json:"course_ids"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(&body); err != io.EOF &&
+		(err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid_payload", "跨课程分析参数格式无效。")
+		return
+	}
 	dsKey, _ := s.resolveChatKey()
 	embKey, embBase, embModel, _ := s.deps.Vault.ResolveEmbeddingConfig()
 
@@ -72,19 +80,23 @@ func (s *Server) handleCrossCourseStudyBridge(w http.ResponseWriter, r *http.Req
 			writeRepoError(w, err)
 			return
 		}
-		targetCourse := body.PrimaryCourseID
-		if targetCourse == "" && len(cl.Members) > 0 {
-			// Pick the weakest member course by default for highest study ROI!
-			targetCourse = cl.Members[0].CourseID
-			minScore := cl.Members[0].MasteryScore
-			for _, m := range cl.Members[1:] {
-				if m.MasteryScore < minScore {
-					minScore = m.MasteryScore
-					targetCourse = m.CourseID
+		var target *crosscourse.ClusterMember
+		for i := range cl.Members {
+			member := &cl.Members[i]
+			if body.PrimaryCourseID != "" {
+				if member.CourseID == body.PrimaryCourseID {
+					target = member
+					break
 				}
+			} else if target == nil || member.MasteryScore < target.MasteryScore {
+				target = member
 			}
 		}
-		sess, err := s.deps.Tutor.CreateSession(r.Context(), targetCourse, "", cl.CanonicalName, "socratic")
+		if target == nil {
+			writeRepoError(w, repo.ErrNotFound)
+			return
+		}
+		sess, err := s.deps.Tutor.CreateSession(r.Context(), target.CourseID, "", target.LocalName, "socratic")
 		if err != nil {
 			writeRepoError(w, err)
 			return
@@ -93,11 +105,23 @@ func (s *Server) handleCrossCourseStudyBridge(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	outcome := body.Outcome
-	if outcome == "" {
-		outcome = "mastered"
+	if body.Action != "soft_sync" {
+		writeError(w, http.StatusBadRequest, "invalid_action", "未知的跨课联学操作。")
+		return
 	}
-	res, err := s.deps.CrossCourse.ApplyCrossCourseOutcome(r.Context(), clusterID, body.PrimaryCourseID, outcome)
+	if body.Outcome != "" && body.Outcome != "mastered" {
+		writeError(w, http.StatusBadRequest, "invalid_transfer_outcome", "迁移提示只能使用已掌握的来源考点。")
+		return
+	}
+	if body.PrimaryCourseID == "" {
+		writeError(w, http.StatusBadRequest, "transfer_source_required", "请选择迁移提示的来源课程。")
+		return
+	}
+	res, err := s.deps.CrossCourse.SaveTransferHints(r.Context(), clusterID, body.PrimaryCourseID)
+	if errors.Is(err, crosscourse.ErrTransferSourceNotReady) {
+		writeError(w, http.StatusConflict, "transfer_source_not_ready", "请先在来源课程确认已掌握的考点，并完成到期复习。")
+		return
+	}
 	if err != nil {
 		writeRepoError(w, err)
 		return

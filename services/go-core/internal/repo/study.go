@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"regexp"
+	"reflect"
 	"strings"
 )
 
@@ -20,13 +20,22 @@ type Snapshot struct {
 }
 
 type KnowledgeHit struct {
-	Kind        string `json:"kind"` // slide | transcript
-	Citation    string `json:"citation"`
-	Title       string `json:"title"`
-	Snippet     string `json:"snippet"`
-	PageNo      int    `json:"page_no,omitempty"`
-	LectureID   string `json:"lecture_id,omitempty"`
-	TimestampMS int64  `json:"timestamp_ms,omitempty"`
+	Kind           string `json:"kind"` // slide | transcript
+	SourceID       string `json:"source_id,omitempty"`
+	DocumentID     string `json:"document_id,omitempty"`
+	DocType        string `json:"doc_type,omitempty"`
+	Citation       string `json:"citation"`
+	Title          string `json:"title"`
+	Snippet        string `json:"snippet"`
+	SourceHeading  string `json:"-"`
+	PageNo         int    `json:"page_no,omitempty"`
+	LectureID      string `json:"lecture_id,omitempty"`
+	TimestampMS    int64  `json:"timestamp_ms,omitempty"`
+	ChunkID        string `json:"chunk_id,omitempty"`
+	StartMS        int64  `json:"start_ms"`
+	EndMS          int64  `json:"end_ms"`
+	SegmentIDs     string `json:"-"`
+	sourceRevision [32]byte
 }
 
 func (r *Repository) GetCourse(ctx context.Context, courseID string) (Course, error) {
@@ -107,94 +116,165 @@ func (r *Repository) GetSnapshot(ctx context.Context, lectureID, snapID string) 
 	return s, err
 }
 
-var reFTSToken = regexp.MustCompile(`[A-Za-z0-9_]{2,}|[\p{Han}]{1,}`)
-
-func buildSafeFTSQuery(raw string) string {
-	tokens := reFTSToken.FindAllString(raw, 10)
-	if len(tokens) == 0 {
-		return ""
-	}
-	quoted := make([]string, 0, len(tokens))
-	for _, t := range tokens {
-		quoted = append(quoted, `"`+strings.ReplaceAll(t, `"`, "")+`"`)
-	}
-	return strings.Join(quoted, " OR ")
+// RequirePreclassDocument protects both the preview and its glossary changes.
+func (g *ResultGuard) RequirePreclassDocument(doc Document, pages []DocumentPage) {
+	g.Require(func(ctx context.Context, tx *sql.Tx) error {
+		var same bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM documents
+			WHERE id = ? AND course_id = ? AND doc_type = 'slides' AND parse_status = 'ready' AND title = ?)`,
+			doc.ID, doc.CourseID, doc.Title).Scan(&same)
+		if err != nil {
+			return err
+		}
+		if !same {
+			return ErrResultInputsChanged
+		}
+		current, err := listDocumentPages(ctx, tx, doc.ID)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(pages, current) {
+			return ErrResultInputsChanged
+		}
+		return nil
+	})
 }
 
-func (r *Repository) SearchCourseKnowledge(ctx context.Context, courseID, query string, limit int) ([]KnowledgeHit, error) {
-	if limit <= 0 {
-		limit = 8
-	}
-	ftsQ := buildSafeFTSQuery(query)
-	if ftsQ == "" {
-		return []KnowledgeHit{}, nil
-	}
-	half := max(2, limit/2)
-	hits := make([]KnowledgeHit, 0, limit)
-
-	// 1. Search slides & course documents via document_pages_fts.
-	docRows, err := r.store.DB().QueryContext(ctx, `
-		SELECT d.title, p.page_no, p.raw_text, p.enhanced_markdown
-		FROM document_pages_fts f
-		JOIN document_pages p ON p.id = f.page_id
-		JOIN documents d ON d.id = p.document_id
-		WHERE d.course_id = ? AND document_pages_fts MATCH ?
-		ORDER BY bm25(document_pages_fts)
-		LIMIT ?`, courseID, ftsQ, half)
-	if err == nil {
-		defer docRows.Close()
-		for docRows.Next() {
-			var title, rawTxt, enh string
-			var pageNo int
-			if docRows.Scan(&title, &pageNo, &rawTxt, &enh) == nil {
-				body := strings.TrimSpace(rawTxt + "\n" + enh)
-				if len([]rune(body)) > 360 {
-					body = string([]rune(body)[:360]) + "…"
-				}
-				hits = append(hits, KnowledgeHit{
-					Kind:     "slide",
-					Citation: fmt.Sprintf("[Slide %d · %s]", pageNo, title),
-					Title:    title,
-					Snippet:  body,
-					PageNo:   pageNo,
-				})
+// RequireDraftInputs validates the context and each bookmark copied into a draft.
+func (g *ResultGuard) RequireDraftInputs(course Course, lectureID string, bookmarks []Bookmark) {
+	g.Require(func(ctx context.Context, tx *sql.Tx) error {
+		var same bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM courses WHERE id = ? AND code = ? AND title = ?)`,
+			course.ID, course.Code, course.Title).Scan(&same)
+		if err != nil {
+			return err
+		}
+		if !same {
+			return ErrResultInputsChanged
+		}
+		if lectureID != "" {
+			err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM lectures WHERE id = ? AND course_id = ?)`, lectureID, course.ID).Scan(&same)
+			if err != nil {
+				return err
+			}
+			if !same {
+				return ErrResultInputsChanged
 			}
 		}
-	}
-
-	// 2. Search lecture transcripts via transcript_fts.
-	segRows, err := r.store.DB().QueryContext(ctx, `
-		SELECT l.id, l.title, s.start_ms, s.raw_text, s.repaired_text, s.zh_translation
-		FROM transcript_fts f
-		JOIN transcript_segments s ON s.id = f.segment_id
-		JOIN lectures l ON l.id = s.lecture_id
-		WHERE l.course_id = ? AND transcript_fts MATCH ?
-		ORDER BY bm25(transcript_fts)
-		LIMIT ?`, courseID, ftsQ, half)
-	if err == nil {
-		defer segRows.Close()
-		for segRows.Next() {
-			var lecID, lecTitle, rawTxt, repTxt, zh string
-			var startMS int64
-			if segRows.Scan(&lecID, &lecTitle, &startMS, &rawTxt, &repTxt, &zh) == nil {
-				text := strings.TrimSpace(repTxt)
-				if text == "" {
-					text = strings.TrimSpace(rawTxt)
-				}
-				if zh != "" {
-					text = text + " (" + zh + ")"
-				}
-				sec := startMS / 1000
-				hits = append(hits, KnowledgeHit{
-					Kind:        "transcript",
-					Citation:    fmt.Sprintf("[录音 %02d:%02d · %s]", sec/60, sec%60, lecTitle),
-					Title:       lecTitle,
-					Snippet:     text,
-					LectureID:   lecID,
-					TimestampMS: startMS,
-				})
+		for _, bookmark := range bookmarks {
+			err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+				SELECT 1 FROM bookmarks b JOIN lectures l ON l.id = b.lecture_id
+				WHERE b.id = ? AND l.course_id = ? AND b.lecture_id = ? AND b.tag = 'confused'
+					AND b.resolved = 0 AND b.timestamp_ms = ? AND b.note = ? AND b.created_at = ?)`,
+				bookmark.ID, course.ID, bookmark.LectureID, bookmark.TimestampMS, bookmark.Note, bookmark.CreatedAt).Scan(&same)
+			if err != nil {
+				return err
+			}
+			if !same {
+				return ErrResultInputsChanged
 			}
 		}
+		return nil
+	})
+}
+
+// AddPreclassHotwords seeds the glossary without changing terms that a student
+// already edited, or increasing their frequency on every preview.
+func (r *Repository) AddPreclassHotwords(ctx context.Context, courseID, documentID string, candidates []GlossaryTerm, guard *ResultGuard) ([]GlossaryTerm, error) {
+	saved := make([]GlossaryTerm, 0, len(candidates))
+	err := guard.Write(ctx, func(tx *sql.Tx) error {
+		var id string
+		err := tx.QueryRowContext(ctx, `SELECT id FROM documents WHERE id = ? AND course_id = ? AND doc_type = 'slides' AND parse_status = 'ready'`,
+			documentID, courseID).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		for _, term := range candidates {
+			en, enErr := cleanText(term.TermEn, 80, true)
+			zh, zhErr := cleanText(term.TermZh, 80, false)
+			explanation, expErr := cleanText(term.Explanation, 300, false)
+			if enErr != nil || zhErr != nil || expErr != nil {
+				continue
+			}
+			termID, err := newUUID()
+			if err != nil {
+				return err
+			}
+			res, err := tx.ExecContext(ctx, `INSERT INTO glossary_terms (id, course_id, term_en, term_zh, explanation, phonetic_hint, frequency)
+				SELECT ?, ?, ?, ?, ?, '', 1 WHERE NOT EXISTS (
+					SELECT 1 FROM glossary_terms WHERE course_id = ? AND term_en = ? COLLATE NOCASE
+				)`, termID, courseID, en, zh, explanation, courseID, en)
+			if err != nil {
+				return err
+			}
+			count, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if count > 0 {
+				saved = append(saved, GlossaryTerm{ID: termID, CourseID: courseID, TermEn: en, TermZh: zh, Explanation: explanation, Frequency: 1})
+			}
+		}
+		return nil
+	})
+	return saved, err
+}
+
+var citationText = strings.NewReplacer("[", "［", "]", "］", "\n", " ", "\r", " ")
+
+// KnowledgeCitation keeps the familiar short label unless another source in
+// the course has the same title and page or the same displayed timestamp.
+func (r *Repository) KnowledgeCitation(ctx context.Context, courseID string, hit KnowledgeHit) (string, error) {
+	var label string
+	var duplicate bool
+	title := citationText.Replace(hit.Title)
+	var err error
+	if hit.Kind == "slide" {
+		docType := hit.DocType
+		if docType == "" {
+			docType = "slides"
+		}
+		label = documentPageLabel(docType, title, hit.PageNo)
+		err = r.store.DB().QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM documents d JOIN document_pages p ON p.document_id = d.id
+			WHERE d.course_id = ? AND d.doc_type = ?
+			  AND replace(replace(replace(replace(d.title, '[', '［'), ']', '］'), char(10), ' '), char(13), ' ') = ?
+			  AND p.page_no = ? AND p.id != ?
+		)`, courseID, docType, title, hit.PageNo, hit.SourceID).Scan(&duplicate)
+	} else {
+		sec := hit.TimestampMS / 1000
+		label = fmt.Sprintf("录音 %02d:%02d · %s", sec/60, sec%60, title)
+		err = r.store.DB().QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM lectures l JOIN transcript_segments t ON t.lecture_id = l.id
+			WHERE l.course_id = ?
+			  AND replace(replace(replace(replace(l.title, '[', '［'), ']', '］'), char(10), ' '), char(13), ' ') = ?
+			  AND t.start_ms >= ? AND t.start_ms < ? AND t.id != ?
+		)`, courseID, title, sec*1000, (sec+1)*1000, hit.SourceID).Scan(&duplicate)
 	}
-	return hits, nil
+	if duplicate {
+		label += " · " + hit.SourceID
+	}
+	return "[" + label + "]", err
+}
+
+func DocumentPageCitation(docType, title string, page int) string {
+	return "[" + documentPageLabel(docType, citationText.Replace(title), page) + "]"
+}
+
+func documentPageLabel(docType, title string, page int) string {
+	prefix := "Slide"
+	switch docType {
+	case "past_exam":
+		prefix = "Past Exam"
+	case "homework":
+		prefix = "Homework"
+	case "study_guide":
+		prefix = "Study Guide"
+	case "syllabus":
+		prefix = "Syllabus"
+	}
+	return fmt.Sprintf("%s %d · %s", prefix, page, title)
 }

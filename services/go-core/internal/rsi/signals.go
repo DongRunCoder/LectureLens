@@ -13,7 +13,10 @@ func (e *Engine) CollectSignals(ctx context.Context, limit int) ([]Signal, error
 	if limit <= 0 || limit > 30 {
 		limit = 15
 	}
-	signals := make([]Signal, 0, limit)
+	signals, err := e.mineErrors(ctx, "")
+	if err != nil {
+		return nil, err
+	}
 
 	// 1. Failing or sub-optimal cases from recent eval_runs.
 	evalRows, err := e.store.DB().QueryContext(ctx, `
@@ -28,14 +31,15 @@ func (e *Engine) CollectSignals(ctx context.Context, limit int) ([]Signal, error
 				continue
 			}
 			var cases []struct {
-				Name   string  `json:"name"`
-				Passed bool    `json:"passed"`
-				Score  float64 `json:"score"`
-				Detail string  `json:"detail"`
+				Name    string  `json:"name"`
+				Passed  bool    `json:"passed"`
+				Skipped bool    `json:"skipped"`
+				Score   float64 `json:"score"`
+				Detail  string  `json:"detail"`
 			}
 			if json.Unmarshal([]byte(casesJSON), &cases) == nil {
 				for _, c := range cases {
-					if !c.Passed || c.Score < 0.9 {
+					if !c.Skipped && (!c.Passed || c.Score < 0.9) {
 						signals = append(signals, Signal{
 							Kind:      "eval_gap",
 							Scope:     skID,
@@ -53,7 +57,7 @@ func (e *Engine) CollectSignals(ctx context.Context, limit int) ([]Signal, error
 	traceRows, err := e.store.DB().QueryContext(ctx, `
 		SELECT agent_type, skill_id, input_summary, status, total_steps
 		FROM agent_runs
-		WHERE status != 'ok' OR total_steps >= 5
+		WHERE status NOT IN ('ok', 'running') OR (status = 'ok' AND total_steps >= 5)
 		ORDER BY created_at DESC LIMIT 6`)
 	if err == nil {
 		defer traceRows.Close()
@@ -76,7 +80,8 @@ func (e *Engine) CollectSignals(ctx context.Context, limit int) ([]Signal, error
 	segRows, err := e.store.DB().QueryContext(ctx, `
 		SELECT raw_text, repaired_text
 		FROM transcript_segments
-		WHERE is_user_verified = 1 AND repaired_text != '' AND lower(raw_text) != lower(repaired_text)
+		WHERE is_user_verified = 1 AND repair_revision > 0
+			AND repaired_text != '' AND lower(raw_text) != lower(repaired_text)
 		ORDER BY created_at DESC LIMIT 5`)
 	if err == nil {
 		defer segRows.Close()
@@ -90,33 +95,6 @@ func (e *Engine) CollectSignals(ctx context.Context, limit int) ([]Signal, error
 					Detail:    fmt.Sprintf("%s => %s", clipStr(rawTxt, 60), clipStr(repTxt, 60)),
 					Severity:  0.75,
 				})
-			}
-		}
-	}
-
-	// 4. Recurring FSRS mastery error patterns.
-	mRows, err := e.store.DB().QueryContext(ctx, `
-		SELECT topic, error_patterns_json, fsrs_lapses
-		FROM topic_mastery
-		WHERE wrong_count > 0 OR fsrs_lapses > 0 OR error_patterns_json != '[]'
-		ORDER BY fsrs_lapses DESC, wrong_count DESC LIMIT 6`)
-	if err == nil {
-		defer mRows.Close()
-		for mRows.Next() {
-			var topic, epJSON string
-			var lapses int
-			if mRows.Scan(&topic, &epJSON, &lapses) == nil {
-				var eps []string
-				_ = json.Unmarshal([]byte(epJSON), &eps)
-				if len(eps) > 0 || lapses > 0 {
-					signals = append(signals, Signal{
-						Kind:      "mastery_error",
-						Scope:     topic,
-						SummaryZh: fmt.Sprintf("考点「%s」出现高频易错（Lapses=%d）", topic, lapses),
-						Detail:    strings.Join(eps, "；"),
-						Severity:  0.85,
-					})
-				}
 			}
 		}
 	}

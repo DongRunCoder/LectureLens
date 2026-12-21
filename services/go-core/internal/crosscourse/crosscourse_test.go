@@ -2,7 +2,9 @@ package crosscourse
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -13,7 +15,8 @@ import (
 )
 
 func TestCrossCourseAlignmentROIRankingAndSoftTransfer(t *testing.T) {
-	store, err := db.Open(filepath.Join(t.TempDir(), "cc.db"))
+	dbPath := filepath.Join(t.TempDir(), "cc.db")
+	store, err := db.Open(dbPath)
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -38,6 +41,25 @@ func TestCrossCourseAlignmentROIRankingAndSoftTransfer(t *testing.T) {
 	_ = ragEng.UpsertConceptEdge(ctx, cFin.ID, "Binomial Tree Backward Induction", "American Option Pricing", "prerequisite", "Multi-step backward pricing", 0.9)
 	_, _ = r.UpdateTopicManualOverride(ctx, cCS.ID, "Dynamic Programming", "force_mastered")
 	_, _ = r.UpdateTopicManualOverride(ctx, cFin.ID, "Binomial Tree Backward Induction", "force_weak")
+	for _, sample := range []struct{ courseID, topic string }{
+		{cMath.ID, "Spectral Decomposition"}, {cCS.ID, "Hessian Matrix"},
+	} {
+		for range 2 {
+			if _, err := r.RecordTutorTopicOutcome(ctx, sample.courseID, sample.topic, "mastered", ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mock, err := r.CreateMockExam(ctx, repo.MockExam{CourseID: cMath.ID, QuestionsJSON: `[{"id":"q1"}]`, RubricJSON: `{}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.RecordPracticeAttemptAndEvolve(ctx, repo.PracticeAttempt{
+		CourseID: cMath.ID, MockExamID: mock.ID, QuestionID: "q1", TopicTags: []string{"Rational inequalities"},
+		UserAnswer: "x > 2", Outcome: "wrong", ErrorPattern: "Missed denominator restrictions",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	an := NewAnalyzer(store, r, ragEng, nil, tr)
 	rep, err := an.Analyze(ctx, AnalyzeOptions{})
@@ -67,36 +89,98 @@ func TestCrossCourseAlignmentROIRankingAndSoftTransfer(t *testing.T) {
 		t.Fatalf("expected DP cluster marked TransferReady, got %+v", foundDP)
 	}
 
-	// Verify soft transfer sync: mastering FIN updates FIN fully and keeps sibling soft-capped <= 0.72 (never auto-mastered).
-	res, err := an.ApplyCrossCourseOutcome(ctx, foundEigen.ID, cMath.ID, "mastered")
-	if err != nil {
-		t.Fatalf("ApplyCrossCourseOutcome failed: %v", err)
-	}
-	if len(res.SiblingSoftSync) != 2 {
-		t.Fatalf("expected 2 sibling soft-synced courses, got %d", len(res.SiblingSoftSync))
-	}
-	for _, sib := range res.SiblingSoftSync {
-		if sib.Status == "mastered" || sib.MasteryScore > 0.72 {
-			t.Fatalf("soft transfer must not falsely mark sibling mastered, got %+v", sib)
+	readPracticeState := func() string {
+		t.Helper()
+		var state string
+		if err := store.DB().QueryRow(`SELECT json_array(
+			(SELECT json_group_array(json_array(id, course_id, topic, mastery_score, status, manual_override, attempts,
+			 correct_count, partial_count, wrong_count, consecutive_correct, error_patterns_json, fsrs_stability, fsrs_difficulty,
+			 fsrs_lapses, next_review_at, retrievability, last_practiced_at, updated_at)) FROM (SELECT * FROM topic_mastery ORDER BY id)),
+			(SELECT json_group_array(json_array(id, course_id, mock_exam_id, question_id, topic_tags_json, user_answer,
+			 grading_mode, outcome, score, error_pattern, ai_feedback, created_at)) FROM (SELECT * FROM practice_attempts ORDER BY id)))`).Scan(&state); err != nil {
+			t.Fatal(err)
 		}
+		return state
+	}
+	before := readPracticeState()
+	// Reopen the physical fixture as a v7 workspace. Historical practice data
+	// has no marker that can distinguish old transfer writes from real evidence.
+	if _, err := store.DB().Exec(`
+		DROP TABLE mock_exam_variants;
+		ALTER TABLE practice_attempts DROP COLUMN codeact_status;
+		DROP TABLE tutor_session_completions;
+		DROP TRIGGER rsi_retire_course_aliases;
+		DROP TABLE rsi_skill_heads;
+		DROP TABLE rsi_cycle_baselines;
+		DROP TABLE cross_course_transfer_hints;
+		DELETE FROM schema_migrations WHERE version > 7`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if after := readPracticeState(); after != before {
+		t.Fatalf("v8 migration must leave existing evidence unchanged. before=%s after=%s", before, after)
+	}
+	r = repo.New(store)
+	an = NewAnalyzer(store, r, rag.NewEngine(store, r, nil), nil, trace.NewTracer(store))
+	if _, err := an.SaveTransferHints(ctx, foundEigen.ID, ""); !errors.Is(err, repo.ErrInvalidInput) {
+		t.Fatalf("empty source should fail: %v", err)
+	}
+	if _, err := an.SaveTransferHints(ctx, foundEigen.ID, "other-course"); !errors.Is(err, repo.ErrNotFound) {
+		t.Fatalf("wrong cluster source should fail: %v", err)
+	}
+	if _, err := an.SaveTransferHints(ctx, foundEigen.ID, cFin.ID); !errors.Is(err, ErrTransferSourceNotReady) {
+		t.Fatalf("unproven source should fail: %v", err)
+	}
+	res, err := an.SaveTransferHints(ctx, foundEigen.ID, cMath.ID)
+	if err != nil || len(res.TransferHints) != 2 || res.CreatedCount != 2 {
+		t.Fatalf("expected two transfer hints: %+v, %v", res, err)
+	}
+	duplicate, err := an.SaveTransferHints(ctx, foundEigen.ID, cMath.ID)
+	if err != nil || duplicate.CreatedCount != 0 || !reflect.DeepEqual(duplicate.TransferHints, res.TransferHints) {
+		t.Fatalf("repeating a transfer should return the existing hints: %+v, %v", duplicate, err)
+	}
+	if after := readPracticeState(); after != before {
+		t.Fatalf("transferring should leave both existing and untracked members' practice state unchanged. before=%s after=%s", before, after)
 	}
 
-	// ListClusters must immediately reflect the updated live mastery without requiring a full re-analyze.
-	liveClusters, err := an.ListClusters(ctx, 10)
-	if err != nil {
-		t.Fatalf("ListClusters after soft_sync failed: %v", err)
+	live, err := an.GetCluster(ctx, foundEigen.ID)
+	if err != nil || len(live.TransferHints) != 2 {
+		t.Fatalf("persisted hints should be visible among cluster members: %+v, %v", live, err)
 	}
-	refreshedPrimary := false
-	for _, cl := range liveClusters {
+	rescanned, err := an.Analyze(ctx, AnalyzeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rescannedID string
+	for _, cl := range rescanned.Clusters {
 		if cl.ID == foundEigen.ID {
-			for _, m := range cl.Members {
-				if m.CourseID == cMath.ID && m.MasteryScore >= 0.80 {
-					refreshedPrimary = true
-				}
-			}
+			t.Fatal("expected a new cluster ID on rescan")
+		}
+		if cl.CanonicalName == foundEigen.CanonicalName && len(cl.TransferHints) == 2 {
+			rescannedID = cl.ID
 		}
 	}
-	if !refreshedPrimary {
-		t.Fatalf("expected ListClusters to reflect live updated primary mastery immediately, got %+v", liveClusters)
+	if rescannedID == "" {
+		t.Fatalf("the same persisted hints should survive a rescan: %+v", rescanned)
+	}
+	if _, err := store.DB().Exec(`UPDATE topic_mastery SET next_review_at = '2000-01-01T00:00:00Z' WHERE course_id = ?`, cMath.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := an.SaveTransferHints(ctx, rescannedID, cMath.ID); !errors.Is(err, ErrTransferSourceNotReady) {
+		t.Fatalf("due source should fail: %v", err)
+	}
+	if err := r.DeleteCourse(ctx, cFin.ID); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM cross_course_transfer_hints`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("deleting a course should remove its hints only: %d, %v", count, err)
 	}
 }

@@ -1,0 +1,36 @@
+package server
+
+import (
+	"context"
+	"sync"
+)
+
+// RunContentProcessing owns the lifetime of the persisted parsing and
+// transcription queues. Automatic indexing shares the same lifetime.
+func (s *Server) RunContentProcessing(ctx context.Context) {
+	if s.models != nil {
+		defer s.models.Close()
+	}
+	s.refreshLocal(ctx, false)
+	var workers sync.WaitGroup
+	workers.Add(2)
+	if s.deps.RAG != nil && s.deps.Vault != nil {
+		workers.Add(1)
+		go func() { defer workers.Done(); s.deps.RAG.RunIndexer(ctx, s.deps.Vault) }()
+	}
+	go func() {
+		defer workers.Done()
+		s.RunAudioProcessing(ctx)
+	}()
+	go func() {
+		defer workers.Done()
+		s.RunDocumentProcessing(ctx)
+	}()
+	workers.Wait()
+}
+
+// WakeWorkerProcessing rechecks pending work when the Worker reconnects.
+func (s *Server) WakeWorkerProcessing() {
+	s.RetryOfflineAudio()
+	s.WakeDocumentProcessing()
+}

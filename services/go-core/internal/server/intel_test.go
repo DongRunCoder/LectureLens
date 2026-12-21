@@ -26,7 +26,9 @@ func TestCatchupRollingOutlineAndExamDDLRadar(t *testing.T) {
 
 	dsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var body struct {
-			Messages []struct{ Content string `json:"content"` } `json:"messages"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
 		}
 		_ = json.NewDecoder(req.Body).Decode(&body)
 		sys := body.Messages[0].Content

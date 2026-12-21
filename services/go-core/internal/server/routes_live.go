@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,14 +16,15 @@ import (
 	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/asr"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/fsatomic"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 func (s *Server) registerLiveRoutes() {
 	s.mux.HandleFunc("GET /api/v1/live/stream", s.requireAuth(s.handleLiveStream))
 	s.mux.HandleFunc("GET /api/v1/live/session", s.requireAuth(s.handleGetLiveSession))
+	s.mux.HandleFunc("GET /api/v1/lectures/{id}/live/asr", s.handleLiveASR)
 	s.mux.HandleFunc("POST /api/v1/lectures/{id}/live/start", s.requireAuth(s.handleLiveStart))
 	s.mux.HandleFunc("POST /api/v1/lectures/{id}/live/stop", s.requireAuth(s.handleLiveStop))
 	s.mux.HandleFunc("POST /api/v1/lectures/{id}/audio-chunks", s.requireAuth(s.handleUploadAudioChunk))
@@ -45,7 +47,10 @@ func (s *Server) mediaDir(lectureID string) string {
 }
 
 func (s *Server) handleGetLiveSession(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.deps.Hub.Session())
+	state := s.deps.Hub.Session()
+	credentials, _ := s.deps.Vault.CaptureBailianASRCredentials()
+	state.BailianASRConfigured = credentials.Configured()
+	writeJSON(w, http.StatusOK, state)
 }
 
 func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +88,45 @@ func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLiveStart(w http.ResponseWriter, r *http.Request) {
+	s.audioSessionMu.Lock()
+	defer s.audioSessionMu.Unlock()
+	s.storageFilesMu.Lock()
+	defer s.storageFilesMu.Unlock()
 	lec, err := s.deps.Repo.GetLecture(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if session := s.deps.Hub.Session(); session.Active && session.LectureID != lec.ID {
+		writeError(w, http.StatusConflict, "live_session_active", "已有其他课时正在录制，请先结束当前录制。")
+		return
+	}
+	if err := s.recoverRecordedAudio(r.Context(), lec.ID); err != nil {
+		writeError(w, http.StatusConflict, "recording_recovery_pending", "仍有本地录音分片未能恢复。原始暂存已保留，请暂缓续录。")
+		return
+	}
+	lec, err = s.deps.Repo.GetLecture(r.Context(), lec.ID)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if lec.Status != "recording" {
+		if err := s.correctLegacyAudioTimeline(r.Context(), lec); err != nil {
+			writeRepoError(w, err)
+			return
+		}
+		lec, err = s.deps.Repo.GetLecture(r.Context(), lec.ID)
+		if err != nil {
+			writeRepoError(w, err)
+			return
+		}
+	}
+	nextSeq, err := s.deps.Repo.NextAudioChunkIndex(r.Context(), lec.ID)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	pending, err := s.deps.Repo.CountOfflineAudioChunks(r.Context(), lec.ID)
 	if err != nil {
 		writeRepoError(w, err)
 		return
@@ -92,18 +135,30 @@ func (s *Server) handleLiveStart(w http.ResponseWriter, r *http.Request) {
 		writeRepoError(w, err)
 		return
 	}
+	credentials, _ := s.deps.Vault.CaptureBailianASRCredentials()
 	snap := s.deps.Hub.UpdateSession(func(st *LiveSessionState) {
 		st.Active = true
 		st.LectureID = lec.ID
 		st.CourseID = lec.CourseID
 		st.LectureTitle = lec.Title
 		st.ElapsedMS = lec.DurationMS
+		st.NextSeqIndex = nextSeq
+		st.PendingOffline = pending
+		st.ASRMode = ""
+		st.BailianASRConfigured = credentials.Configured()
 		st.Notice = ""
 	})
 	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) handleLiveStop(w http.ResponseWriter, r *http.Request) {
+	s.audioSessionMu.Lock()
+	defer s.audioSessionMu.Unlock()
+	session := s.deps.Hub.Session()
+	if !session.Active || session.LectureID != r.PathValue("id") {
+		writeJSON(w, http.StatusOK, session)
+		return
+	}
 	lec, err := s.deps.Repo.GetLecture(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeRepoError(w, err)
@@ -121,7 +176,7 @@ func (s *Server) handleLiveStop(w http.ResponseWriter, r *http.Request) {
 	snap := s.deps.Hub.UpdateSession(func(st *LiveSessionState) {
 		if st.LectureID == lec.ID {
 			st.Active = false
-			st.ElapsedMS = dur
+			st.ElapsedMS = max(st.ElapsedMS, dur)
 		}
 	})
 	writeJSON(w, http.StatusOK, snap)
@@ -133,8 +188,8 @@ func (s *Server) handleUploadAudioChunk(w http.ResponseWriter, r *http.Request) 
 		writeRepoError(w, err)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16*1024*1024)
-	if err := r.ParseMultipartForm(16 * 1024 * 1024); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRecordingChunkBytes)
+	if err := r.ParseMultipartForm(maxRecordingChunkBytes); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_multipart", "音频分片表单无效或超出 16MB 限制。")
 		return
 	}
@@ -152,92 +207,66 @@ func (s *Server) handleUploadAudioChunk(w http.ResponseWriter, r *http.Request) 
 	}
 	defer file.Close()
 
-	rawBytes, err := io.ReadAll(io.LimitReader(file, 16*1024*1024))
+	rawBytes, err := io.ReadAll(io.LimitReader(file, maxRecordingChunkBytes))
 	if err != nil || len(rawBytes) < 12 {
 		writeError(w, http.StatusBadRequest, "invalid_audio", "音频分片内容损坏或过短。")
 		return
 	}
-	ext, mime, ok := asr.DetectAudioContentType(rawBytes)
+	ext, _, ok := asr.DetectAudioContentType(rawBytes)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "unsupported_audio_format", "仅支持 WAV / WebM / MP3 / M4A / OGG / FLAC 音频格式。")
 		return
 	}
 
-	// Step 1 (Crash-safe vault): Persist audio atomically on disk + SQLite BEFORE calling ASR.
-	filePath, sumHex, err := writeAtomicAudioFile(s.mediaDir(lec.ID), fmt.Sprintf("chunk-%05d%s", seqIndex, ext), rawBytes)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "media_write_failed", "本地音频保险箱写入失败。")
-		return
-	}
-	chunk, err := s.deps.Repo.UpsertAudioChunk(r.Context(), repo.AudioChunk{
+	chunk, err := s.persistAudioChunk(r.Context(), repo.AudioChunk{
 		LectureID: lec.ID, SeqIndex: seqIndex, StartMS: startMS, EndMS: endMS,
-		FilePath: filePath, ASRStatus: "saved", SHA256: sumHex,
-	})
+		TranslationPending: r.FormValue("translate") != "false",
+	}, ext, rawBytes)
 	if err != nil {
-		writeRepoError(w, err)
+		writeAudioStorageError(w, err)
 		return
-	}
-
-	// Step 2: Hybrid ASR -> persist segments + translate -> broadcast to Main & Floating Overlay.
-	translateEnabled := r.FormValue("translate") != "false"
-	res, segments := s.processAudioChunk(r.Context(), lec, chunk, mime, translateEnabled)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"chunk":           chunk,
-		"asr_mode":        res.Mode,
-		"fallback_notice": res.FallbackNotice,
-		"segments":        segments,
-	})
-}
-
-func (s *Server) processAudioChunk(ctx context.Context, lec repo.Lecture, chunk repo.AudioChunk, mime string, translate bool) (asr.TranscribeResult, []repo.TranscriptSegment) {
-	glossary, _ := s.deps.Repo.ListCourseGlossary(ctx, lec.CourseID)
-	keyterms := make([]string, 0, len(glossary))
-	for _, g := range glossary {
-		keyterms = append(keyterms, g.TermEn)
-	}
-	cloudKey, _ := s.deps.Vault.Get(secrets.ProviderCloudASR)
-	res := s.deps.ASR.TranscribeChunk(ctx, asr.TranscribeRequest{
-		LectureID: lec.ID, CourseID: lec.CourseID, AudioPath: chunk.FilePath,
-		MimeType: mime, StartMS: chunk.StartMS, EndMS: chunk.EndMS,
-		Keyterms: keyterms, CloudAPIKey: cloudKey,
-	})
-
-	if res.Mode == "offline_queued" {
-		_ = s.deps.Repo.UpdateAudioChunkStatus(ctx, chunk.ID, "pending_offline")
-		s.deps.Hub.UpdateSession(func(st *LiveSessionState) {
-			st.ASRMode = res.Mode
-			st.ElapsedMS = max(st.ElapsedMS, chunk.EndMS)
-			st.PendingOffline++
-			st.Notice = res.FallbackNotice
-		})
-		return res, []repo.TranscriptSegment{}
-	}
-
-	_ = s.deps.Repo.UpdateAudioChunkStatus(ctx, chunk.ID, "done")
-	prevSegs, _ := s.deps.Repo.ListRecentSegments(ctx, lec.ID, 3)
-	toInsert := make([]repo.TranscriptSegment, 0, len(res.Utterances))
-	for _, u := range res.Utterances {
-		toInsert = append(toInsert, repo.TranscriptSegment{
-			ChunkID: chunk.ID, StartMS: u.StartMS, EndMS: u.EndMS, RawText: u.Text,
-		})
-	}
-	inserted, err := s.deps.Repo.InsertTranscriptSegments(ctx, lec.ID, toInsert)
-	if err != nil {
-		return res, []repo.TranscriptSegment{}
-	}
-	for _, seg := range inserted {
-		s.deps.Hub.Publish("segment", seg)
-	}
-	if translate && len(inserted) > 0 {
-		s.translateAndBroadcast(ctx, lec, glossary, prevSegs, inserted)
 	}
 	s.deps.Hub.UpdateSession(func(st *LiveSessionState) {
-		st.ASRMode = res.Mode
-		st.ElapsedMS = max(st.ElapsedMS, chunk.EndMS)
-		st.Notice = res.FallbackNotice
+		if st.LectureID == lec.ID {
+			st.ElapsedMS = max(st.ElapsedMS, chunk.EndMS)
+			st.NextSeqIndex = max(st.NextSeqIndex, chunk.SeqIndex+1)
+		}
 	})
-	return res, inserted
+	if chunk.ASRStatus == "saved" {
+		notifyAudioWorker(s.audioAvailable)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"chunk": chunk, "asr_mode": audioAcknowledgementMode(chunk), "segments": []repo.TranscriptSegment{},
+	})
 }
+
+func audioAcknowledgementMode(chunk repo.AudioChunk) string {
+	switch chunk.ASRStatus {
+	case "pending_offline":
+		return "offline_queued"
+	case "done":
+		return "done"
+	default:
+		return "queued"
+	}
+}
+
+var errWriteAudio = errors.New("write local audio")
+
+func writeAudioStorageError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, repo.ErrAudioChunkConflict):
+		writeError(w, http.StatusConflict, "audio_chunk_conflict", "该录音分片序号已有不同内容。")
+	case errors.Is(err, errRecordingPending):
+		writeError(w, http.StatusConflict, "recording_pending", "请等待录音分片完成落盘后再导入音频。")
+	case errors.Is(err, errWriteAudio):
+		writeError(w, http.StatusInternalServerError, "media_write_failed", "本地音频保险箱写入失败。")
+	default:
+		writeRepoError(w, err)
+	}
+}
+
+var errRecordingPending = errors.New("staged recording chunks have not been acknowledged")
 
 func (s *Server) translateAndBroadcast(ctx context.Context, lec repo.Lecture, glossary []repo.GlossaryTerm, prevSegs []repo.TranscriptSegment, segments []repo.TranscriptSegment) {
 	dsKey, ok := s.resolveChatKey()
@@ -270,11 +299,11 @@ func writeAtomicAudioFile(dir, fileName string, data []byte) (string, string, er
 		return "", "", err
 	}
 	target := filepath.Join(dir, fileName)
-	tmp := target + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(dir, ".media-*.tmp")
 	if err != nil {
 		return "", "", err
 	}
+	tmp := f.Name()
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
@@ -289,7 +318,7 @@ func writeAtomicAudioFile(dir, fileName string, data []byte) (string, string, er
 		_ = os.Remove(tmp)
 		return "", "", err
 	}
-	if err := os.Rename(tmp, target); err != nil {
+	if err := fsatomic.Move(tmp, target, true); err != nil {
 		_ = os.Remove(tmp)
 		return "", "", err
 	}

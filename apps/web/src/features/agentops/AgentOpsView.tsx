@@ -1,25 +1,41 @@
-import { useCallback, useEffect, useState } from 'react';
+import { BookmarkPlus, Download } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  createGoldenCase,
+  downloadOtelJson,
+  fetchTraceDetailV3,
+  type AgentRunV3,
+  type TraceCallRecord,
+} from '../../services/phase3Api';
 import {
   compareEvalRuns,
-  fetchAgentTraceDetail,
   listAgentTraces,
   listEvalRuns,
   listSkills,
   triggerEvalRun,
-  type AgentRun,
   type AgentSpan,
   type EvalComparison,
   type EvalRun,
   type SkillProfile,
 } from '../../shared/agentApi';
 import type { CoreEndpoint } from '../../shared/desktop';
+import { Badge, Button } from '../../ui/primitives';
+import { AccentEvolutionPanel } from './AccentEvolutionPanel';
+import { GoldenEvalPanel } from './GoldenEvalPanel';
 import { RSIPanel } from './RSIPanel';
 
+function evalScore(run: EvalRun) {
+  return run.overall_score == null
+    ? `未出总分（${run.scored_cases ?? 0}/${run.cases.length} 项已评分）`
+    : `${run.overall_score.toFixed(1)}%`;
+}
+
 export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
-  const [traces, setTraces] = useState<AgentRun[]>([]);
+  const [traces, setTraces] = useState<AgentRunV3[]>([]);
   const [agentFilter, setAgentFilter] = useState('');
-  const [selectedRun, setSelectedRun] = useState<AgentRun | null>(null);
+  const [selectedRun, setSelectedRun] = useState<AgentRunV3 | null>(null);
   const [spans, setSpans] = useState<AgentSpan[]>([]);
+  const [traceCalls, setTraceCalls] = useState<TraceCallRecord[]>([]);
 
   const [evalRuns, setEvalRuns] = useState<EvalRun[]>([]);
   const [skills, setSkills] = useState<SkillProfile[]>([]);
@@ -32,34 +48,91 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
 
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [traceError, setTraceError] = useState<string | null>(null);
+  const loadRequest = useRef(0);
+  const traceRequest = useRef(0);
+  const baseRun = evalRuns.find(run => run.id === compareA);
+  const compatibleRuns = evalRuns.filter(run => run.id !== compareA && run.suite_name === baseRun?.suite_name &&
+    run.overall_score != null && baseRun?.overall_score != null);
+  const actualCompareB = compatibleRuns.some(run => run.id === compareB) ? compareB : compatibleRuns[0]?.id ?? '';
 
   const loadAll = useCallback(async () => {
-    const [trList, evList, sks] = await Promise.all([
-      listAgentTraces(endpoint, agentFilter).catch(() => []),
-      listEvalRuns(endpoint).catch(() => []),
-      listSkills(endpoint).catch(() => []),
-    ]);
-    setTraces(trList);
-    setEvalRuns(evList);
-    setSkills(sks);
-    if (evList[0]) {
-      setActiveEval(prev => prev ?? evList[0]);
-      setCompareA(prev => prev || evList[Math.min(1, evList.length - 1)]?.id || '');
-      setCompareB(prev => prev || evList[0].id);
+    const request = ++loadRequest.current;
+    try {
+      const [trList, evList, sks] = await Promise.all([
+        listAgentTraces(endpoint, agentFilter), listEvalRuns(endpoint), listSkills(endpoint),
+      ]);
+      if (request !== loadRequest.current) return;
+      setTraces(trList);
+      setEvalRuns(evList);
+      setSkills(sks);
+      setEvalSkill(prev => sks.some(skill => skill.id === prev) ? prev : sks[0]?.id ?? '');
+      if (evList[0]) {
+        setActiveEval(prev => prev ?? evList[0]);
+        setCompareA(prev => evList.some(run => run.id === prev) ? prev : evList[Math.min(1, evList.length - 1)].id);
+      }
+      setLoadError(null);
+    } catch (err) {
+      if (request === loadRequest.current) setLoadError(err instanceof Error ? err.message : '读取 AgentOps 记录失败');
     }
   }, [endpoint, agentFilter]);
 
   useEffect(() => {
     void loadAll();
+    return () => { loadRequest.current++; };
   }, [loadAll]);
 
+  useEffect(() => {
+    setSelectedRun(null);
+    setSpans([]);
+    setTraceCalls([]);
+    setTraceError(null);
+    return () => { traceRequest.current++; };
+  }, [endpoint, agentFilter]);
+
   async function handleSelectTrace(runId: string) {
-    const detail = await fetchAgentTraceDetail(endpoint, runId);
-    setSelectedRun(detail.run);
-    setSpans(detail.spans);
+    const request = ++traceRequest.current;
+    setTraceError(null);
+    setSelectedRun(null);
+    setSpans([]);
+    setTraceCalls([]);
+    try {
+      const detail = await fetchTraceDetailV3(endpoint, runId);
+      if (request !== traceRequest.current) return;
+      setSelectedRun(detail.run);
+      setSpans(detail.spans);
+      setTraceCalls(detail.calls ?? []);
+    } catch (err) {
+      if (request === traceRequest.current) setTraceError(err instanceof Error ? err.message : '读取轨迹详情失败');
+    }
   }
 
-  async function handleRunEval(mode: 'offline' | 'live_judge') {
+  async function handleExportTraceOtel(runId: string) {
+    try {
+      const json = await downloadOtelJson(endpoint, 'trace', runId);
+      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `lecture-lens-trace-${runId.slice(0, 8)}-otel.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setTraceError(err instanceof Error ? err.message : '导出 OTel JSON 失败');
+    }
+  }
+
+  async function handlePromoteTraceToGolden(runId: string) {
+    try {
+      await createGoldenCase(endpoint, { trace_run_id: runId });
+      setNotice(`已将轨迹 ${runId.slice(0, 8)} 沉淀至黄金评测集。`);
+    } catch (err) {
+      setTraceError(err instanceof Error ? err.message : '转存黄金用例失败');
+    }
+  }
+
+  async function handleRunEval(mode: 'offline' | 'workflow' | 'live_judge') {
     setBusy(true);
     setNotice(null);
     try {
@@ -69,7 +142,7 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
         skill_id: evalSkill,
       });
       setActiveEval(run);
-      setNotice(`评测完成（${run.label}）：综合得分 ${run.overall_score.toFixed(1)}%，费用 $${run.total_cost.toFixed(5)}`);
+      setNotice(`评测完成（${run.label}）。${run.overall_score == null ? '部分项目未评分' : `综合得分 ${run.overall_score.toFixed(1)}%`}${mode === 'live_judge' ? `，USD 计费估算 $${run.total_cost.toFixed(5)}` : ''}。`);
       await loadAll();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '运行评测失败');
@@ -79,10 +152,10 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
   }
 
   async function handleCompare() {
-    if (!compareA || !compareB) return;
+    if (!compareA || !actualCompareB) return;
     setBusy(true);
     try {
-      const cmp = await compareEvalRuns(endpoint, compareA, compareB);
+      const cmp = await compareEvalRuns(endpoint, compareA, actualCompareB);
       setComparison(cmp);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '对比评测失败');
@@ -94,16 +167,20 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
   return (
     <div className="workspace-stack">
       {notice ? <p role="status" className="banner info">{notice}</p> : null}
+      {loadError ? <p role="alert" className="banner">{loadError} <button type="button" onClick={() => void loadAll()}>重试</button></p> : null}
 
-      <section className="card" aria-label="双层自动化评测台">
+      <section className="card" aria-label="自动化评测台">
         <div className="section-head">
-          <h2>双层自动化评测台（Eval Harness）</h2>
+          <h2>自动化评测（Eval Harness）</h2>
           <div className="btn-row">
-            <button type="button" className="btn primary small" disabled={busy} onClick={() => void handleRunEval('offline')}>
+            <button type="button" className="btn primary small" disabled={busy || !evalSkill} onClick={() => void handleRunEval('offline')}>
               运行离线 0-Token 基准（8 项）
             </button>
-            <button type="button" className="btn secondary small" disabled={busy} onClick={() => void handleRunEval('live_judge')}>
-              运行在线 DeepSeek Judge
+            <button type="button" className="btn secondary small" disabled={busy || !evalSkill} onClick={() => void handleRunEval('workflow')}>
+              运行本地业务评测（4 项）
+            </button>
+            <button type="button" className="btn secondary small" disabled={busy || !evalSkill} onClick={() => void handleRunEval('live_judge')}>
+              运行在线业务评测与 Judge
             </button>
           </div>
         </div>
@@ -119,14 +196,25 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
         {activeEval ? (
           <div className="stack-sm">
             <p>
-              <strong>{activeEval.label}</strong> · Skill: <code>{activeEval.skill_id}</code> · 模式: <code>{activeEval.mode}</code> · 综合得分:{' '}
-              <strong>{activeEval.overall_score.toFixed(1)}%</strong>
+              <strong>{activeEval.label}</strong> · Skill <code>{activeEval.skill_id}</code>
+              {activeEval.provenance?.skill_version && <> v{activeEval.provenance.skill_version}</>}
+              {activeEval.provenance?.skill_revision && <> · <code>{activeEval.provenance.skill_revision.slice(0, 12)}</code></>}
+              {' '}· 模式 <code>{activeEval.mode}</code> · <strong>{evalScore(activeEval)}</strong>
             </p>
+            {activeEval.provenance?.models?.length ? (
+              <ul className="item-list" aria-label="实测模型">
+                {activeEval.provenance.models.map(m => (
+                  <li key={JSON.stringify([m.feature, m.provider, m.model])}>
+                    <code>{m.feature}</code> · {m.provider}/{m.model} · {m.requests} 次
+                  </li>
+                ))}
+              </ul>
+            ) : null}
             <ul className="item-list">
               {activeEval.cases.map(c => (
                 <li key={c.id} className="list-item">
                   <span>
-                    {c.passed ? '✅' : '❌'} <strong>{c.name}</strong> ({(c.score * 100).toFixed(0)}%)
+                    <strong>{c.name}</strong> · {c.skipped ? '未评分' : `${c.passed ? '通过' : '未通过'} (${(c.score * 100).toFixed(0)}%)`}
                   </span>
                   <span className="hint">{c.detail} · {c.duration_ms}ms</span>
                 </li>
@@ -134,24 +222,25 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
             </ul>
           </div>
         ) : (
-          <p className="hint">点击「运行离线 0-Token 基准」立即评测中查英 RAG、引用核验、FSRS、Skill 隔离、Codex MCP 与 CodeAct 沙盒。</p>
+          <p className="hint">业务评测使用隔离样本运行精修、答疑、辅导和批改。在线模式会发送这些样本并使用模型评分。</p>
         )}
 
         {evalRuns.length >= 2 ? (
           <div className="stack-sm">
             <h3>跨版本 / 跨 Skill 历史对比面板</h3>
             <div className="inline-form">
-              <select value={compareA} onChange={e => setCompareA(e.target.value)} aria-label="基准评测 Run A">
+              <select value={compareA} onChange={e => { setCompareA(e.target.value); setComparison(null); }} aria-label="基准评测 Run A">
                 {evalRuns.map(r => (
-                  <option key={r.id} value={r.id}>基准 A: {r.label} ({r.skill_id} · {r.overall_score.toFixed(1)}%)</option>
+                  <option key={r.id} value={r.id}>基准 A: {r.label} ({r.skill_id} · {evalScore(r)})</option>
                 ))}
               </select>
-              <select value={compareB} onChange={e => setCompareB(e.target.value)} aria-label="对照评测 Run B">
-                {evalRuns.map(r => (
-                  <option key={r.id} value={r.id}>对照 B: {r.label} ({r.skill_id} · {r.overall_score.toFixed(1)}%)</option>
+              <select value={actualCompareB} onChange={e => { setCompareB(e.target.value); setComparison(null); }} aria-label="对照评测 Run B">
+                {compatibleRuns.length === 0 ? <option value="">暂无同套评测记录</option> : null}
+                {compatibleRuns.map(r => (
+                  <option key={r.id} value={r.id}>对照 B: {r.label} ({r.skill_id} · {evalScore(r)})</option>
                 ))}
               </select>
-              <button type="button" className="btn secondary small" disabled={busy} onClick={() => void handleCompare()}>
+              <button type="button" className="btn secondary small" disabled={busy || !actualCompareB} onClick={() => void handleCompare()}>
                 生成差值对比
               </button>
             </div>
@@ -168,9 +257,21 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
                 <tbody>
                   <tr>
                     <td><strong>综合得分</strong></td>
-                    <td>{comparison.run_a.overall_score.toFixed(1)}%</td>
-                    <td>{comparison.run_b.overall_score.toFixed(1)}%</td>
+                    <td>{evalScore(comparison.run_a)}</td>
+                    <td>{evalScore(comparison.run_b)}</td>
                     <td>{comparison.overall_delta >= 0 ? '+' : ''}{comparison.overall_delta.toFixed(1)}%</td>
+                  </tr>
+                  <tr>
+                    <td>Skill 修订</td>
+                    <td>{comparison.run_a.provenance?.skill_revision?.slice(0, 12) ?? '未记录'}</td>
+                    <td>{comparison.run_b.provenance?.skill_revision?.slice(0, 12) ?? '未记录'}</td>
+                    <td />
+                  </tr>
+                  <tr>
+                    <td>模型</td>
+                    <td>{comparison.run_a.model}</td>
+                    <td>{comparison.run_b.model}</td>
+                    <td />
                   </tr>
                   {Object.entries(comparison.metric_deltas).map(([metric, delta]) => (
                     <tr key={metric}>
@@ -187,7 +288,11 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
         ) : null}
       </section>
 
-      <RSIPanel endpoint={endpoint} skills={skills} />
+      <GoldenEvalPanel endpoint={endpoint} skillId={evalSkill} onEvalCompleted={() => void loadAll()} />
+
+      <AccentEvolutionPanel endpoint={endpoint} />
+
+      <RSIPanel endpoint={endpoint} skills={skills} onEvalSaved={() => void loadAll()} />
 
       <section className="split-two" aria-label="Agent 轨迹追踪器">
         <article className="card">
@@ -202,6 +307,7 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
               <option value="mcp_server">mcp_server (Codex)</option>
               <option value="canvas_sync">canvas_sync</option>
               <option value="eval_judge">eval_judge</option>
+              <option value="rsi_evolve">rsi_evolve</option>
             </select>
           </div>
           <ul className="item-list">
@@ -219,12 +325,67 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
 
         <article className="card">
           <h2>Span 瀑布流调用树</h2>
+          {traceError ? <p role="alert" className="banner">{traceError}</p> : null}
           {selectedRun ? (
             <div className="stack-sm">
-              <p className="hint">
-                Run <code>{selectedRun.id.slice(0, 8)}</code> · Skill: <code>{selectedRun.skill_id || '-'}</code> · Tokens:{' '}
-                {selectedRun.total_tokens} (Cache Hit: {selectedRun.cache_hit_tokens}) · 费用: ${selectedRun.estimated_cost.toFixed(5)}
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="hint m-0">
+                  Run <code>{selectedRun.id.slice(0, 8)}</code> · Skill: <code>{selectedRun.skill_id || '-'}</code> · Tokens:{' '}
+                  {selectedRun.total_tokens} (Cache Hit: {selectedRun.cache_hit_tokens}
+                  {selectedRun.cache_hit_ratio !== undefined ? ` / ${Math.round(selectedRun.cache_hit_ratio * 100)}%` : ''}) · 费用: ${selectedRun.estimated_cost.toFixed(5)}
+                </p>
+                <div className="flex items-center gap-1.5">
+                  <Button size="xs" variant="secondary" onClick={() => void handlePromoteTraceToGolden(selectedRun.id)}>
+                    <BookmarkPlus className="w-3.5 h-3.5" /> 加为黄金用例
+                  </Button>
+                  <Button size="xs" variant="secondary" onClick={() => void handleExportTraceOtel(selectedRun.id)}>
+                    <Download className="w-3.5 h-3.5" /> 导出 OTel
+                  </Button>
+                </div>
+              </div>
+
+              {traceCalls.length > 0 ? (
+                <div className="p-3 rounded-xl bg-[var(--ll-surface-subtle)] border border-[var(--ll-border)] space-y-2" aria-label="Context Engineering 预算分析">
+                  <p className="m-0 text-[12px] font-semibold">Context Engineering 槽位预算与 Prefix Cache</p>
+                  {traceCalls.map((call, idx) => {
+                    const shares = call.context_budget?.slot_shares ?? {};
+                    const slotColors: Record<string, string> = {
+                      system: 'bg-blue-500',
+                      memory: 'bg-violet-500',
+                      evidence: 'bg-emerald-500',
+                      history: 'bg-amber-500',
+                      output: 'bg-slate-400',
+                    };
+                    return (
+                      <div key={idx} className="space-y-1 text-[11.5px]">
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <span className="font-medium ll-mono">{call.feature} · {call.provider_route?.provider}/{call.provider_route?.model}</span>
+                          <div className="flex items-center gap-1.5">
+                            <Badge tone="success">Cache {Math.round((call.cache_hit_ratio ?? 0) * 100)}%</Badge>
+                            {call.context_budget?.clipped_fragments ? (
+                              <Badge tone="warn">裁剪 {call.context_budget.clipped_fragments} 段</Badge>
+                            ) : null}
+                            <span className="ll-mono text-[var(--ll-muted)]">{call.prompt_tokens} / {call.context_budget?.max_context_tokens ?? '-'}</span>
+                          </div>
+                        </div>
+                        {Object.keys(shares).length > 0 ? (
+                          <div className="h-2 w-full rounded-full bg-[var(--ll-border)] overflow-hidden flex">
+                            {Object.entries(shares).map(([slot, ratio]) => (
+                              <div
+                                key={slot}
+                                title={`${slot}: ${Math.round(ratio * 100)}%`}
+                                className={slotColors[slot] ?? 'bg-sky-400'}
+                                style={{ width: `${Math.max(1, Math.min(100, ratio * 100))}%` }}
+                              />
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+
               <ol className="span-list">
                 {spans.map(sp => (
                   <li key={sp.id} className="span-card">

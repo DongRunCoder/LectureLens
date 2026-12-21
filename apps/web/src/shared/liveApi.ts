@@ -22,8 +22,10 @@ export interface TranscriptSegment {
   raw_text: string;
   repaired_text?: string;
   zh_translation: string;
+  repair_zh_translation?: string;
   slide_page_id?: string;
   repair_confidence: number;
+  repair_revision?: number;
   is_user_verified: boolean;
   created_at: string;
 }
@@ -36,8 +38,25 @@ export interface LiveSessionState {
   asr_mode?: string;
   elapsed_ms: number;
   pending_offline: number;
+  next_seq_index?: number;
+  bailian_asr_configured?: boolean;
   notice?: string;
   updated_at: string;
+}
+
+export interface LiveASRDraft {
+  lecture_id: string;
+  sentence_id: string;
+  text: string;
+  final: boolean;
+  start_ms: number;
+  end_ms: number;
+  cleared?: boolean;
+}
+
+export function durableASRDraft(draft: LiveASRDraft, segment: TranscriptSegment): boolean {
+  return draft.lecture_id === segment.lecture_id && (draft.sentence_id === segment.id ||
+    (segment.start_ms <= draft.start_ms && segment.end_ms > draft.start_ms && segment.end_ms >= draft.end_ms));
 }
 
 export interface GlossaryTerm {
@@ -46,6 +65,7 @@ export interface GlossaryTerm {
   term_en: string;
   term_zh: string;
   explanation: string;
+  phonetic_hint?: string;
   frequency: number;
 }
 
@@ -67,12 +87,13 @@ async function liveJson<T>(ep: CoreEndpoint, path: string, init: RequestInit = {
 }
 
 export const startLiveLecture = (ep: CoreEndpoint, lectureId: string) =>
-  liveJson<LiveSessionState>(ep, `/api/v1/lectures/${lectureId}/live/start`, { method: 'POST' });
+  liveJson<LiveSessionState>(ep, `/api/v1/lectures/${lectureId}/live/start`, { method: 'POST', signal: AbortSignal.timeout(5000) });
 
 export const stopLiveLecture = (ep: CoreEndpoint, lectureId: string, durationMs: number) =>
   liveJson<LiveSessionState>(ep, `/api/v1/lectures/${lectureId}/live/stop`, {
     method: 'POST',
     body: JSON.stringify({ duration_ms: durationMs }),
+    signal: AbortSignal.timeout(5000),
   });
 
 export const uploadAudioChunk = (
@@ -91,7 +112,7 @@ export const uploadAudioChunk = (
     asr_mode: string;
     fallback_notice?: string;
     segments: TranscriptSegment[];
-  }>(ep, `/api/v1/lectures/${lectureId}/audio-chunks`, { method: 'POST', body: form });
+  }>(ep, `/api/v1/lectures/${lectureId}/audio-chunks`, { method: 'POST', body: form, signal: AbortSignal.timeout(6000) });
 };
 
 export const fetchLectureTranscripts = (ep: CoreEndpoint, lectureId: string) =>
@@ -126,15 +147,21 @@ export const importAudioFile = (ep: CoreEndpoint, lectureId: string, file: File,
   }>(ep, `/api/v1/lectures/${lectureId}/import-audio`, { method: 'POST', body: form });
 };
 
-export async function fetchAudioChunkBlobUrl(ep: CoreEndpoint, lectureId: string, chunkId: string): Promise<string> {
+export async function fetchAudioChunkBlob(ep: CoreEndpoint, lectureId: string, chunkId: string, signal: AbortSignal) {
   const res = await fetch(`${ep.baseUrl}/api/v1/lectures/${lectureId}/audio/${chunkId}`, {
     headers: { Authorization: `Bearer ${ep.token}` },
+    signal,
   });
   if (!res.ok) {
     throw new Error('本地音频分片无法播放或已被清理。');
   }
-  const blob = await res.blob();
-  return URL.createObjectURL(blob);
+  const position = res.headers.get('X-Audio-Start-Ms');
+  const startMs = Number(position);
+  if (!position || !/^\d+$/.test(position) || !Number.isSafeInteger(startMs)) {
+    await res.body?.cancel();
+    throw new Error('原声时间轴缺失，无法定位到这一句。');
+  }
+  return { blob: await res.blob(), startMs };
 }
 
 export const listGlossary = (ep: CoreEndpoint, courseId: string) =>
@@ -143,5 +170,5 @@ export const listGlossary = (ep: CoreEndpoint, courseId: string) =>
 export const upsertGlossary = (
   ep: CoreEndpoint,
   courseId: string,
-  body: { term_en: string; term_zh: string; explanation?: string },
+  body: { term_en: string; term_zh: string; explanation?: string; phonetic_hint?: string },
 ) => liveJson<GlossaryTerm>(ep, `/api/v1/courses/${courseId}/glossary`, { method: 'POST', body: JSON.stringify(body) });

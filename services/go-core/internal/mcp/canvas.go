@@ -6,9 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,6 +26,7 @@ type CanvasBridge struct {
 	rag           *rag.Engine
 	tracer        *trace.Tracer
 	httpClient    *http.Client
+	syncSlot      chan struct{}
 	AllowTestHTTP bool // strictly false in production; only enabled in unit tests with httptest.Server
 }
 
@@ -37,7 +36,8 @@ func NewCanvasBridge(store *db.Store, r *repo.Repository, ragEng *rag.Engine, tr
 		repo:       r,
 		rag:        ragEng,
 		tracer:     tr,
-		httpClient: &http.Client{Timeout: 20 * time.Second},
+		httpClient: newCanvasHTTPClient(),
+		syncSlot:   make(chan struct{}, 1),
 	}
 }
 
@@ -56,6 +56,7 @@ type CanvasSyncReport struct {
 	CoursesSynced   int      `json:"courses_synced"`
 	SlidesImported  int      `json:"slides_imported"`
 	AssignmentsSync int      `json:"assignments_synced"`
+	CoursesFailed   int      `json:"courses_failed,omitempty"`
 	GraphEdgesAdded int      `json:"graph_edges_added"`
 	CourseIDs       []string `json:"course_ids"`
 	Notes           []string `json:"notes"`
@@ -69,9 +70,9 @@ func (c *CanvasBridge) GetStatus(ctx context.Context, hasToken bool, configuredB
 		SELECT base_url, mode, last_sync_at, sync_summary_json
 		FROM canvas_connections WHERE id = 'default'`).Scan(&baseURL, &mode, &lastSync, &summaryJSON)
 	if err == nil {
-		st.Connected = lastSync != ""
+		st.Connected = lastSync != "" && (mode != "real" || hasToken && (configuredBaseURL == "" || configuredBaseURL == baseURL))
 		st.Mode = mode
-		if baseURL != "" {
+		if configuredBaseURL == "" && mode == "real" && hasToken {
 			st.BaseURL = baseURL
 		}
 		st.LastSyncAt = lastSync
@@ -86,31 +87,44 @@ func (c *CanvasBridge) GetStatus(ctx context.Context, hasToken bool, configuredB
 // ValidateCanvasURL enforces HTTPS-only and blocks SSRF targets (loopback/private/link-local IPs).
 func (c *CanvasBridge) ValidateCanvasURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", fmt.Errorf("Canvas 域名格式无效，请填写如 https://canvas.university.edu")
 	}
 	if !c.AllowTestHTTP {
 		if u.Scheme != "https" {
 			return "", fmt.Errorf("安全策略要求真实 Canvas 地址必须使用 HTTPS 协议")
 		}
-		host := strings.ToLower(u.Hostname())
-		if host == "localhost" || strings.HasSuffix(host, ".local") {
+		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
 			return "", fmt.Errorf("禁止将本地地址配置为 Canvas 远程域名")
 		}
-		if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+		if ip := net.ParseIP(host); ip != nil && !isPublicCanvasIP(ip) {
 			return "", fmt.Errorf("禁止访问内网或回环 IP 地址")
 		}
 	}
-	return strings.TrimRight(u.Scheme+"://"+u.Host, "/"), nil
+	return u.Scheme + "://" + strings.ToLower(u.Host), nil
 }
 
 func (c *CanvasBridge) Sync(ctx context.Context, mode, baseURL, token string) (CanvasSyncReport, error) {
-	if mode != "real" {
+	return c.SyncWithCredentialCheck(ctx, mode, baseURL, token, nil)
+}
+
+func (c *CanvasBridge) SyncWithCredentialCheck(ctx context.Context, mode, baseURL, token string, stillCurrent func() bool) (CanvasSyncReport, error) {
+	if mode == "" {
 		mode = "demo"
+	}
+	if mode != "demo" && mode != "real" {
+		return CanvasSyncReport{}, fmt.Errorf("Canvas 同步模式无效")
+	}
+	select {
+	case c.syncSlot <- struct{}{}:
+		defer func() { <-c.syncSlot }()
+	case <-ctx.Done():
+		return CanvasSyncReport{}, ctx.Err()
 	}
 	var ar *trace.ActiveRun
 	if c.tracer != nil {
-		ar = c.tracer.StartRun(ctx, "canvas_sync", "", "", fmt.Sprintf("canvas_sync mode=%s url=%s", mode, baseURL))
+		ar = c.tracer.StartRun(ctx, "canvas_sync", "", "", fmt.Sprintf("canvas_sync mode=%s", mode))
 	}
 
 	var rep CanvasSyncReport
@@ -118,7 +132,7 @@ func (c *CanvasBridge) Sync(ctx context.Context, mode, baseURL, token string) (C
 	if mode == "demo" {
 		rep, err = c.syncDemoSandbox(ctx, ar)
 	} else {
-		rep, err = c.syncRealCanvas(ctx, ar, baseURL, token)
+		rep, err = c.syncRealCanvas(ctx, ar, baseURL, token, stillCurrent)
 	}
 	if err != nil {
 		if ar != nil {
@@ -126,14 +140,11 @@ func (c *CanvasBridge) Sync(ctx context.Context, mode, baseURL, token string) (C
 		}
 		return CanvasSyncReport{}, err
 	}
-	if ar != nil {
-		ar.Finish(ctx, "ok", fmt.Sprintf("courses=%d assignments=%d slides=%d", rep.CoursesSynced, rep.AssignmentsSync, rep.SlidesImported))
-		rep.TraceRunID = ar.ID()
-	}
+	rep.TraceRunID = ar.ID()
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	summaryBytes, _ := json.Marshal(rep)
-	_ = c.store.WriteTx(ctx, func(tx *sql.Tx) error {
+	err = c.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO canvas_connections (id, base_url, mode, last_sync_at, sync_summary_json, updated_at)
 			VALUES ('default', ?, ?, ?, ?, ?)
@@ -146,6 +157,18 @@ func (c *CanvasBridge) Sync(ctx context.Context, mode, baseURL, token string) (C
 			rep.BaseURL, rep.Mode, now, string(summaryBytes), now)
 		return err
 	})
+	if err != nil {
+		ar.Finish(ctx, "error", "无法保存 Canvas 同步状态")
+		return CanvasSyncReport{}, fmt.Errorf("无法保存 Canvas 同步状态: %w", err)
+	}
+	status := "ok"
+	if rep.CoursesFailed > 0 {
+		status = "partial"
+		if rep.CoursesSynced == 0 {
+			status = "error"
+		}
+	}
+	ar.Finish(ctx, status, fmt.Sprintf("courses=%d failed=%d assignments=%d slides=%d", rep.CoursesSynced, rep.CoursesFailed, rep.AssignmentsSync, rep.SlidesImported))
 	return rep, nil
 }
 
@@ -277,131 +300,6 @@ func (c *CanvasBridge) syncDemoSandbox(ctx context.Context, ar *trace.ActiveRun)
 
 	sp.End(ctx, "ok", map[string]int{"courses": rep.CoursesSynced, "assignments": rep.AssignmentsSync}, 0)
 	return rep, nil
-}
-
-func (c *CanvasBridge) syncRealCanvas(ctx context.Context, ar *trace.ActiveRun, rawBaseURL, token string) (CanvasSyncReport, error) {
-	if strings.TrimSpace(token) == "" {
-		return CanvasSyncReport{}, errors.New("尚未配置 Canvas Personal Access Token，请先在设置中保存或切换「内置 Demo Canvas 沙盒」体验。")
-	}
-	baseURL, err := c.ValidateCanvasURL(rawBaseURL)
-	if err != nil {
-		return CanvasSyncReport{}, err
-	}
-
-	rep := CanvasSyncReport{Mode: "real", BaseURL: baseURL, CourseIDs: []string{}, Notes: []string{}}
-	sp := ar.StartSpan("tool", "canvas_rest_list_courses", "", map[string]string{"base_url": baseURL})
-	var remoteCourses []struct {
-		ID           any    `json:"id"`
-		CourseCode   string `json:"course_code"`
-		Name         string `json:"name"`
-		SyllabusBody string `json:"syllabus_body"`
-	}
-	if err := c.canvasGetJSON(ctx, baseURL+"/api/v1/courses?enrollment_state=active&include[]=syllabus_body&per_page=20", token, &remoteCourses); err != nil {
-		sp.End(ctx, "error", map[string]string{"error": err.Error()}, 0)
-		return CanvasSyncReport{}, err
-	}
-	sp.End(ctx, "ok", map[string]int{"remote_courses": len(remoteCourses)}, 0)
-
-	for _, rc := range remoteCourses {
-		name := strings.TrimSpace(rc.Name)
-		if name == "" {
-			continue
-		}
-		code := strings.TrimSpace(rc.CourseCode)
-		if code == "" {
-			code = fmt.Sprintf("CANVAS-%v", rc.ID)
-		}
-		cidStr := fmt.Sprintf("%v", rc.ID)
-		skillID := inferSkillForCourse(code + " " + name)
-		syllabus := stripHTML(rc.SyllabusBody)
-		if len([]rune(syllabus)) > 500 {
-			syllabus = string([]rune(syllabus)[:500]) + "…"
-		}
-		course, err := c.findOrCreateCanvasCourse(ctx, cidStr, code, name, "Canvas", skillID, syllabus)
-		if err != nil {
-			continue
-		}
-		rep.CoursesSynced++
-		rep.CourseIDs = append(rep.CourseIDs, course.ID)
-
-		// Read-only fetch of assignments (DDLs & point weights -> exam_items).
-		var assignments []struct {
-			ID             any     `json:"id"`
-			Name           string  `json:"name"`
-			DueAt          string  `json:"due_at"`
-			PointsPossible float64 `json:"points_possible"`
-			Description    string  `json:"description"`
-		}
-		aSpan := ar.StartSpan("tool", "canvas_rest_assignments", "", map[string]string{"canvas_course_id": cidStr})
-		if err := c.canvasGetJSON(ctx, fmt.Sprintf("%s/api/v1/courses/%s/assignments?per_page=30", baseURL, url.PathEscape(cidStr)), token, &assignments); err == nil && len(assignments) > 0 {
-			sha := shaHex("canvas-assignments:" + cidStr)
-			doc, found, _ := c.repo.FindDocumentBySHA256(ctx, course.ID, "homework", sha)
-			if !found {
-				pages := make([]repo.DocumentPage, 0, len(assignments))
-				for i, a := range assignments {
-					desc := stripHTML(a.Description)
-					pages = append(pages, repo.DocumentPage{
-						PageNo:  i + 1,
-						RawText: fmt.Sprintf("%s (Due: %s, Points: %.0f)\n%s", a.Name, a.DueAt, a.PointsPossible, desc),
-					})
-				}
-				doc, _, _ = c.repo.CreateDocumentWithPages(ctx, repo.Document{
-					CourseID: course.ID, DocType: "homework", Title: code + " Canvas Assignments",
-					FilePath: baseURL + "/courses/" + cidStr + "/assignments", SHA256: sha, ParseStatus: "ready",
-				}, pages)
-			}
-			if doc.ID != "" {
-				items := make([]repo.ExamItem, 0, len(assignments))
-				for i, a := range assignments {
-					w := 1.5
-					if a.PointsPossible >= 50 {
-						w = 3.0
-					}
-					ref := fmt.Sprintf("[Canvas · %s]", a.Name)
-					if a.DueAt != "" {
-						ref = fmt.Sprintf("[Canvas · %s · Due %s]", a.Name, a.DueAt[:min(10, len(a.DueAt))])
-					}
-					items = append(items, repo.ExamItem{
-						QuestionNo:    fmt.Sprintf("A%d", i+1),
-						TopicTags:     []string{a.Name},
-						QuestionType:  "canvas_assignment",
-						WeightScore:   w,
-						ExtractedStem: a.Name + " — " + firstLineHTML(a.Description, 220),
-						SourceRef:     ref,
-					})
-				}
-				if saved, err := c.repo.ReplaceDocumentExamItems(ctx, course.ID, doc.ID, items); err == nil {
-					rep.AssignmentsSync += len(saved)
-				}
-			}
-			aSpan.End(ctx, "ok", map[string]int{"assignments": len(assignments)}, 0)
-		} else {
-			aSpan.End(ctx, "skipped", map[string]string{"note": "no_assignments_or_restricted"}, 0)
-		}
-	}
-	rep.Notes = append(rep.Notes, fmt.Sprintf("已完成 Canvas 只读同步：%d 门课程，%d 项作业/DDL。", rep.CoursesSynced, rep.AssignmentsSync))
-	return rep, nil
-}
-
-func (c *CanvasBridge) canvasGetJSON(ctx context.Context, endpoint, token string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("无法连接 Canvas 服务器：%w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("Canvas Token 无效或缺少只读权限（HTTP %d）", resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("Canvas 接口返回 HTTP %d", resp.StatusCode)
-	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(out)
 }
 
 func (c *CanvasBridge) findOrCreateCanvasCourse(ctx context.Context, canvasID, code, title, term, skillID, syllabus string) (repo.Course, error) {

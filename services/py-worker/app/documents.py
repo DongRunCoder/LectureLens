@@ -264,19 +264,44 @@ def parse_document(
     vision_model: str = "",
     deepseek_api_key: str = "",
     siliconflow_api_key: str = "",
+    *,
+    text_only: bool = False,
+    page_numbers: list[int] | None = None,
+    page_start: int | None = None,
+    page_limit: int = 16,
 ) -> dict[str, Any]:
     path = Path(file_path)
     kind = detect_doc_kind(path)
     vision = enhancer or VisionEnhancer()
+    if page_start is not None and (page_numbers is not None or not text_only):
+        raise DocumentValidationError("invalid_page_selection", "仅本地基础解析支持按范围读取。")
     if kind == "pdf":
         return _parse_pdf(
             path, vision, vision_api_key, vision_base_url, vision_model,
             deepseek_api_key=deepseek_api_key, siliconflow_api_key=siliconflow_api_key,
+            text_only=text_only, page_numbers=page_numbers,
+            page_start=page_start, page_limit=page_limit,
         )
     return _parse_pptx(
         path, vision, vision_api_key, vision_base_url, vision_model,
         deepseek_api_key=deepseek_api_key, siliconflow_api_key=siliconflow_api_key,
+        text_only=text_only, page_numbers=page_numbers,
+        page_start=page_start, page_limit=page_limit,
     )
+
+
+def _selected_pages(total: int, page_numbers: list[int] | None, page_start: int | None, page_limit: int) -> list[int]:
+    if page_start is not None:
+        if page_start < 1 or page_start > total:
+            raise DocumentValidationError("invalid_page_number", "请求的页码超出文档范围。")
+        return list(range(page_start, min(total + 1, page_start + page_limit)))
+    if page_numbers is None:
+        return list(range(1, total + 1))
+    if not page_numbers or any(number < 1 or number > total for number in page_numbers):
+        raise DocumentValidationError("invalid_page_number", "请求的页码超出文档范围。")
+    if len(set(page_numbers)) != len(page_numbers):
+        raise DocumentValidationError("duplicate_page_number", "OCR 批次包含重复页码。")
+    return sorted(page_numbers)
 
 
 def _call_enhancer(
@@ -311,6 +336,11 @@ def _parse_pdf(
     vision_model: str,
     deepseek_api_key: str = "",
     siliconflow_api_key: str = "",
+    *,
+    text_only: bool = False,
+    page_numbers: list[int] | None = None,
+    page_start: int | None = None,
+    page_limit: int = 16,
 ) -> dict[str, Any]:
     import pymupdf  # type: ignore[import-not-found]
 
@@ -321,19 +351,20 @@ def _parse_pdf(
         if len(doc) > MAX_PAGES:
             raise DocumentValidationError("page_limit_exceeded", f"文档页数超过 {MAX_PAGES} 页上限，请拆分后上传。")
 
-        raw_texts = [(page.get_text("text") or "").strip() for page in doc]
-        boilerplate = _detect_boilerplate_lines(raw_texts)
+        selected = _selected_pages(len(doc), page_numbers, page_start, page_limit)
+        raw_texts = [(doc[index - 1].get_text("text") or "").strip() for index in selected]
+        boilerplate = _detect_boilerplate_lines(raw_texts) if page_numbers is None else set()
 
         pages: list[dict[str, Any]] = []
         usage_events: list[dict[str, Any]] = []
-        vision_budget = MAX_VISION_PAGES_PER_DOC
+        vision_budget = 0 if text_only else min(len(selected), MAX_VISION_PAGES_PER_DOC)
 
         # Render pages needing vision OCR on the main thread (PyMuPDF Page objects are not thread-safe),
         # then invoke cloud Vision/OCR endpoints concurrently with bounded parallelism for ~4x speedup.
         page_entries: list[tuple[int, str, bool]] = []
         vision_jobs: list[tuple[int, bytes]] = []
-        for idx, page in enumerate(doc, start=1):
-            raw_text = raw_texts[idx - 1]
+        for idx, raw_text in zip(selected, raw_texts, strict=True):
+            page = doc[idx - 1]
             images = page.get_images(full=False)
             needs_vision = (len(raw_text) < 60 and len(images) > 0) or (len(raw_text) < 25) or _looks_like_math_corruption(raw_text)
             page_entries.append((idx, raw_text, needs_vision))
@@ -377,7 +408,7 @@ def _parse_pdf(
 
         for idx, raw_text, needs_vision in page_entries:
             enhanced = ""
-            vision_status = "none"
+            vision_status = "pending" if needs_vision else "none"
             if idx in vision_results:
                 enhanced, vision_status, usage = vision_results[idx]
                 if usage:
@@ -387,13 +418,14 @@ def _parse_pdf(
             pages.append({
                 "page_no": idx,
                 "raw_text": raw_text,
+                "section_heading": raw_text.partition("\n")[0][:120],
                 "enhanced_markdown": enhanced,
                 "needs_vision": needs_vision,
                 "vision_status": vision_status,
                 "keywords": extract_keywords(combined, boilerplate=boilerplate),
             })
 
-        return {"doc_kind": "pdf", "page_count": len(pages), "pages": pages, "vision_usages": usage_events}
+        return {"doc_kind": "pdf", "page_count": len(doc), "pages": pages, "vision_usages": usage_events}
     finally:
         doc.close()
 
@@ -406,6 +438,11 @@ def _parse_pptx(
     vision_model: str,
     deepseek_api_key: str = "",
     siliconflow_api_key: str = "",
+    *,
+    text_only: bool = False,
+    page_numbers: list[int] | None = None,
+    page_start: int | None = None,
+    page_limit: int = 16,
 ) -> dict[str, Any]:
     from pptx import Presentation  # type: ignore[import-not-found]
     from pptx.enum.shapes import MSO_SHAPE_TYPE  # type: ignore[import-not-found]
@@ -419,27 +456,26 @@ def _parse_pptx(
 
     pages: list[dict[str, Any]] = []
     usage_events: list[dict[str, Any]] = []
-    vision_budget = MAX_VISION_PAGES_PER_DOC
+    selected = _selected_pages(len(slides), page_numbers, page_start, page_limit)
+    vision_budget = 0 if text_only else min(len(selected), MAX_VISION_PAGES_PER_DOC)
 
-    for idx, slide in enumerate(slides, start=1):
+    for idx in selected:
+        slide = slides[idx - 1]
         lines: list[str] = []
-        picture_blobs: list[tuple[bytes, str]] = []
+        pictures = []
         for shape in slide.shapes:
             if getattr(shape, "has_text_frame", False):
                 txt = (shape.text_frame.text or "").strip()
                 if txt:
                     lines.append(txt)
             if getattr(shape, "has_table", False):
-                for row in shape.table.rows:
-                    cells = [c.text.strip() for c in row.cells if c.text.strip()]
-                    if cells:
-                        lines.append(" | ".join(cells))
+                for index, row in enumerate(shape.table.rows):
+                    cells = [c.text.strip().replace("|", "\\|").replace("\n", "<br>") for c in row.cells]
+                    lines.append("| " + " | ".join(cells) + " |")
+                    if index == 0:
+                        lines.append("|" + "---|" * len(cells))
             if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
-                try:
-                    img = shape.image
-                    picture_blobs.append((bytes(img.blob), img.content_type or "image/png"))
-                except Exception:
-                    pass
+                pictures.append(shape)
 
         if getattr(slide, "has_notes_slide", False) and slide.notes_slide and slide.notes_slide.notes_text_frame:
             notes = (slide.notes_slide.notes_text_frame.text or "").strip()
@@ -447,29 +483,37 @@ def _parse_pptx(
                 lines.append(f"[Speaker Notes] {notes}")
 
         raw_text = "\n".join(lines).strip()
-        needs_vision = len(picture_blobs) > 0 and len(raw_text) < 50
+        needs_vision = bool(pictures) and len(raw_text) < 50
         enhanced = ""
-        vision_status = "none"
+        vision_status = "pending" if needs_vision else "none"
 
-        if needs_vision and vision_budget > 0 and picture_blobs:
-            vision_budget -= 1
-            blob, mime = picture_blobs[0]
-            enhanced, vision_status, usage = _call_enhancer(
-                vision=vision,
-                image_bytes=blob,
-                mime_type=mime,
-                vision_api_key=vision_api_key,
-                vision_base_url=vision_base_url,
-                vision_model=vision_model,
-                deepseek_api_key=deepseek_api_key,
-                siliconflow_api_key=siliconflow_api_key,
-            )
-            if usage:
-                usage_events.append(usage)
+        if needs_vision and vision_budget > 0:
+            vision_status = "text_only"
+            for shape in pictures:
+                try:
+                    img = shape.image
+                    blob, mime = bytes(img.blob), img.content_type or "image/png"
+                except Exception:
+                    continue
+                vision_budget -= 1
+                enhanced, vision_status, usage = _call_enhancer(
+                    vision=vision,
+                    image_bytes=blob,
+                    mime_type=mime,
+                    vision_api_key=vision_api_key,
+                    vision_base_url=vision_base_url,
+                    vision_model=vision_model,
+                    deepseek_api_key=deepseek_api_key,
+                    siliconflow_api_key=siliconflow_api_key,
+                )
+                if usage:
+                    usage_events.append(usage)
+                break
 
         combined = f"{raw_text}\n{enhanced}".strip()
         pages.append({
             "page_no": idx,
+            "slide_title": (slide.shapes.title.text if slide.shapes.title is not None else ""),
             "raw_text": raw_text,
             "enhanced_markdown": enhanced,
             "needs_vision": needs_vision,
@@ -477,4 +521,4 @@ def _parse_pptx(
             "keywords": extract_keywords(combined),
         })
 
-    return {"doc_kind": "pptx", "page_count": len(pages), "pages": pages, "vision_usages": usage_events}
+    return {"doc_kind": "pptx", "page_count": len(slides), "pages": pages, "vision_usages": usage_events}

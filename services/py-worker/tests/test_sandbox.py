@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -27,6 +29,16 @@ def test_sandbox_enforces_timeout() -> None:
     res = run_sandboxed_python("x = 0\nwhile True:\n    x += 1\n", timeout_sec=0.6)
     assert not res.passed
     assert res.error_code == "timeout"
+
+
+def test_sandbox_caps_legacy_timeout_and_kills_child() -> None:
+    with patch("app.sandbox.subprocess.Popen") as launch:
+        child = launch.return_value
+        child.communicate.side_effect = [subprocess.TimeoutExpired("python", 5), ("", "")]
+        result = run_sandboxed_python("print(1)", timeout_sec=8)
+        assert child.communicate.call_args_list[0].kwargs["timeout"] == 5.0
+        child.kill.assert_called_once_with()
+        assert result.error_code == "timeout"
 
 
 def test_sandbox_math_and_quantitative_verification() -> None:

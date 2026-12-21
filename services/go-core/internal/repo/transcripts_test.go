@@ -83,3 +83,57 @@ func TestAudioChunksTranscriptsAndRecovery(t *testing.T) {
 		t.Fatalf("list glossary: %v len=%d", err, len(terms))
 	}
 }
+
+func TestAudioCompletionCommitsSegmentsAndRetainsPartialTranslation(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(filepath.Join(t.TempDir(), "audio.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	r := New(store)
+	course, err := r.CreateCourse(ctx, "CS 10", "Algorithms", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lecture, err := r.CreateLecture(ctx, course.ID, "Sorting", "live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk, err := r.UpsertAudioChunk(ctx, AudioChunk{
+		LectureID: lecture.ID, SeqIndex: 0, StartMS: 0, EndMS: 5000,
+		FilePath: "chunk.wav", ASRStatus: "saved", TranslationPending: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := TranscriptSegment{ChunkID: chunk.ID, StartMS: 0, EndMS: 2000, RawText: "Stable sorting."}
+	second := TranscriptSegment{ChunkID: chunk.ID, StartMS: 2300, EndMS: 4500, RawText: "Merge runs."}
+	invalid := second
+	invalid.RawText = ""
+	if _, err := r.CompleteAudioChunk(ctx, chunk, []TranscriptSegment{first, invalid}); err == nil {
+		t.Fatal("invalid transcription unexpectedly committed")
+	}
+	stillSaved, _ := r.GetAudioChunk(ctx, lecture.ID, chunk.ID)
+	before, _ := r.ListChunkTranscriptSegments(ctx, chunk.ID)
+	if stillSaved.ASRStatus != "saved" || len(before) != 0 {
+		t.Fatalf("failed transaction partially committed: chunk=%+v segments=%+v", stillSaved, before)
+	}
+	inserted, err := r.CompleteAudioChunk(ctx, chunk, []TranscriptSegment{first, second})
+	if err != nil || len(inserted) != 2 {
+		t.Fatalf("completion failed: segments=%+v err=%v", inserted, err)
+	}
+	partial := map[string]string{inserted[0].ID: "稳定排序。"}
+	if applied, pending, err := r.CompleteAudioTranslation(ctx, chunk.ID, partial); err != nil || !pending || !applied[inserted[0].ID] {
+		t.Fatalf("first translation should leave the rest queued: applied=%+v pending=%t err=%v", applied, pending, err)
+	}
+	partial[inserted[0].ID] = "不应覆盖现有译文。"
+	partial[inserted[1].ID] = "合并顺序段。"
+	if applied, pending, err := r.CompleteAudioTranslation(ctx, chunk.ID, partial); err != nil || pending || len(applied) != 1 || !applied[inserted[1].ID] {
+		t.Fatalf("retry should only write the missing translation: applied=%+v pending=%t err=%v", applied, pending, err)
+	}
+	segments, err := r.ListChunkTranscriptSegments(ctx, chunk.ID)
+	if err != nil || len(segments) != 2 || segments[0].ZhTranslation != "稳定排序。" || segments[1].ZhTranslation != "合并顺序段。" {
+		t.Fatalf("translations after retry: segments=%+v err=%v", segments, err)
+	}
+}

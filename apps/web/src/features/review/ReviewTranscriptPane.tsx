@@ -1,17 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CoreEndpoint } from '../../shared/desktop';
-import { fetchAudioChunkBlobUrl } from '../../shared/liveApi';
+import { formatClock } from '../../shared/formatClock';
+import { playFromSentence, useSentenceReplay } from '../live/useSentenceReplay';
 import {
   revertSegmentRepair,
   verifySegmentRepair,
   type LectureReviewData,
   type RepairDiffItem,
 } from '../../shared/reviewApi';
-
-function formatClock(ms: number): string {
-  const sec = Math.max(0, Math.floor(ms / 1000));
-  return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
-}
 
 function parseDiffs(raw?: string): RepairDiffItem[] {
   if (!raw) return [];
@@ -37,42 +33,33 @@ export function ReviewTranscriptPane({
   onMutated: () => void;
 }) {
   const [showAll, setShowAll] = useState(false);
-  const [audioUrl, setAudioUrl] = useState('');
-  const [rate, setRate] = useState(1);
-  const [seekOffsetSec, setSeekOffsetSec] = useState(0);
-  const [playErr, setPlayErr] = useState<string | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
 
-  useEffect(() => {
-    return () => {
-      if (audioUrl) URL.revokeObjectURL(audioUrl);
-    };
-  }, [audioUrl]);
+  useEffect(() => setDecisionError(null), [lectureId, endpoint]);
+
+  async function handleDecision(action: typeof verifySegmentRepair | typeof revertSegmentRepair, segmentId: string, revision: number) {
+    setDecisionError(null);
+    try {
+      await action(endpoint, segmentId, revision);
+    } catch (err) {
+      setDecisionError(err instanceof Error ? err.message : '更新人工复核状态失败');
+    } finally {
+      onMutated();
+    }
+  }
+  const { source, error: playErr, playSentence } = useSentenceReplay(endpoint, lectureId);
+  const [rate, setRate] = useState(1);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
     if (audioRef.current) {
       audioRef.current.playbackRate = rate;
     }
-  }, [rate, audioUrl]);
+  }, [rate, source]);
 
   const visible = !showAll && selectedPageId
     ? segments.filter(s => s.slide_page_id === selectedPageId)
     : segments;
-
-  async function handleReplay(chunkId: string, segStartMs: number) {
-    setPlayErr(null);
-    try {
-      const nextUrl = await fetchAudioChunkBlobUrl(endpoint, lectureId, chunkId);
-      // Seek up to 5 seconds earlier inside the audio chunk for context replay.
-      setSeekOffsetSec(Math.max(0, (segStartMs % 5000) / 1000 - 5));
-      setAudioUrl(prev => {
-        if (prev) URL.revokeObjectURL(prev);
-        return nextUrl;
-      });
-    } catch (err) {
-      setPlayErr(err instanceof Error ? err.message : '原声加载失败（可能已被自动清理）');
-    }
-  }
 
   return (
     <section className="card pane" aria-label="Diff 精修转写与原声回听">
@@ -84,17 +71,13 @@ export function ReviewTranscriptPane({
         </label>
       </div>
 
-      {audioUrl ? (
+      {source ? (
         <div className="audio-player-bar" role="region" aria-label="精修原声回听播放器">
           <audio
             ref={audioRef}
-            src={audioUrl}
+            src={source.url}
             controls
-            autoPlay
-            onLoadedMetadata={e => {
-              e.currentTarget.currentTime = seekOffsetSec;
-              e.currentTarget.playbackRate = rate;
-            }}
+            onLoadedMetadata={e => playFromSentence(e.currentTarget, source.offset, rate)}
           />
           <div className="speed-group">
             {[0.75, 1, 1.25].map(v => (
@@ -111,12 +94,15 @@ export function ReviewTranscriptPane({
         </div>
       ) : null}
       {playErr ? <p role="alert" className="banner error">{playErr}</p> : null}
+      {decisionError ? <p role="alert" className="banner error">{decisionError}</p> : null}
 
       <div className="transcript-list">
         {visible.map(seg => {
           const diffs = parseDiffs(seg.repair_diff_json);
           const hasRepair = Boolean(seg.repaired_text && seg.repaired_text !== seg.raw_text);
           const needsReview = hasRepair && !seg.is_user_verified && seg.repair_confidence < 0.7;
+          const translation = seg.repair_zh_translation || seg.zh_translation;
+          const revision = seg.repair_revision ?? 0;
 
           return (
             <article key={seg.id} className={needsReview ? 'transcript-row review-warn' : 'transcript-row'}>
@@ -126,7 +112,7 @@ export function ReviewTranscriptPane({
                   <button
                     type="button"
                     className="btn secondary small"
-                    onClick={() => void handleReplay(seg.chunk_id!, seg.start_ms)}
+                    onClick={() => void playSentence(seg.chunk_id!, seg.start_ms)}
                   >
                     ▶ 听原声
                   </button>
@@ -138,7 +124,7 @@ export function ReviewTranscriptPane({
                 {hasRepair ? (
                   <p className="raw-origin">原始 ASR：{seg.raw_text}</p>
                 ) : null}
-                {seg.zh_translation ? <p className="seg-zh">{seg.zh_translation}</p> : null}
+                {translation ? <p className="seg-zh">{translation}</p> : null}
 
                 {diffs.length > 0 ? (
                   <div className="diff-chips">
@@ -159,7 +145,8 @@ export function ReviewTranscriptPane({
                     <button
                       type="button"
                       className="btn secondary small"
-                      onClick={() => void revertSegmentRepair(endpoint, seg.id).then(onMutated)}
+                      disabled={revision === 0}
+                      onClick={() => void handleDecision(revertSegmentRepair, seg.id, revision)}
                     >
                       还原原声词
                     </button>
@@ -167,7 +154,8 @@ export function ReviewTranscriptPane({
                       <button
                         type="button"
                         className="btn primary small"
-                        onClick={() => void verifySegmentRepair(endpoint, seg.id).then(onMutated)}
+                        disabled={revision === 0}
+                        onClick={() => void handleDecision(verifySegmentRepair, seg.id, revision)}
                       >
                         确认无误
                       </button>

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/db"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
@@ -18,6 +19,27 @@ import (
 type fakeWorker struct {
 	segments []Utterance
 	err      error
+}
+
+func TestLongASRUtterancePreservesTailAndFitsTranscriptRows(t *testing.T) {
+	raw := strings.Repeat("长音频内容", 1400) + "页尾术语"
+	router := NewHybridRouter("", &fakeWorker{segments: []Utterance{{StartMS: -100, EndMS: 60_000, Text: raw}}}, nil)
+	got := router.TranscribeChunk(context.Background(), TranscribeRequest{StartMS: 10_000, EndMS: 24_000})
+	if got.Mode != "local_whisper" || len(got.Utterances) < 2 {
+		t.Fatalf("long utterance was not split: mode=%q count=%d", got.Mode, len(got.Utterances))
+	}
+	var text strings.Builder
+	previousEnd := int64(10_000)
+	for _, part := range got.Utterances {
+		if utf8.RuneCountInString(part.Text) > 4000 || part.StartMS != previousEnd || part.EndMS < part.StartMS {
+			t.Fatalf("split is not safe for storage: start=%d end=%d runes=%d", part.StartMS, part.EndMS, utf8.RuneCountInString(part.Text))
+		}
+		text.WriteString(part.Text)
+		previousEnd = part.EndMS
+	}
+	if text.String() != raw || previousEnd != 24_000 {
+		t.Fatal("split lost text or extended the recording timeline")
+	}
 }
 
 func (f *fakeWorker) PostJSON(_ context.Context, _ string, _ any, out any) error {

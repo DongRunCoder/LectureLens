@@ -23,6 +23,9 @@ export interface PreclassPrepResult {
 
 export interface KnowledgeHit {
   kind: 'slide' | 'transcript';
+  source_id?: string;
+  document_id?: string;
+  doc_type?: string;
   citation: string;
   title: string;
   snippet: string;
@@ -70,8 +73,17 @@ export const listCourseDocuments = (ep: CoreEndpoint, courseId: string, docType 
     `/api/v1/courses/${courseId}/documents${docType ? `?doc_type=${encodeURIComponent(docType)}` : ''}`,
   ).then(r => r.documents);
 
-export const listLectureSnapshots = (ep: CoreEndpoint, lectureId: string) =>
-  studyReq<{ snapshots: SnapshotItem[] }>(ep, `/api/v1/lectures/${lectureId}/snapshots`).then(r => r.snapshots);
+export const listLectureSnapshots = (ep: CoreEndpoint, lectureId: string, signal?: AbortSignal) =>
+  studyReq<{ snapshots: SnapshotItem[] }>(ep, `/api/v1/lectures/${lectureId}/snapshots`, { signal }).then(r => r.snapshots ?? []);
+
+export async function fetchSnapshotImage(ep: CoreEndpoint, lectureId: string, snapshotId: string, signal: AbortSignal): Promise<Blob> {
+  const res = await fetch(`${ep.baseUrl}/api/v1/lectures/${lectureId}/snapshots/${snapshotId}/image`, {
+    headers: { Authorization: `Bearer ${ep.token}` },
+    signal,
+  });
+  if (!res.ok) throw new Error(res.status === 404 ? '板书原图文件已找不到。' : '加载板书原图失败。');
+  return res.blob();
+}
 
 export const uploadLectureSnapshot = (ep: CoreEndpoint, lectureId: string, blob: Blob, timestampMs: number, fileName = 'board.png') => {
   const form = new FormData();

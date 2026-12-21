@@ -12,6 +12,7 @@ import (
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/db"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/trace"
 )
 
 func TestDeepSeekBalanceCacheAndErrors(t *testing.T) {
@@ -83,7 +84,8 @@ func TestDeepSeekChatCompletionLogsUsageAndCacheHit(t *testing.T) {
 	defer srv.Close()
 
 	client := NewDeepSeekClient(srv.URL, r)
-	resp, err := client.ChatComplete(context.Background(), "sk-valid", ChatRequest{
+	run := trace.NewTracer(store).StartRun(context.Background(), "translator", "course-ml", "", "")
+	resp, err := client.ChatComplete(run.Context(context.Background()), "sk-valid", ChatRequest{
 		Model:      "deepseek-chat",
 		FeatureTag: "live_translate",
 		CourseID:   "course-ml",
@@ -96,6 +98,14 @@ func TestDeepSeekChatCompletionLogsUsageAndCacheHit(t *testing.T) {
 		t.Fatalf("unexpected response usage: %+v", resp)
 	}
 
+	detail, err := trace.NewTracer(store).GetRunDetail(context.Background(), run.ID())
+	if err != nil || len(detail.Calls) != 1 || detail.Calls[0].CacheHitRatio != 0.8 || detail.Calls[0].Budget.History == 0 || detail.Calls[0].ProviderRoute.Provider != "deepseek" {
+		t.Fatal(err, detail)
+	}
+	runs, err := trace.NewTracer(store).ListRuns(context.Background(), "course-ml", "", 10)
+	if err != nil || len(runs) != 1 || runs[0].CacheHitRatio != .8 || detail.Run.CacheHitRatio != .8 {
+		t.Fatal(err, runs)
+	}
 	summary, err := r.GetUsageSummary(context.Background(), "course-ml")
 	if err != nil || summary.Today.Requests != 1 || summary.Today.CacheHitTokens != 1600 {
 		t.Fatalf("usage was not recorded cleanly: %+v err=%v", summary, err)

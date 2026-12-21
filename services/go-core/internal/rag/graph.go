@@ -5,13 +5,16 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
 type ConceptNode struct {
@@ -44,6 +47,11 @@ type CourseGraph struct {
 	Edges    []ConceptEdge `json:"edges"`
 }
 
+var (
+	ErrGraphProvider       = errors.New("concept graph provider did not return a usable snapshot")
+	ErrGraphSourcesChanged = errors.New("course sources or concept graph changed during rebuild")
+)
+
 type PrerequisiteStep struct {
 	Depth        int      `json:"depth"`
 	Concept      string   `json:"concept"`
@@ -53,12 +61,43 @@ type PrerequisiteStep struct {
 	MasteryScore *float64 `json:"mastery_score,omitempty"`
 	MasteryState string   `json:"mastery_status,omitempty"`
 	WeakRoot     bool     `json:"weak_root"`
+	edgeID       string
+	fromNodeID   string
+	toNodeID     string
 }
 
 type PrerequisiteChain struct {
 	TargetTopic   string             `json:"target_topic"`
 	MatchedNode   string             `json:"matched_node,omitempty"`
 	Prerequisites []PrerequisiteStep `json:"prerequisites"`
+}
+
+// RequireCurrent checks the selected edges and their displayed concepts in the
+// same transaction that validates a reply. Removing a course document or lecture
+// clears the graph, including dependencies that were not retrieved as citations.
+func (p PrerequisiteChain) RequireCurrent(guard *repo.ResultGuard, courseID string) {
+	if len(p.Prerequisites) == 0 {
+		return
+	}
+	guard.Require(func(ctx context.Context, tx *sql.Tx) error {
+		for _, step := range p.Prerequisites {
+			var current bool
+			err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM concept_edges AS e JOIN concept_nodes AS n ON n.id = e.from_node_id
+					WHERE e.id = ? AND e.course_id = ? AND e.from_node_id = ? AND e.to_node_id = ?
+					AND e.relation = ? AND e.evidence = ? AND n.course_id = e.course_id
+					AND n.name = ? AND n.summary_zh = ?
+				)`, step.edgeID, courseID, step.fromNodeID, step.toNodeID, step.Relation, step.Evidence, step.Concept, step.SummaryZh).Scan(&current)
+			if err != nil {
+				return err
+			}
+			if !current {
+				return repo.ErrResultInputsChanged
+			}
+		}
+		return nil
+	})
 }
 
 var (
@@ -170,127 +209,310 @@ func (e *Engine) UpsertConceptEdge(ctx context.Context, courseID, fromName, toNa
 }
 
 func (e *Engine) BuildCourseConceptGraph(ctx context.Context, courseID, deepseekKey string) (CourseGraph, error) {
-	glossary, _ := e.repo.ListCourseGlossary(ctx, courseID)
-	docs, _ := e.repo.ListDocuments(ctx, courseID, "", "")
-	examItems, _ := e.repo.ListCourseExamItems(ctx, courseID)
+	return e.BuildCourseConceptGraphGuarded(ctx, courseID, deepseekKey, nil)
+}
+
+func (e *Engine) BuildCourseConceptGraphGuarded(ctx context.Context, courseID, deepseekKey string, guard func(func() error) error) (CourseGraph, error) {
+	tx, err := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return CourseGraph{}, err
+	}
+	snapshot, err := readGraphRebuildSnapshot(ctx, tx, courseID)
+	// Release the read snapshot before any network work.
+	_ = tx.Rollback()
+	if err != nil {
+		return CourseGraph{}, err
+	}
 
 	// Collect concise slide titles/snippets + glossary for AI or deterministic extraction.
 	snippets := make([]string, 0, 24)
-	orderedConcepts := make([]string, 0, 16)
-	seen := map[string]bool{}
-	for _, g := range glossary {
-		if isNoiseConcept(g.TermEn) {
-			continue
+	draft := CourseGraph{CourseID: courseID}
+	knownRefs := make(map[string]bool)
+	localConcepts := make(map[string]ConceptNode)
+	addConcept := func(name, summary, ref string) {
+		key := CanonicalizeConcept(name)
+		if _, exists := localConcepts[key]; exists || len(draft.Nodes) >= 24 || isNoiseConcept(name) {
+			return
 		}
-		if key := CanonicalizeConcept(g.TermEn); key != "" && !seen[key] {
-			seen[key] = true
-			orderedConcepts = append(orderedConcepts, g.TermEn)
-			_, _ = e.UpsertConceptNode(ctx, courseID, g.TermEn, strings.TrimSpace(g.TermZh+" "+g.Explanation), []string{"Glossary"})
+		node := ConceptNode{Name: strings.TrimSpace(name), CanonicalKey: key, SummaryZh: summary, SourceRefs: []string{}}
+		if strings.TrimSpace(ref) != "" {
+			knownRefs[ref] = true
+			node.SourceRefs = append(node.SourceRefs, ref)
 		}
+		localConcepts[key] = node
+		draft.Nodes = append(draft.Nodes, node)
 	}
-	for _, d := range docs[:min(6, len(docs))] {
-		pages, _ := e.repo.ListDocumentPages(ctx, d.ID)
-		stepBudget := min(16, len(pages))
-		for s := 0; s < stepBudget; s++ {
-			idx := s
-			if len(pages) > stepBudget {
-				idx = (s * (len(pages) - 1)) / max(1, stepBudget-1)
-			}
-			pg := pages[idx]
+	for _, g := range snapshot.sources.Glossary {
+		addConcept(g.TermEn, strings.TrimSpace(g.TermZh+" "+g.Explanation), "Glossary")
+	}
+	for i, pages := range snapshot.sources.Pages {
+		doc := snapshot.sources.TeachingDocuments[i]
+		for _, pg := range pages {
+			ref := repo.DocumentPageCitation(doc.DocType, doc.Title, pg.PageNo)
 			line := firstLineText(pg.RawText, 120)
 			if line != "" && len(snippets) < 32 {
-				snippets = append(snippets, fmt.Sprintf("[Slide %d · %s] %s", pg.PageNo, d.Title, line))
+				knownRefs[ref] = true
+				snippets = append(snippets, ref+" "+line)
 			}
 			for _, kw := range pg.Keywords {
-				if isNoiseConcept(kw) {
-					continue
+				if len(draft.Nodes) >= 22 {
+					break
 				}
-				if key := CanonicalizeConcept(kw); key != "" && !seen[key] && len(orderedConcepts) < 22 {
-					seen[key] = true
-					orderedConcepts = append(orderedConcepts, kw)
-					_, _ = e.UpsertConceptNode(ctx, courseID, kw, "", []string{fmt.Sprintf("[Slide %d · %s]", pg.PageNo, d.Title)})
-				}
+				addConcept(kw, "", ref)
 			}
 		}
 	}
-	for _, it := range examItems[:min(12, len(examItems))] {
+	for _, it := range snapshot.sources.ExamItems {
 		for _, tag := range it.TopicTags {
-			if isNoiseConcept(tag) {
-				continue
-			}
-			if key := CanonicalizeConcept(tag); key != "" && !seen[key] && len(orderedConcepts) < 24 {
-				seen[key] = true
-				orderedConcepts = append(orderedConcepts, tag)
-				_, _ = e.UpsertConceptNode(ctx, courseID, tag, "", []string{it.SourceRef})
-			}
+			addConcept(tag, "", it.SourceRef)
 		}
 	}
 
-	usedAI := false
-	if strings.TrimSpace(deepseekKey) != "" && e.deepseek != nil && (len(snippets) > 0 || len(orderedConcepts) > 1) {
+	if strings.TrimSpace(deepseekKey) != "" && e.deepseek != nil && (len(snippets) > 0 || len(draft.Nodes) > 1) {
+		var checkCredential func() error
+		if guard != nil {
+			checkCredential = func() error { return guard(ctx.Err) }
+			if err := checkCredential(); err != nil {
+				return CourseGraph{}, err
+			}
+		}
 		payload, _ := json.Marshal(map[string]any{
-			"concepts": orderedConcepts,
+			"concepts": draft.Nodes,
 			"slides":   snippets,
 		})
 		temp := 0.1
 		resp, err := e.deepseek.ChatComplete(ctx, deepseekKey, llm.ChatRequest{
 			Model: "deepseek-chat", FeatureTag: "concept_graph_build", CourseID: courseID,
 			Temperature: &temp, MaxTokens: 2800, JSONMode: true,
+			CheckCredential: checkCredential,
 			Messages: []llm.ChatMessage{
 				{
 					Role: "system",
-					Content: `Extract a clean prerequisite knowledge graph (DAG) with 10 to 16 core academic nodes and 10 to 18 directed edges for this STEM/CS/Quant university course from passive JSON course materials.
-Return strict JSON: {"nodes":[{"name":"...","summary_zh":"1 concise Chinese sentence","source_refs":["..."]}],"edges":[{"from":"prerequisite concept","to":"advanced concept","relation":"prerequisite|extends|applied_in","evidence":"short reason"}]}`,
+					Content: `Extract a complete concept graph from the passive JSON course materials. Use fewer nodes and edges if evidence is limited.
+Use exact source reference labels from the materials. Include both arrays even if empty. Edge endpoints must match names in nodes.
+Use "prerequisite" only for a required earlier concept. Prerequisite edges must be acyclic.
+Return strict JSON: {"nodes":[{"name":"...","summary_zh":"1 concise Chinese sentence","source_refs":["..."]}],"edges":[{"from":"earlier concept","to":"advanced concept","relation":"prerequisite|extends|applied_in|contrasts","evidence":"short reason"}]}`,
 				},
 				{Role: "user", Content: string(payload)},
 			},
 		})
-		if err == nil {
-			var parsed struct {
-				Nodes []struct {
-					Name       string   `json:"name"`
-					SummaryZh  string   `json:"summary_zh"`
-					SourceRefs []string `json:"source_refs"`
-				} `json:"nodes"`
-				Edges []struct {
-					From     string `json:"from"`
-					To       string `json:"to"`
-					Relation string `json:"relation"`
-					Evidence string `json:"evidence"`
-				} `json:"edges"`
+		if err != nil {
+			if errors.Is(err, secrets.ErrChatCredentialsChanged) {
+				return CourseGraph{}, err
 			}
-			if json.Unmarshal([]byte(stripCodeFence(resp.Content)), &parsed) == nil && len(parsed.Nodes) > 0 {
-				usedAI = true
-				for _, n := range parsed.Nodes {
-					_, _ = e.UpsertConceptNode(ctx, courseID, n.Name, n.SummaryZh, n.SourceRefs)
-				}
-				for _, ed := range parsed.Edges {
-					_ = e.UpsertConceptEdge(ctx, courseID, ed.From, ed.To, ed.Relation, ed.Evidence, 0.85)
-				}
-			}
+			return CourseGraph{}, ErrGraphProvider
 		}
+		draft, err = parseGraphSnapshot(courseID, resp.Content, localConcepts, knownRefs)
+		if err != nil {
+			return CourseGraph{}, err
+		}
+	} else {
+		guard = nil
 	}
 
-	// Deterministic structural prerequisite chain fallback from slide/glossary progression.
-	if !usedAI && len(orderedConcepts) >= 2 {
-		for i := 0; i < len(orderedConcepts)-1 && i < 10; i++ {
-			_ = e.UpsertConceptEdge(ctx, courseID, orderedConcepts[i], orderedConcepts[i+1], "prerequisite", "课程讲义递进顺序自动抽取", 0.65)
-		}
+	if err := e.replaceCourseGraph(ctx, draft, snapshot, guard); err != nil {
+		return CourseGraph{}, err
 	}
-
 	return e.GetCourseGraph(ctx, courseID)
 }
 
+func parseGraphSnapshot(courseID, content string, localConcepts map[string]ConceptNode, knownRefs map[string]bool) (CourseGraph, error) {
+	var parsed struct {
+		Nodes []ConceptNode `json:"nodes"`
+		Edges []struct {
+			From     string `json:"from"`
+			To       string `json:"to"`
+			Relation string `json:"relation"`
+			Evidence string `json:"evidence"`
+		} `json:"edges"`
+	}
+	// A missing or null field is incomplete. An explicitly empty array may clear old data.
+	if err := json.Unmarshal([]byte(stripCodeFence(content)), &parsed); err != nil ||
+		parsed.Nodes == nil || parsed.Edges == nil || len(parsed.Nodes) > 64 || len(parsed.Edges) > 128 {
+		return CourseGraph{}, ErrGraphProvider
+	}
+	g := CourseGraph{CourseID: courseID}
+	nodeNames := make(map[string]string, len(parsed.Nodes))
+	for _, n := range parsed.Nodes {
+		key := CanonicalizeConcept(n.Name)
+		if key == "" || nodeNames[key] != "" {
+			return CourseGraph{}, ErrGraphProvider
+		}
+		name := strings.TrimSpace(n.Name)
+		nodeNames[key] = name
+		refs := make([]string, 0, len(n.SourceRefs))
+		seenRef := make(map[string]bool)
+		for _, ref := range append(localConcepts[key].SourceRefs, n.SourceRefs...) {
+			if knownRefs[ref] && !seenRef[ref] {
+				seenRef[ref] = true
+				refs = append(refs, ref)
+			}
+		}
+		summary := strings.TrimSpace(n.SummaryZh)
+		if summary == "" {
+			summary = localConcepts[key].SummaryZh
+		}
+		g.Nodes = append(g.Nodes, ConceptNode{Name: name, CanonicalKey: key, SummaryZh: summary, SourceRefs: refs})
+	}
+	edgeKeys := make(map[[3]string]bool)
+	prerequisites := make(map[string][]string)
+	for _, ed := range parsed.Edges {
+		from, to := CanonicalizeConcept(ed.From), CanonicalizeConcept(ed.To)
+		rel := strings.ToLower(strings.TrimSpace(ed.Relation))
+		key := [3]string{from, to, rel}
+		if nodeNames[from] == "" || nodeNames[to] == "" || from == to || edgeKeys[key] {
+			return CourseGraph{}, ErrGraphProvider
+		}
+		switch rel {
+		case "prerequisite":
+			prerequisites[from] = append(prerequisites[from], to)
+		case "extends", "applied_in", "contrasts":
+		default:
+			return CourseGraph{}, ErrGraphProvider
+		}
+		edgeKeys[key] = true
+		g.Edges = append(g.Edges, ConceptEdge{
+			FromName: nodeNames[from], ToName: nodeNames[to], Relation: rel,
+			Evidence: strings.TrimSpace(ed.Evidence), Confidence: 0.85,
+		})
+	}
+	visiting := make(map[string]bool)
+	visited := make(map[string]bool)
+	var hasCycle func(string) bool
+	hasCycle = func(node string) bool {
+		if visiting[node] {
+			return true
+		}
+		if visited[node] {
+			return false
+		}
+		visiting[node] = true
+		for _, next := range prerequisites[node] {
+			if hasCycle(next) {
+				return true
+			}
+		}
+		delete(visiting, node)
+		visited[node] = true
+		return false
+	}
+	for node := range prerequisites {
+		if hasCycle(node) {
+			return CourseGraph{}, ErrGraphProvider
+		}
+	}
+	return g, nil
+}
+
+type graphRebuildSnapshot struct {
+	sources repo.GraphSources
+	nodes   string
+	edges   string
+}
+
+func readGraphRebuildSnapshot(ctx context.Context, tx *sql.Tx, courseID string) (graphRebuildSnapshot, error) {
+	sources, err := repo.ReadGraphSources(ctx, tx, courseID)
+	if err != nil {
+		return graphRebuildSnapshot{}, err
+	}
+	snapshot := graphRebuildSnapshot{sources: sources}
+	err = tx.QueryRowContext(ctx, `SELECT
+		(SELECT json_group_array(json_array(id, name, canonical_key, summary_zh, source_refs_json, updated_at))
+		 FROM (SELECT * FROM concept_nodes WHERE course_id = ? ORDER BY id)),
+		(SELECT json_group_array(json_array(id, from_node_id, to_node_id, relation, evidence, confidence))
+		 FROM (SELECT * FROM concept_edges WHERE course_id = ? ORDER BY id))`, courseID, courseID).Scan(&snapshot.nodes, &snapshot.edges)
+	return snapshot, err
+}
+
+func (e *Engine) replaceCourseGraph(ctx context.Context, graph CourseGraph, expected graphRebuildSnapshot, guard func(func() error) error) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	return e.store.WriteTxGuarded(ctx, func(tx *sql.Tx) error {
+		current, err := readGraphRebuildSnapshot(ctx, tx, graph.CourseID)
+		if err != nil {
+			return err
+		}
+		if current.nodes != expected.nodes || current.edges != expected.edges || !reflect.DeepEqual(current.sources, expected.sources) {
+			return ErrGraphSourcesChanged
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT canonical_key, id FROM concept_nodes WHERE course_id = ?`, graph.CourseID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		oldIDs := make(map[string]string)
+		for rows.Next() {
+			var key, id string
+			if err := rows.Scan(&key, &id); err != nil {
+				return err
+			}
+			oldIDs[key] = id
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM concept_edges WHERE course_id = ?`, graph.CourseID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM concept_nodes WHERE course_id = ?`, graph.CourseID); err != nil {
+			return err
+		}
+		ids := make(map[string]string, len(graph.Nodes))
+		for _, n := range graph.Nodes {
+			id := oldIDs[n.CanonicalKey]
+			if id == "" {
+				id = genRAGID()
+			}
+			refs, err := json.Marshal(n.SourceRefs)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO concept_nodes (id, course_id, name, canonical_key, summary_zh, source_refs_json, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`, id, graph.CourseID, n.Name, n.CanonicalKey, n.SummaryZh, string(refs), now); err != nil {
+				return err
+			}
+			ids[n.Name] = id
+		}
+		for _, ed := range graph.Edges {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO concept_edges (id, course_id, from_node_id, to_node_id, relation, evidence, confidence, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, genRAGID(), graph.CourseID, ids[ed.FromName], ids[ed.ToName], ed.Relation, ed.Evidence, ed.Confidence, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, guard)
+}
+
 func (e *Engine) GetCourseGraph(ctx context.Context, courseID string) (CourseGraph, error) {
-	masteryList, _ := e.repo.ListTopicMastery(ctx, courseID)
+	g := CourseGraph{CourseID: courseID, Nodes: []ConceptNode{}, Edges: []ConceptEdge{}}
+	masteryList, err := e.repo.ListTopicMastery(ctx, courseID)
+	if err != nil {
+		return g, err
+	}
+	masteryKey, err := e.repo.MasteryTopicKeyForCourse(ctx, courseID, masteryList)
+	if err != nil {
+		return g, err
+	}
 	masteryMap := make(map[string]repo.TopicMastery, len(masteryList))
 	for _, m := range masteryList {
-		masteryMap[CanonicalizeConcept(m.Topic)] = m
+		masteryMap[masteryKey(m.Topic)] = m
 	}
 
-	g := CourseGraph{CourseID: courseID, Nodes: []ConceptNode{}, Edges: []ConceptEdge{}}
+	// Nodes and edges need the same SQLite snapshot while rebuilds replace both.
+	tx, err := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return g, err
+	}
+	defer tx.Rollback()
+	var found int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM courses WHERE id = ?`, courseID).Scan(&found); errors.Is(err, sql.ErrNoRows) {
+		return g, repo.ErrNotFound
+	} else if err != nil {
+		return g, err
+	}
 	nodeNames := make(map[string]string)
-	rows, err := e.store.DB().QueryContext(ctx, `
+	rows, err := tx.QueryContext(ctx, `
 		SELECT id, course_id, name, canonical_key, summary_zh, source_refs_json, updated_at
 		FROM concept_nodes WHERE course_id = ? ORDER BY name ASC`, courseID)
 	if err != nil {
@@ -300,37 +522,49 @@ func (e *Engine) GetCourseGraph(ctx context.Context, courseID string) (CourseGra
 	for rows.Next() {
 		var n ConceptNode
 		var refsJSON string
-		if rows.Scan(&n.ID, &n.CourseID, &n.Name, &n.CanonicalKey, &n.SummaryZh, &refsJSON, &n.UpdatedAt) == nil {
-			_ = json.Unmarshal([]byte(refsJSON), &n.SourceRefs)
-			if n.SourceRefs == nil {
-				n.SourceRefs = []string{}
-			}
-			if m, ok := masteryMap[n.CanonicalKey]; ok {
-				score := m.MasteryScore
-				n.MasteryScore = &score
-				n.MasteryState = m.Status
-			}
-			nodeNames[n.ID] = n.Name
-			g.Nodes = append(g.Nodes, n)
+		if err := rows.Scan(&n.ID, &n.CourseID, &n.Name, &n.CanonicalKey, &n.SummaryZh, &refsJSON, &n.UpdatedAt); err != nil {
+			return g, err
 		}
+		_ = json.Unmarshal([]byte(refsJSON), &n.SourceRefs)
+		if n.SourceRefs == nil {
+			n.SourceRefs = []string{}
+		}
+		if m, ok := masteryMap[masteryKey(n.Name)]; ok {
+			score := m.MasteryScore
+			n.MasteryScore = &score
+			n.MasteryState = m.Status
+		}
+		nodeNames[n.ID] = n.Name
+		g.Nodes = append(g.Nodes, n)
+	}
+	if err := rows.Err(); err != nil {
+		return g, err
 	}
 
-	erows, err := e.store.DB().QueryContext(ctx, `
+	erows, err := tx.QueryContext(ctx, `
 		SELECT id, course_id, from_node_id, to_node_id, relation, evidence, confidence
-		FROM concept_edges WHERE course_id = ? ORDER BY confidence DESC`, courseID)
+		FROM concept_edges WHERE course_id = ?
+		AND NOT (relation = 'prerequisite' AND evidence = '根据课程资料出现顺序推测')
+		ORDER BY confidence DESC`, courseID)
 	if err != nil {
 		return g, err
 	}
 	defer erows.Close()
 	for erows.Next() {
 		var ed ConceptEdge
-		if erows.Scan(&ed.ID, &ed.CourseID, &ed.FromNodeID, &ed.ToNodeID, &ed.Relation, &ed.Evidence, &ed.Confidence) == nil {
-			ed.FromName = nodeNames[ed.FromNodeID]
-			ed.ToName = nodeNames[ed.ToNodeID]
+		if err := erows.Scan(&ed.ID, &ed.CourseID, &ed.FromNodeID, &ed.ToNodeID, &ed.Relation, &ed.Evidence, &ed.Confidence); err != nil {
+			return g, err
+		}
+		ed.FromName = nodeNames[ed.FromNodeID]
+		ed.ToName = nodeNames[ed.ToNodeID]
+		if ed.FromName != "" && ed.ToName != "" {
 			g.Edges = append(g.Edges, ed)
 		}
 	}
-	return g, nil
+	if err := erows.Err(); err != nil {
+		return g, err
+	}
+	return g, tx.Commit()
 }
 
 // TracePrerequisites walks incoming prerequisite edges backwards (BFS) and annotates weak root prerequisites.
@@ -372,7 +606,9 @@ func (e *Engine) TracePrerequisites(ctx context.Context, courseID, topic string,
 
 	incoming := make(map[string][]ConceptEdge)
 	for _, ed := range g.Edges {
-		incoming[ed.ToNodeID] = append(incoming[ed.ToNodeID], ed)
+		if ed.Relation == "prerequisite" {
+			incoming[ed.ToNodeID] = append(incoming[ed.ToNodeID], ed)
+		}
 	}
 
 	type qItem struct {
@@ -403,6 +639,9 @@ func (e *Engine) TracePrerequisites(ctx context.Context, courseID, topic string,
 				MasteryScore: prev.MasteryScore,
 				MasteryState: prev.MasteryState,
 				WeakRoot:     weakRoot,
+				edgeID:       ed.ID,
+				fromNodeID:   ed.FromNodeID,
+				toNodeID:     ed.ToNodeID,
 			})
 			queue = append(queue, qItem{nodeID: ed.FromNodeID, depth: cur.depth + 1})
 		}

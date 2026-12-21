@@ -1,12 +1,23 @@
 package secrets
 
 import (
+	"cmp"
+	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 )
 
-var reSecretValue = regexp.MustCompile(`(?i)^(?:sk|ds)-[A-Za-z0-9_\-]{8,}$`)
+var reSecretValue = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:sk|ds)-[A-Za-z0-9_\-]{8,}`)
+
+var ErrChatCredentialsChanged = errors.New("chat credentials changed during the request")
+var ErrEmbeddingCredentialsChanged = errors.New("embedding credentials changed during the request")
+var ErrOCRCredentialsChanged = errors.New("OCR credentials changed during the request")
+var ErrASRCredentialsChanged = errors.New("ASR credentials changed during the request")
+var ErrBailianASRCredentialsChanged = errors.New("Bailian ASR credentials changed during the session")
+
+var reBailianWorkspace = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 
 // LooksLikeSecret detects API keys accidentally pasted into non-secret fields (such as model name or base URL).
 func LooksLikeSecret(val string) bool {
@@ -24,6 +35,7 @@ const (
 	ProviderSiliconFlow Provider = "siliconflow"
 	ProviderVision      Provider = "vision"
 	ProviderCloudASR    Provider = "cloud_asr"
+	ProviderBailianASR  Provider = "bailian_asr"
 	ProviderEmbedding   Provider = "embedding"
 	ProviderCanvasToken Provider = "canvas_token"
 )
@@ -31,16 +43,15 @@ const (
 const (
 	DefaultDeepSeekBaseURL           = "https://api.deepseek.com"
 	DefaultSiliconFlowBaseURL        = "https://api.siliconflow.cn/v1"
-	DefaultSiliconFlowChatModel      = "deepseek-ai/DeepSeek-V3"
-	DefaultSiliconFlowReasonerModel  = "deepseek-ai/DeepSeek-R1"
+	DefaultSiliconFlowChatModel      = "deepseek-ai/DeepSeek-V4.1-Flash"
 	DefaultSiliconFlowOCRModel       = "deepseek-ai/DeepSeek-OCR"
 	DefaultSiliconFlowEmbeddingModel = "BAAI/bge-m3"
 	DefaultDashScopeBaseURL          = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-	DefaultDashScopeChatModel        = "deepseek-v3"
-	DefaultDashScopeReasonerModel    = "deepseek-r1"
+	DefaultDashScopeChatModel        = "deepseek-v4.1-flash"
 	DefaultDashScopeOCRModel         = "qwen-vl-plus"
 	DefaultEmbeddingBaseURL          = DefaultDashScopeBaseURL
 	DefaultEmbeddingModel            = "text-embedding-v3"
+	DefaultBailianASRRegion          = "cn-beijing"
 )
 
 type RouteTarget struct {
@@ -49,6 +60,8 @@ type RouteTarget struct {
 	BaseURL  string `json:"base_url"`
 	APIKey   string `json:"-"`
 	Model    string `json:"model"`
+	Thinking bool   `json:"-"`
+	NumCtx   int    `json:"-"`
 }
 
 type Status struct {
@@ -56,6 +69,9 @@ type Status struct {
 	SiliconFlow             bool     `json:"siliconflow"`
 	Vision                  bool     `json:"vision"`
 	CloudASR                bool     `json:"cloud_asr"`
+	BailianASRConfigured    bool     `json:"bailian_asr_configured"`
+	BailianASRWorkspace     string   `json:"bailian_asr_workspace"`
+	BailianASRRegion        string   `json:"bailian_asr_region"`
 	Embedding               bool     `json:"embedding"`
 	EmbeddingViaQwen        bool     `json:"embedding_via_qwen"`
 	EmbeddingViaSiliconFlow bool     `json:"embedding_via_siliconflow"`
@@ -71,16 +87,64 @@ type Status struct {
 // Vault keeps API keys strictly in memory for the current Go Core session.
 // Keys are never persisted to SQLite, logs, or echoed back over HTTP.
 type Vault struct {
-	mu               sync.RWMutex
-	keys             map[Provider]string
-	embeddingBaseURL string
-	embeddingModel   string
-	canvasBaseURL    string
+	systemProxies       map[string]string
+	settings            Settings
+	local               LocalInfo
+	asrDone             chan struct{}
+	mu                  sync.RWMutex
+	keys                map[Provider]string
+	chatRevision        uint64
+	embeddingRevision   uint64
+	ocrRevision         uint64
+	asrRevision         uint64
+	bailianASRRevision  uint64
+	bailianASRDone      chan struct{}
+	bailianASRWorkspace string
+	bailianASRRegion    string
+	embeddingBaseURL    string
+	embeddingModel      string
+	canvasBaseURL       string
+}
+
+// Patch distinguishes omitted fields from explicit deletion by an empty value.
+type Patch struct {
+	SystemProxies         map[string]string `json:"system_proxies"`
+	CustomLLMAPIKey       *string           `json:"custom_llm_api_key"`
+	DeepSeekChatModel     *string           `json:"deepseek_chat_model"`
+	DeepSeekReasonerModel *string           `json:"deepseek_reasoner_model"`
+	DeepSeekOCRModel      *string           `json:"deepseek_ocr_model"`
+	SiliconFlowChatModel  *string           `json:"siliconflow_chat_model"`
+	SiliconFlowOCRModel   *string           `json:"siliconflow_ocr_model"`
+	DashScopeChatModel    *string           `json:"dashscope_chat_model"`
+	DashScopeOCRModel     *string           `json:"dashscope_ocr_model"`
+	CustomLLMBaseURL      *string           `json:"custom_llm_base_url"`
+	CustomLLMModel        *string           `json:"custom_llm_model"`
+	LocalLLMBaseURL       *string           `json:"local_llm_base_url"`
+	LocalLLMModel         *string           `json:"local_llm_model"`
+	ProxyMode             *string           `json:"proxy_mode"`
+	ProxyURL              *string           `json:"proxy_url"`
+	LocalLLMEnabled       *bool             `json:"local_llm_enabled"`
+	LocalLLMNumCtx        *int              `json:"local_llm_num_ctx"`
+	RerankEnabled         *bool             `json:"rerank_enabled"`
+	DeepSeek              *string           `json:"deepseek"`
+	SiliconFlow           *string           `json:"siliconflow"`
+	Vision                *string           `json:"vision"`
+	CloudASR              *string           `json:"cloud_asr"`
+	BailianASR            *string           `json:"bailian_asr"`
+	BailianASRWorkspace   *string           `json:"bailian_asr_workspace"`
+	BailianASRRegion      *string           `json:"bailian_asr_region"`
+	Embedding             *string           `json:"embedding"`
+	EmbeddingBaseURL      *string           `json:"embedding_base_url"`
+	EmbeddingModel        *string           `json:"embedding_model"`
+	CanvasToken           *string           `json:"canvas_token"`
+	CanvasBaseURL         *string           `json:"canvas_base_url"`
 }
 
 func NewVault() *Vault {
-	return &Vault{
+	return &Vault{settings: Settings{RerankEnabled: true, LocalLLMEnabled: true, LocalLLMNumCtx: 8192, ProxyMode: "follow_system"}, asrDone: make(chan struct{}),
 		keys:             make(map[Provider]string),
+		bailianASRDone:   make(chan struct{}),
+		bailianASRRegion: DefaultBailianASRRegion,
 		embeddingBaseURL: DefaultEmbeddingBaseURL,
 		embeddingModel:   DefaultEmbeddingModel,
 	}
@@ -89,12 +153,122 @@ func NewVault() *Vault {
 func (v *Vault) Set(provider Provider, value string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	previous := v.credentialStateLocked()
+	v.setLocked(provider, value)
+	v.trackCredentialChangesLocked(previous)
+}
+
+func (v *Vault) setLocked(provider Provider, value string) {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
 		delete(v.keys, provider)
 		return
 	}
 	v.keys[provider] = trimmed
+}
+
+// Apply updates keys and their associated endpoints together. Removing a key
+// clears duplicate copies that would otherwise reactivate it through failover.
+func (v *Vault) Apply(patch Patch) (status Status, cloudASRChanged bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if patch.Validate() != nil {
+		return v.statusLocked(), false
+	}
+	previous := v.credentialStateLocked()
+	// A destination change never silently transfers the old key.
+	if patch.CustomLLMBaseURL != nil && *patch.CustomLLMBaseURL != v.settings.CustomLLMBaseURL && patch.CustomLLMAPIKey == nil {
+		delete(v.keys, ProviderCustom)
+	}
+	v.applyRouting(patch)
+	updates := []struct {
+		provider Provider
+		value    *string
+	}{
+		{ProviderDeepSeek, patch.DeepSeek}, {ProviderSiliconFlow, patch.SiliconFlow},
+		{ProviderVision, patch.Vision}, {ProviderCloudASR, patch.CloudASR},
+		{ProviderBailianASR, patch.BailianASR}, {ProviderCustom, patch.CustomLLMAPIKey},
+		{ProviderEmbedding, patch.Embedding}, {ProviderCanvasToken, patch.CanvasToken},
+	}
+	complete := patch.EmbeddingBaseURL != nil && patch.EmbeddingModel != nil && patch.CanvasBaseURL != nil
+	for _, item := range updates {
+		// v19 desktop snapshots predate the optional custom provider.
+		if item.provider == ProviderCustom && item.value == nil && v.keys[ProviderCustom] == "" {
+			continue
+		}
+		complete = complete && item.value != nil
+	}
+	revoked := make(map[string]bool)
+	if !complete {
+		// Partial callers can remove a provider without knowing all the persisted
+		// aliases. A full desktop snapshot already resolves copies against disk.
+		for _, item := range updates {
+			if item.value != nil && strings.TrimSpace(*item.value) == "" && v.keys[item.provider] != "" {
+				revoked[v.keys[item.provider]] = true
+			}
+		}
+		if fallback := v.keys[ProviderEmbedding]; fallback != "" && patch.Embedding == nil {
+			switch provider, _ := detectEmbeddingProvider(v.embeddingBaseURL); provider {
+			case "siliconflow":
+				revoked[fallback] = revoked[fallback] || patch.SiliconFlow != nil && strings.TrimSpace(*patch.SiliconFlow) == ""
+			case "qwen":
+				revoked[fallback] = revoked[fallback] || patch.Vision != nil && strings.TrimSpace(*patch.Vision) == ""
+			}
+		}
+	}
+	for _, item := range updates {
+		if item.value != nil {
+			v.setLocked(item.provider, *item.value)
+		}
+	}
+	for provider, key := range v.keys {
+		if revoked[key] {
+			delete(v.keys, provider)
+		}
+	}
+	if patch.EmbeddingBaseURL != nil && !LooksLikeSecret(*patch.EmbeddingBaseURL) {
+		next := strings.TrimRight(strings.TrimSpace(*patch.EmbeddingBaseURL), "/")
+		if next == "" {
+			next = DefaultEmbeddingBaseURL
+		}
+		if next != v.embeddingBaseURL && patch.Embedding == nil {
+			delete(v.keys, ProviderEmbedding)
+		}
+		v.embeddingBaseURL = next
+		if v.embeddingBaseURL == "" {
+			v.embeddingBaseURL = DefaultEmbeddingBaseURL
+		}
+		v.embeddingModel = ""
+	}
+	if patch.EmbeddingModel != nil && !LooksLikeSecret(*patch.EmbeddingModel) {
+		v.embeddingModel = strings.TrimSpace(*patch.EmbeddingModel)
+	}
+	if v.embeddingModel == "" {
+		v.embeddingModel = DefaultEmbeddingModel
+		if isVendorBase(v.embeddingBaseURL, DefaultSiliconFlowBaseURL) {
+			v.embeddingModel = DefaultSiliconFlowEmbeddingModel
+		}
+	}
+	if patch.CanvasBaseURL != nil && !LooksLikeSecret(*patch.CanvasBaseURL) {
+		v.canvasBaseURL = strings.TrimRight(strings.TrimSpace(*patch.CanvasBaseURL), "/")
+	}
+	if patch.BailianASRWorkspace != nil {
+		workspace := strings.TrimSpace(*patch.BailianASRWorkspace)
+		if workspace == "" || reBailianWorkspace.MatchString(workspace) && !LooksLikeSecret(workspace) {
+			v.bailianASRWorkspace = workspace
+		}
+	}
+	if patch.BailianASRRegion != nil {
+		region := strings.TrimSpace(*patch.BailianASRRegion)
+		if region == "" {
+			region = DefaultBailianASRRegion
+		}
+		if region == DefaultBailianASRRegion || region == "ap-southeast-1" {
+			v.bailianASRRegion = region
+		}
+	}
+	v.trackCredentialChangesLocked(previous)
+	return v.statusLocked(), v.keys[ProviderCloudASR] != "" && v.keys[ProviderCloudASR] != previous.asr
 }
 
 func (v *Vault) Get(provider Provider) (string, bool) {
@@ -107,6 +281,7 @@ func (v *Vault) Get(provider Provider) (string, bool) {
 func (v *Vault) SetEmbeddingEndpoint(baseURL, model string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	previous := v.credentialStateLocked()
 	b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if b != "" && !LooksLikeSecret(b) {
 		v.embeddingBaseURL = b
@@ -114,7 +289,7 @@ func (v *Vault) SetEmbeddingEndpoint(baseURL, model string) {
 		v.embeddingBaseURL = DefaultEmbeddingBaseURL
 	}
 	m := strings.TrimSpace(model)
-	isSF := strings.Contains(strings.ToLower(v.embeddingBaseURL), "siliconflow")
+	isSF := isVendorBase(v.embeddingBaseURL, DefaultSiliconFlowBaseURL)
 	if m != "" && !LooksLikeSecret(m) {
 		v.embeddingModel = m
 	} else if v.embeddingModel == "" || LooksLikeSecret(v.embeddingModel) || (isSF && strings.EqualFold(v.embeddingModel, DefaultEmbeddingModel)) {
@@ -124,6 +299,7 @@ func (v *Vault) SetEmbeddingEndpoint(baseURL, model string) {
 			v.embeddingModel = DefaultEmbeddingModel
 		}
 	}
+	v.trackCredentialChangesLocked(previous)
 }
 
 func (v *Vault) SetCanvasBaseURL(baseURL string) {
@@ -136,10 +312,10 @@ func (v *Vault) SetCanvasBaseURL(baseURL string) {
 	v.canvasBaseURL = b
 }
 
-func (v *Vault) GetCanvasBaseURL() string {
+func (v *Vault) CanvasConnection() (baseURL, token string) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	return v.canvasBaseURL
+	return v.canvasBaseURL, v.keys[ProviderCanvasToken]
 }
 
 func (v *Vault) siliconFlowKeyLocked() string {
@@ -147,7 +323,7 @@ func (v *Vault) siliconFlowKeyLocked() string {
 		return k
 	}
 	// Seamless compatibility: if user placed their SiliconFlow key into the dedicated embedding field.
-	if strings.Contains(strings.ToLower(v.embeddingBaseURL), "siliconflow") {
+	if isVendorBase(v.embeddingBaseURL, DefaultSiliconFlowBaseURL) {
 		if k := v.keys[ProviderEmbedding]; k != "" {
 			return k
 		}
@@ -162,11 +338,14 @@ func (v *Vault) ResolveSiliconFlowKey() (string, bool) {
 	return k, k != ""
 }
 
-// ResolveChatChain returns ordered cloud chat/reasoning targets:
-// Tier 1: DeepSeek Official -> Tier 2: SiliconFlow -> Tier 3: Alibaba Cloud DashScope (百炼).
+// ResolveChatChain orders presets, the custom gateway, then a detected loopback model.
 func (v *Vault) ResolveChatChain(requestedModel string) []RouteTarget {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
+	return v.chatChainLocked(requestedModel)
+}
+
+func (v *Vault) chatChainLocked(requestedModel string) []RouteTarget {
 	reqModel := strings.TrimSpace(requestedModel)
 	if reqModel == "" {
 		reqModel = "deepseek-chat"
@@ -174,7 +353,13 @@ func (v *Vault) ResolveChatChain(requestedModel string) []RouteTarget {
 	lower := strings.ToLower(reqModel)
 	isReasoner := strings.Contains(lower, "reasoner") || strings.Contains(lower, "r1")
 
-	chain := make([]RouteTarget, 0, 3)
+	cfg := v.settings
+	if isReasoner {
+		reqModel = cmp.Or(cfg.DeepSeekReasonerModel, reqModel)
+	} else {
+		reqModel = cmp.Or(cfg.DeepSeekChatModel, reqModel)
+	}
+	chain := make([]RouteTarget, 0, 5)
 	if k := v.keys[ProviderDeepSeek]; k != "" {
 		chain = append(chain, RouteTarget{
 			Provider: "deepseek",
@@ -185,45 +370,36 @@ func (v *Vault) ResolveChatChain(requestedModel string) []RouteTarget {
 		})
 	}
 	if sfKey := v.siliconFlowKeyLocked(); sfKey != "" {
-		if isReasoner {
-			chain = append(chain,
-				RouteTarget{
-					Provider: "siliconflow",
-					Label:    "硅基流动 SiliconFlow",
-					BaseURL:  DefaultSiliconFlowBaseURL,
-					APIKey:   sfKey,
-					Model:    DefaultSiliconFlowReasonerModel,
-				},
-				RouteTarget{
-					Provider: "siliconflow",
-					Label:    "硅基流动 SiliconFlow (快速回退)",
-					BaseURL:  DefaultSiliconFlowBaseURL,
-					APIKey:   sfKey,
-					Model:    DefaultSiliconFlowChatModel,
-				},
-			)
-		} else {
-			chain = append(chain, RouteTarget{
-				Provider: "siliconflow",
-				Label:    "硅基流动 SiliconFlow",
-				BaseURL:  DefaultSiliconFlowBaseURL,
-				APIKey:   sfKey,
-				Model:    DefaultSiliconFlowChatModel,
-			})
+		target := RouteTarget{
+			Provider: "siliconflow",
+			Label:    "硅基流动 SiliconFlow",
+			BaseURL:  DefaultSiliconFlowBaseURL,
+			APIKey:   sfKey,
+			Model:    cmp.Or(cfg.SiliconFlowChatModel, DefaultSiliconFlowChatModel),
 		}
+		if isReasoner && target.Model == DefaultSiliconFlowChatModel {
+			reasoning := target
+			reasoning.Thinking = true
+			chain = append(chain, reasoning)
+			target.Label += " (快速回退)"
+		}
+		chain = append(chain, target)
 	}
 	if dsKey := v.keys[ProviderVision]; dsKey != "" {
-		dsModel := DefaultDashScopeChatModel
-		if isReasoner {
-			dsModel = DefaultDashScopeReasonerModel
-		}
 		chain = append(chain, RouteTarget{
 			Provider: "qwen",
 			Label:    "阿里云百炼 DashScope",
 			BaseURL:  DefaultDashScopeBaseURL,
 			APIKey:   dsKey,
-			Model:    dsModel,
+			Model:    cmp.Or(cfg.DashScopeChatModel, DefaultDashScopeChatModel),
 		})
+	}
+	if k := v.keys[ProviderCustom]; k != "" && cfg.CustomLLMBaseURL != "" && cfg.CustomLLMModel != "" {
+		chain = append(chain, RouteTarget{Provider: "custom", Label: "兼容网关", BaseURL: cfg.CustomLLMBaseURL, APIKey: k, Model: cfg.CustomLLMModel})
+	}
+	if m := v.local.ChatModel(cfg.LocalLLMModel); cfg.LocalLLMEnabled && m != "" {
+		// Legacy callers use a nonempty key as an availability flag. Never send it.
+		chain = append(chain, RouteTarget{Provider: v.local.Runtime, Label: "本地模型（简化单步）", BaseURL: v.local.BaseURL, Model: m, APIKey: "local", NumCtx: cfg.LocalLLMNumCtx})
 	}
 	return chain
 }
@@ -237,12 +413,178 @@ func (v *Vault) ResolveChatKey() (string, bool) {
 	return chain[0].APIKey, true
 }
 
+type OCRCredentials struct {
+	DeepSeekModel, SiliconFlowModel, DashScopeModel string
+	DeepSeek                                        string `json:"-"`
+	SiliconFlow                                     string `json:"-"`
+	Vision                                          string `json:"-"`
+}
+
+func (v *Vault) ocrCredentialsLocked() OCRCredentials {
+	if v.keys[ProviderDeepSeek] == "" && v.siliconFlowKeyLocked() == "" && v.keys[ProviderVision] == "" {
+		return OCRCredentials{}
+	}
+	return OCRCredentials{DeepSeekModel: v.settings.DeepSeekOCRModel, SiliconFlowModel: v.settings.SiliconFlowOCRModel, DashScopeModel: v.settings.DashScopeOCRModel,
+		DeepSeek: v.keys[ProviderDeepSeek], SiliconFlow: v.siliconFlowKeyLocked(), Vision: v.keys[ProviderVision],
+	}
+}
+
+type BailianASRCredentials struct {
+	APIKey    string `json:"-"`
+	Workspace string
+	Region    string
+	// Done closes as soon as the snapshot is superseded by a key or endpoint change.
+	Done <-chan struct{} `json:"-"`
+}
+
+func (c BailianASRCredentials) Configured() bool {
+	return c.APIKey != "" && c.Workspace != ""
+}
+
+func (v *Vault) bailianASRCredentialsLocked() BailianASRCredentials {
+	return BailianASRCredentials{
+		APIKey: v.keys[ProviderBailianASR], Workspace: v.bailianASRWorkspace,
+		Region: v.bailianASRRegion, Done: v.bailianASRDone,
+	}
+}
+
+type credentialState struct {
+	chat, reasoning, embedding []RouteTarget
+	ocr                        OCRCredentials
+	asr                        string
+	bailianASR                 BailianASRCredentials
+}
+
+func (v *Vault) credentialStateLocked() credentialState {
+	return credentialState{
+		chat: v.chatChainLocked("deepseek-chat"), reasoning: v.chatChainLocked("deepseek-reasoner"), embedding: v.embeddingChainLocked(),
+		ocr: v.ocrCredentialsLocked(), asr: v.keys[ProviderCloudASR],
+		bailianASR: v.bailianASRCredentialsLocked(),
+	}
+}
+
+func (v *Vault) trackCredentialChangesLocked(previous credentialState) {
+	if !slices.Equal(previous.reasoning, v.chatChainLocked("deepseek-reasoner")) || !slices.Equal(previous.chat, v.chatChainLocked("deepseek-chat")) {
+		v.chatRevision++
+	}
+	if !slices.Equal(previous.embedding, v.embeddingChainLocked()) {
+		v.embeddingRevision++
+	}
+	if previous.ocr != v.ocrCredentialsLocked() {
+		v.ocrRevision++
+	}
+	if previous.asr != v.keys[ProviderCloudASR] {
+		v.asrRevision++
+		close(v.asrDone)
+		v.asrDone = make(chan struct{})
+	}
+	if previous.bailianASR != v.bailianASRCredentialsLocked() {
+		v.bailianASRRevision++
+		close(v.bailianASRDone)
+		v.bailianASRDone = make(chan struct{})
+	}
+}
+
+// These snapshots guard just the involved capability. A removed and then
+// re-added key still invalidates a result from the earlier request.
+func (v *Vault) CaptureOCRCredentials() (OCRCredentials, func(func() error) error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	credentials := v.ocrCredentialsLocked()
+	if credentials == (OCRCredentials{}) {
+		return credentials, nil
+	}
+	return credentials, v.guardRevisionLocked(&v.ocrRevision, ErrOCRCredentialsChanged)
+}
+
+func (v *Vault) CaptureCloudASRCredential() (string, func(func() error) error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	key := v.keys[ProviderCloudASR]
+	if key == "" {
+		return "", nil
+	}
+	return key, v.guardRevisionLocked(&v.asrRevision, ErrASRCredentialsChanged)
+}
+
+func (v *Vault) CaptureBailianASRCredentials() (BailianASRCredentials, func(func() error) error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	credentials := v.bailianASRCredentialsLocked()
+	if !credentials.Configured() {
+		return credentials, nil
+	}
+	return credentials, v.guardRevisionLocked(&v.bailianASRRevision, ErrBailianASRCredentialsChanged)
+}
+
+func (v *Vault) CaptureEmbeddingCredentials() ([]RouteTarget, func(func() error) error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.embeddingChainLocked(), v.guardRevisionLocked(&v.embeddingRevision, ErrEmbeddingCredentialsChanged)
+}
+
+func (v *Vault) guardRevisionLocked(revision *uint64, changed error) func(func() error) error {
+	captured := *revision
+	return func(commit func() error) error {
+		v.mu.RLock()
+		defer v.mu.RUnlock()
+		if *revision != captured {
+			return changed
+		}
+		return commit()
+	}
+}
+
+// CaptureChatCredential binds a result commit to the current effective chat chain.
+// The returned guard holds the read lock only while committing, after network work.
+func (v *Vault) CaptureChatCredential() (string, func(commit func() error) error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	chain := v.chatChainLocked("deepseek-chat")
+	if len(chain) == 0 {
+		return "", nil
+	}
+	return chain[0].APIKey, v.credentialGuardLocked(false)
+}
+
+// CaptureRetrievalCredentials takes one snapshot for paths that may use both
+// chat and embedding providers. Either chain changing invalidates the request.
+func (v *Vault) CaptureRetrievalCredentials() (chatKey string, embedding RouteTarget, guard func(func() error) error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if chain := v.chatChainLocked("deepseek-chat"); len(chain) != 0 {
+		chatKey = chain[0].APIKey
+	}
+	if chain := v.embeddingChainLocked(); len(chain) != 0 {
+		embedding = chain[0]
+	}
+	return chatKey, embedding, v.credentialGuardLocked(true)
+}
+
+func (v *Vault) credentialGuardLocked(includeEmbedding bool) func(func() error) error {
+	chatRevision, embeddingRevision := v.chatRevision, v.embeddingRevision
+	return func(commit func() error) error {
+		v.mu.RLock()
+		defer v.mu.RUnlock()
+		if v.chatRevision != chatRevision {
+			return ErrChatCredentialsChanged
+		}
+		if includeEmbedding && v.embeddingRevision != embeddingRevision {
+			return ErrEmbeddingCredentialsChanged
+		}
+		return commit()
+	}
+}
+
+func isVendorBase(base, official string) bool {
+	return strings.EqualFold(strings.TrimSuffix(strings.TrimRight(base, "/"), "/embeddings"), official)
+}
 func detectEmbeddingProvider(baseURL string) (string, string) {
 	low := strings.ToLower(baseURL)
 	switch {
-	case strings.Contains(low, "siliconflow"):
+	case isVendorBase(low, DefaultSiliconFlowBaseURL):
 		return "siliconflow", "硅基流动 SiliconFlow"
-	case strings.Contains(low, "dashscope"):
+	case isVendorBase(low, DefaultDashScopeBaseURL):
 		return "qwen", "阿里云百炼 DashScope"
 	default:
 		return "embedding", "自定义 Embedding 端点"
@@ -254,6 +596,10 @@ func detectEmbeddingProvider(baseURL string) (string, string) {
 func (v *Vault) ResolveEmbeddingChain() []RouteTarget {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
+	return v.embeddingChainLocked()
+}
+
+func (v *Vault) embeddingChainLocked() []RouteTarget {
 
 	baseURL := v.embeddingBaseURL
 	if baseURL == "" {
@@ -285,18 +631,18 @@ func (v *Vault) ResolveEmbeddingChain() []RouteTarget {
 	case embedKey != "":
 		prov, label := detectEmbeddingProvider(baseURL)
 		appendTarget(RouteTarget{Provider: prov, Label: label, BaseURL: baseURL, APIKey: embedKey, Model: model})
-	case strings.Contains(lowBase, "siliconflow") && sfKey != "":
+	case isVendorBase(lowBase, DefaultSiliconFlowBaseURL) && sfKey != "":
 		m := model
 		if m == DefaultEmbeddingModel {
 			m = DefaultSiliconFlowEmbeddingModel
 		}
 		appendTarget(RouteTarget{Provider: "siliconflow", Label: "硅基流动 SiliconFlow", BaseURL: baseURL, APIKey: sfKey, Model: m})
-	case sfKey != "" && (strings.Contains(lowBase, "dashscope") && qwenKey == ""):
+	case sfKey != "" && (isVendorBase(lowBase, DefaultDashScopeBaseURL) && qwenKey == ""):
 		appendTarget(RouteTarget{
 			Provider: "siliconflow", Label: "硅基流动 SiliconFlow",
 			BaseURL: DefaultSiliconFlowBaseURL, APIKey: sfKey, Model: DefaultSiliconFlowEmbeddingModel,
 		})
-	case strings.Contains(lowBase, "dashscope") && qwenKey != "":
+	case isVendorBase(lowBase, DefaultDashScopeBaseURL) && qwenKey != "":
 		appendTarget(RouteTarget{Provider: "qwen", Label: "阿里云百炼 DashScope", BaseURL: baseURL, APIKey: qwenKey, Model: model})
 	}
 
@@ -321,12 +667,12 @@ func (v *Vault) ResolveEmbeddingChain() []RouteTarget {
 
 // ResolveEmbeddingConfig returns the active primary embedding API key, base URL, model, and availability.
 func (v *Vault) ResolveEmbeddingConfig() (apiKey, baseURL, model string, ok bool) {
-	chain := v.ResolveEmbeddingChain()
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	chain := v.embeddingChainLocked()
 	if len(chain) > 0 {
 		return chain[0].APIKey, chain[0].BaseURL, chain[0].Model, true
 	}
-	v.mu.RLock()
-	defer v.mu.RUnlock()
 	baseURL = v.embeddingBaseURL
 	if baseURL == "" {
 		baseURL = DefaultEmbeddingBaseURL
@@ -340,6 +686,11 @@ func (v *Vault) ResolveEmbeddingConfig() (apiKey, baseURL, model string, ok bool
 
 func (v *Vault) Status() Status {
 	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.statusLocked()
+}
+
+func (v *Vault) statusLocked() Status {
 	hasDS := v.keys[ProviderDeepSeek] != ""
 	hasSF := v.siliconFlowKeyLocked() != ""
 	hasQwen := v.keys[ProviderVision] != ""
@@ -349,9 +700,7 @@ func (v *Vault) Status() Status {
 	baseURL := v.embeddingBaseURL
 	model := v.embeddingModel
 	canvasURL := v.canvasBaseURL
-	v.mu.RUnlock()
-
-	chatTargets := v.ResolveChatChain("deepseek-chat")
+	chatTargets := v.chatChainLocked("deepseek-chat")
 	chatChain := make([]string, 0, len(chatTargets))
 	for _, t := range chatTargets {
 		chatChain = append(chatChain, t.Provider)
@@ -368,7 +717,7 @@ func (v *Vault) Status() Status {
 		ocrChain = append(ocrChain, "qwen")
 	}
 
-	embTargets := v.ResolveEmbeddingChain()
+	embTargets := v.embeddingChainLocked()
 	embChain := make([]string, 0, len(embTargets))
 	for _, t := range embTargets {
 		embChain = append(embChain, t.Provider)
@@ -386,6 +735,9 @@ func (v *Vault) Status() Status {
 		SiliconFlow:             hasSF,
 		Vision:                  hasQwen,
 		CloudASR:                hasASR,
+		BailianASRConfigured:    v.bailianASRCredentialsLocked().Configured(),
+		BailianASRWorkspace:     v.bailianASRWorkspace,
+		BailianASRRegion:        v.bailianASRRegion,
 		Embedding:               len(embTargets) > 0,
 		EmbeddingViaQwen:        viaQwen,
 		EmbeddingViaSiliconFlow: viaSF,

@@ -1,16 +1,21 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/asr"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/worker"
 )
 
 func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
@@ -19,7 +24,7 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		writeRepoError(w, err)
 		return
 	}
-	segments, err := s.deps.Repo.ListTranscriptSegments(r.Context(), lecID)
+	segments, err := s.deps.Repo.ListEvidenceSegments(r.Context(), lecID)
 	if err != nil {
 		writeRepoError(w, err)
 		return
@@ -30,7 +35,9 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pendingOffline := 0
+	nextSeq := 0
 	for _, c := range chunks {
+		nextSeq = max(nextSeq, c.SeqIndex+1)
 		if c.ASRStatus == "pending_offline" {
 			pendingOffline++
 		}
@@ -39,6 +46,7 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		"segments":        segments,
 		"chunks":          chunks,
 		"pending_offline": pendingOffline,
+		"next_seq_index":  nextSeq,
 	})
 }
 
@@ -48,42 +56,21 @@ func (s *Server) handleReprocessOffline(w http.ResponseWriter, r *http.Request) 
 		writeRepoError(w, err)
 		return
 	}
-	chunks, err := s.deps.Repo.ListAudioChunks(r.Context(), lec.ID)
+	remaining, err := s.deps.Repo.RequeueLectureAudio(r.Context(), lec.ID)
 	if err != nil {
 		writeRepoError(w, err)
 		return
 	}
-	processed := 0
-	remaining := 0
-	lastMode := ""
-	lastNotice := ""
-	for _, c := range chunks {
-		if c.ASRStatus != "pending_offline" {
-			continue
-		}
-		header, err := os.ReadFile(c.FilePath)
-		if err != nil {
-			remaining++
-			continue
-		}
-		_, mime, ok := asr.DetectAudioContentType(header)
-		if !ok {
-			mime = "audio/wav"
-		}
-		res, _ := s.processAudioChunk(r.Context(), lec, c, mime, true)
-		lastMode = res.Mode
-		lastNotice = res.FallbackNotice
-		if res.Mode == "offline_queued" {
-			remaining++
-		} else {
-			processed++
-		}
+	mode, notice := "", "没有待补转写的录音分片。"
+	if remaining > 0 {
+		notifyAudioWorker(s.audioAvailable)
+		mode, notice = "queued", fmt.Sprintf("已将 %d 个录音分片加入后台转写队列。", remaining)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"processed":       processed,
+		"processed":       0,
 		"remaining":       remaining,
-		"asr_mode":        lastMode,
-		"fallback_notice": lastNotice,
+		"asr_mode":        mode,
+		"fallback_notice": notice,
 	})
 }
 
@@ -160,35 +147,81 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_audio", "音频文件损坏或为空。")
 		return
 	}
-	ext, mime, ok := asr.DetectAudioContentType(rawBytes)
+	ext, _, ok := asr.DetectAudioContentType(rawBytes)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "unsupported_audio_format", "仅支持 WAV / WebM / MP3 / M4A / OGG / FLAC 录音文件。")
 		return
 	}
+	durationMS, err := s.importedAudioDuration(r.Context(), ext, rawBytes)
+	if err != nil {
+		var workerErr *worker.WorkerError
+		if errors.As(err, &workerErr) && (workerErr.Code == "worker_unavailable" || workerErr.Code == "worker_unreachable") {
+			writeError(w, http.StatusServiceUnavailable, "audio_probe_unavailable", "本地音频解析服务暂不可用，请稍后重试或导入 WAV 文件。")
+		} else {
+			writeError(w, http.StatusBadRequest, "invalid_audio_duration", "无法读取音频时长。请确认文件可正常播放后重试。")
+		}
+		return
+	}
 
-	existing, _ := s.deps.Repo.ListAudioChunks(r.Context(), lec.ID)
-	nextSeq := len(existing)
-	filePath, sumHex, err := writeAtomicAudioFile(s.mediaDir(lec.ID), fmt.Sprintf("import-%05d%s", nextSeq, ext), rawBytes)
+	chunk, err := s.persistAudioChunk(r.Context(), repo.AudioChunk{
+		LectureID: lec.ID, SeqIndex: -1, EndMS: durationMS,
+		TranslationPending: r.FormValue("translate") != "false",
+	}, ext, rawBytes)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "media_write_failed", "保存导入音频失败。")
+		writeAudioStorageError(w, err)
 		return
 	}
-	chunk, err := s.deps.Repo.UpsertAudioChunk(r.Context(), repo.AudioChunk{
-		LectureID: lec.ID, SeqIndex: nextSeq, StartMS: 0, EndMS: 5000,
-		FilePath: filePath, ASRStatus: "saved", SHA256: sumHex,
-	})
-	if err != nil {
-		writeRepoError(w, err)
-		return
+	// The durable queue owns ASR and translation after the upload, including
+	// when the requester navigates away or the worker needs to restart.
+	notifyAudioWorker(s.audioAvailable)
+	mode, notice := "queued", "音频已保存，将在后台转写。"
+	if cloudKey, _ := s.deps.Vault.Get(secrets.ProviderCloudASR); !s.deps.ASR.HasRoute(cloudKey) {
+		mode, notice = "offline_queued", "音频已保存，配置转写服务后可继续处理。"
 	}
-	res, segments := s.processAudioChunk(r.Context(), lec, chunk, mime, r.FormValue("translate") != "false")
-	_ = s.deps.Repo.UpdateLectureState(r.Context(), lec.ID, "recorded", lec.DurationMS)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"chunk":           chunk,
-		"asr_mode":        res.Mode,
-		"fallback_notice": res.FallbackNotice,
-		"segments":        segments,
+		"asr_mode":        mode,
+		"fallback_notice": notice,
+		"segments":        []repo.TranscriptSegment{},
 	})
+}
+
+func (s *Server) importedAudioDuration(ctx context.Context, ext string, data []byte) (int64, error) {
+	if ext == ".wav" {
+		ms, err := asr.WAVDurationMS(data)
+		if !errors.Is(err, asr.ErrCompressedWAV) {
+			return ms, err
+		}
+	}
+	if s.deps.Worker == nil {
+		return 0, &worker.WorkerError{Code: "worker_unavailable"}
+	}
+	file, err := os.CreateTemp("", "lecture-lens-audio-*"+ext)
+	if err != nil {
+		return 0, err
+	}
+	defer os.Remove(file.Name())
+	_, err = file.Write(data)
+	if err := errors.Join(err, file.Close()); err != nil {
+		return 0, err
+	}
+	return s.probeAudioDuration(ctx, file.Name())
+}
+
+func (s *Server) probeAudioDuration(ctx context.Context, filePath string) (int64, error) {
+	if s.deps.Worker == nil {
+		return 0, &worker.WorkerError{Code: "worker_unavailable"}
+	}
+	var response struct {
+		DurationMS int64 `json:"duration_ms"`
+	}
+	if err := s.deps.Worker.PostJSON(ctx, "/v1/asr/duration", map[string]string{"audio_path": filePath}, &response); err != nil {
+		return 0, err
+	}
+	if response.DurationMS <= 0 || response.DurationMS >= 1<<52 {
+		return 0, errors.New("invalid audio duration")
+	}
+	return response.DurationMS, nil
 }
 
 func (s *Server) handleStreamAudioChunk(w http.ResponseWriter, r *http.Request) {
@@ -216,6 +249,11 @@ func (s *Server) handleStreamAudioChunk(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "audio_stat_failed", "无法读取音频文件信息。")
 		return
 	}
+	if mime := audioFileMIME(actualPath); mime != "" {
+		w.Header().Set("Content-Type", mime)
+	}
+	w.Header().Set("X-Audio-Start-Ms", strconv.FormatInt(chunk.StartMS, 10))
+	w.Header().Set("Access-Control-Expose-Headers", "X-Audio-Start-Ms")
 	http.ServeContent(w, r, filepath.Base(actualPath), stat.ModTime(), f)
 }
 
@@ -231,15 +269,16 @@ func (s *Server) handleListGlossary(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpsertGlossary(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
 	var body struct {
-		TermEn      string `json:"term_en"`
-		TermZh      string `json:"term_zh"`
-		Explanation string `json:"explanation"`
+		TermEn       string  `json:"term_en"`
+		TermZh       string  `json:"term_zh"`
+		Explanation  string  `json:"explanation"`
+		PhoneticHint *string `json:"phonetic_hint"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_payload", "术语请求体格式无效。")
 		return
 	}
-	term, err := s.deps.Repo.UpsertGlossaryTerm(r.Context(), r.PathValue("courseId"), body.TermEn, body.TermZh, body.Explanation)
+	term, err := s.deps.Repo.UpsertGlossaryTermWithHint(r.Context(), r.PathValue("courseId"), body.TermEn, body.TermZh, body.Explanation, body.PhoneticHint)
 	if err != nil {
 		writeRepoError(w, err)
 		return

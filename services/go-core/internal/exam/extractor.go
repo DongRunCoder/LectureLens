@@ -7,13 +7,15 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/dongruncoder/lecture-lens/go-core/internal/agent"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 )
 
 type Engine struct {
-	repo     *repo.Repository
-	deepseek *llm.DeepSeekClient
+	repo           *repo.Repository
+	deepseek       *llm.DeepSeekClient
+	gradingSandbox agent.SandboxRunner
 }
 
 func NewEngine(r *repo.Repository, ds *llm.DeepSeekClient) *Engine {
@@ -150,6 +152,9 @@ func selectRepresentativePages(pages []repo.DocumentPage, budget int) []repo.Doc
 }
 
 func (e *Engine) ExtractDocumentItems(ctx context.Context, courseID string, doc repo.Document, pages []repo.DocumentPage, deepseekKey string) ([]repo.ExamItem, error) {
+	if doc.CourseID != courseID {
+		return nil, repo.ErrNotFound
+	}
 	if len(pages) == 0 {
 		return []repo.ExamItem{}, nil
 	}

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { listCourses, type Course } from '../../shared/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Course } from '../../shared/api';
 import type { CoreEndpoint } from '../../shared/desktop';
 import {
   analyzeCourseExam,
@@ -11,6 +11,8 @@ import {
   type PracticeAttempt,
 } from '../../shared/examApi';
 import { uploadCourseDocument } from '../../shared/reviewApi';
+import { useSyncedCourse } from '../../stores/useSyncedCourse';
+import { ExamSprintPanel } from './ExamSprintPanel';
 import { MockPracticePane } from './MockPracticePane';
 
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
@@ -20,10 +22,20 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
 };
 
 export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
-  const [courses, setCourses] = useState<Course[]>([]);
-  const [courseId, setCourseId] = useState('');
+  const { courses, courseId, setCourseId, courseError } = useSyncedCourse(endpoint);
+  return <CourseExamView key={JSON.stringify([endpoint.baseUrl, endpoint.token, courseId])} {...{ endpoint, courses, courseId, setCourseId, courseError }} />;
+}
+
+function CourseExamView({ endpoint, courses, courseId, setCourseId, courseError }: {
+  endpoint: CoreEndpoint;
+  courses: Course[];
+  courseId: string;
+  setCourseId: (id: string) => void;
+  courseError: string | null;
+}) {
   const [dashboard, setDashboard] = useState<ExamDashboard | null>(null);
   const [selectedMockId, setSelectedMockId] = useState('');
+  const dashboardRequest = useRef(0);
 
   const [docType, setDocType] = useState<'past_exam' | 'homework' | 'study_guide'>('past_exam');
   const [yearTerm, setYearTerm] = useState('2025 Fall Midterm');
@@ -35,30 +47,30 @@ export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    void listCourses(endpoint)
-      .then(list => {
-        setCourses(list);
-        setCourseId(prev => (prev && list.some(c => c.id === prev) ? prev : list[0]?.id ?? ''));
-      })
-      .catch(e => setError(e instanceof Error ? e.message : '加载课程失败'));
-  }, [endpoint]);
-
-  const loadDashboard = useCallback(async (cId: string) => {
-    if (!cId) {
-      setDashboard(null);
-      return;
-    }
+  const loadDashboard = useCallback(async () => {
+    if (!courseId) return;
+    const request = ++dashboardRequest.current;
     try {
-      const data = await fetchExamDashboard(endpoint, cId);
-      setDashboard(data);
-      setSelectedMockId(prev => (prev && data.mock_exams.some(m => m.id === prev) ? prev : data.mock_exams[0]?.id ?? ''));
+      const data = await fetchExamDashboard(endpoint, courseId);
+      if (request !== dashboardRequest.current) return;
+      const mockExams = data.mock_exams.filter(m => m.course_id === courseId);
+      setDashboard({
+        ...data,
+        documents: data.documents.filter(doc => doc.course_id === courseId),
+        exam_items: data.exam_items.filter(item => item.course_id === courseId),
+        mock_exams: mockExams,
+      });
+      setSelectedMockId(prev => (prev && mockExams.some(m => m.id === prev) ? prev : mockExams[0]?.id ?? ''));
     } catch (err) {
+      if (request !== dashboardRequest.current) return;
       setError(err instanceof Error ? err.message : '加载考点看板失败');
     }
-  }, [endpoint]);
+  }, [endpoint, courseId]);
 
-  useEffect(() => { void loadDashboard(courseId); }, [courseId, loadDashboard]);
+  useEffect(() => {
+    void loadDashboard();
+    return () => { dashboardRequest.current++; };
+  }, [loadDashboard]);
 
   async function handleUploadExamDoc(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -69,12 +81,15 @@ export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
     setNotice(null);
     try {
       const res = await uploadCourseDocument(endpoint, courseId, file, { docType, yearTerm });
-      setNotice(
-        res.deduplicated
-          ? '该资料已入库（SHA-256 去重命中，零重复扣费）。'
-          : `资料已解析（${res.pages.length} 页）并增量抽取考题至四维考点热力图。`,
-      );
-      await loadDashboard(courseId);
+      if (res.document.course_id !== courseId) throw new Error('返回的备考资料与当前课程不匹配。');
+      if (res.document.parse_status === 'pending' || res.document.parse_status === 'partial') {
+        setNotice('备考资料已保存。课件识别完成后会抽取考点，届时可刷新热力图。');
+      } else if (res.document.parse_status === 'failed') {
+        setError('资料原件已保留，解析尚未成功。请检查文件后重新上传。');
+      } else {
+        setNotice(res.deduplicated ? '已复用相同资料的解析结果。' : `资料已解析（${res.pages.length} 页），可查看考点热力图。`);
+      }
+      await loadDashboard();
     } catch (err) {
       setError(err instanceof Error ? err.message : '上传备考资料失败');
     } finally {
@@ -108,13 +123,14 @@ export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
         question_count: questionCount,
         format: mixedFinal ? { mixed_final: true } : undefined,
       });
+      if (created.course_id !== courseId) throw new Error('返回的试卷与当前课程不匹配。');
+      const generated = created.generated_ai === false ? '已用本地模板生成' : '已生成';
+      const skipped = created.skipped_mastered_topics.length;
       setNotice(
-        created.skipped_mastered_topics.length > 0
-          ? `已生成「${created.title}」，自动跳过 ${created.skipped_mastered_topics.length} 个已掌握考点，主攻高频易错薄弱点。`
-          : `已生成「${created.title}」（共 ${created.questions.length} 题），作答后系统将自动进化掌握度画像。`,
+        `${generated}「${created.title}」（共 ${created.questions.length} 题）${skipped > 0 ? `，暂时跳过 ${skipped} 个未到期的已掌握考点` : ''}。`,
       );
-      await loadDashboard(courseId);
-      setSelectedMockId(created.id);
+      await loadDashboard();
+      setSelectedMockId(prev => prev && selectedMockId && prev !== selectedMockId ? prev : created.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : '生成模拟预测卷失败');
     } finally {
@@ -135,7 +151,7 @@ export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
 
   function handleHeatmapEvolved(nextHeatmap: HeatmapReport, attempt: PracticeAttempt) {
     setDashboard(prev => {
-      if (!prev) return prev;
+      if (!prev || attempt.course_id !== courseId || !prev.mock_exams.some(m => m.id === attempt.mock_exam_id)) return prev;
       return {
         ...prev,
         heatmap: nextHeatmap,
@@ -184,7 +200,7 @@ export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
         </div>
       </section>
 
-      {error ? <p role="alert" className="banner error">{error}</p> : null}
+      {error || courseError ? <p role="alert" className="banner error">{error ?? courseError}</p> : null}
       {notice ? <p role="status" className="banner info">{notice}</p> : null}
 
       {dashboard && hm ? (
@@ -206,9 +222,9 @@ export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
               <p className="hint">连续做对 2 次将晋升为已掌握</p>
             </article>
             <article className="card">
-              <h2>✅ 已掌握（自动免重）</h2>
+              <h2>✅ 已掌握考点</h2>
               <p className="metric" style={{ color: '#16a34a' }}>{hm.mastered_count} 个</p>
-              <p className="hint">靶向冲刺自动跳过，节省备考时间</p>
+              <p className="hint">{hm.topics.filter(t => t.mastery_status === 'mastered' && t.due_for_review).length} 个已到复习时间</p>
             </article>
           </section>
 
@@ -223,8 +239,8 @@ export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
               <h2>四维溯源考点热力图 & 个人掌握度演进</h2>
               <div className="live-controls">
                 <select aria-label="模拟卷出题模式" value={mode} onChange={e => setMode(e.target.value as typeof mode)}>
-                  <option value="weakness_sprint">🎯 薄弱项靶向冲刺（跳过已掌握）</option>
-                  <option value="full_mock">📝 全真模拟（≤10%已掌握防遗忘）</option>
+                  <option value="weakness_sprint">🎯 薄弱与到期考点冲刺</option>
+                  <option value="full_mock">📝 全真模拟（未到期的已掌握考点 ≤10%）</option>
                 </select>
                 <select aria-label="模拟卷题型组合" value={mixedFinal ? 'mixed' : 'adaptive'} onChange={e => setMixedFinal(e.target.value === 'mixed')}>
                   <option value="adaptive">默认题型（按历年分布）</option>
@@ -273,7 +289,7 @@ export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
                           <small className="hint">作答 {t.attempts} 次 · 连对 {t.consecutive_correct}</small>
                         </td>
                         <td>
-                          <span className={`status-pill ${badge.cls}`}>{badge.label}</span>
+                          <span className={`status-pill ${badge.cls}`}>{t.mastery_status === 'mastered' && t.due_for_review ? '✅ 已掌握 · 到期复习' : badge.label}</span>
                           {t.error_patterns.length > 0 ? (
                             <div className="diff-chips">
                               {t.error_patterns.map((ep, i) => <span key={i} className="diff-chip warn">错因：{ep}</span>)}
@@ -298,6 +314,15 @@ export function ExamView({ endpoint }: { endpoint: CoreEndpoint }) {
               </table>
             </div>
           </section>
+
+          <ExamSprintPanel
+            endpoint={endpoint}
+            courseId={courseId}
+            suggestedTopics={hm.topics.filter(t => t.mastery_status !== 'mastered' || t.due_for_review).map(t => t.topic)}
+            onExamReady={examId => {
+              void loadDashboard().then(() => setSelectedMockId(examId));
+            }}
+          />
 
           {dashboard.mock_exams.length > 1 ? (
             <div className="review-toolbar">

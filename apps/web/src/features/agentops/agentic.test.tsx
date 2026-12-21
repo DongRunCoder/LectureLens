@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi } from 'vitest';
 import { AgentOpsView } from './AgentOpsView';
@@ -11,6 +11,58 @@ const endpoint = { baseUrl: 'http://127.0.0.1:41234', token: 'tok-agentic' };
 describe('LectureLens v2 Agentic UI Views', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('scopes alias proposals to the selected course and discards older trace responses', async () => {
+    const reply = (data: unknown) => Response.json(data);
+    const traces = ['first', 'second'].map(id => ({
+      id, agent_type: 'rsi_evolve', input_summary: `trace request ${id}`,
+      status: 'ok', total_steps: 1, latency_ms: 1, estimated_cost: 0,
+    }));
+    const detail = (i: number) => reply({
+      run: traces[i],
+      spans: [{ id: `span-${i}`, seq_index: 1, name: `trace result ${i}`, span_type: 'verify', status: 'ok', latency_ms: 0 }],
+    });
+    let respondFirst!: (res: Response) => void;
+    const delayed = new Promise<Response>(resolve => { respondFirst = resolve; });
+    let evolvedRequest: unknown;
+    const draft = {
+      id: 'draft', status: 'draft', target_type: 'codeact_macro', target_id: '',
+      summary_zh: '草稿已保存。', baseline_score: 0, best_score: 0, cost_usd: 0,
+      candidates: [{ id: 'draft-gen', generation: 1, decision: 'draft', decision_reason: '等待行为评测', patch_diff: 'print(1)' }],
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      switch (path) {
+        case '/api/v1/agent/traces': return reply({ runs: traces });
+        case '/api/v1/agent/traces/first': return delayed;
+        case '/api/v1/agent/traces/second': return detail(1);
+        case '/api/v1/evals/runs': return reply({ runs: [] });
+        case '/api/v1/skills': return reply({ skills: [{ id: 'custom-academic', name: 'Custom' }] });
+        case '/api/v1/courses': return reply({ courses: [{ id: 'c1', code: 'FIN401', title: 'Alpha' }, { id: 'c2', code: 'FIN402', title: 'Beta' }] });
+        case '/api/v1/rsi/cycles': return reply({ cycles: [draft] });
+        case '/api/v1/rsi/signals': return reply({ signals: [] });
+        case '/api/v1/rsi/rules': return reply({ rules: [] });
+        case '/api/v1/rsi/evolve':
+          evolvedRequest = JSON.parse(String(init?.body));
+          return reply(draft);
+        default: return new Response(null, { status: 404 });
+      }
+    });
+
+    render(<AgentOpsView endpoint={endpoint} />);
+    await userEvent.click(await screen.findByText('trace request first'));
+    await userEvent.click(screen.getByText('trace request second'));
+    expect(await screen.findByText(/trace result 1/)).toBeInTheDocument();
+    await act(async () => respondFirst(detail(0)));
+    expect(screen.queryByText(/trace result 0/)).not.toBeInTheDocument();
+
+    await userEvent.selectOptions(screen.getByLabelText('RSI 进化靶点'), 'bilingual_rule');
+    await userEvent.selectOptions(screen.getByLabelText('RSI 目标课程'), 'c2');
+    await userEvent.click(screen.getByRole('button', { name: '启动有界 RSI 进化' }));
+    await waitFor(() => expect(evolvedRequest).toMatchObject({ target_type: 'bilingual_rule', target_id: 'c2', mode: 'offline' }));
+    expect(screen.getByText('print(1)')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /审批晋升/ })).not.toBeInTheDocument();
   });
 
   it('renders Codex MCP wizard, runs self-test, and syncs Demo Canvas sandbox', async () => {
@@ -133,6 +185,22 @@ describe('LectureLens v2 Agentic UI Views', () => {
         return ok({ runs: [] });
       }
       if (url.endsWith('/api/v1/evals/run')) {
+        const body = JSON.parse(String(init?.body));
+        if (body.mode === 'workflow') {
+          return ok({
+            id: 'business-1',
+            suite_name: 'business_workflow_v1',
+            mode: 'workflow',
+            label: 'business fixture',
+            skill_id: 'cs-algorithms-systems',
+            model: 'local-fixtures',
+            overall_score: 100,
+            metrics: { exam_grade: 100 },
+            cases: [{ id: 'business-grading', metric: 'exam_grade', name: '变式作答、AI 批改与掌握度', passed: true, score: 1, detail: 'CodeAct 确认 1/2 与 0.5 等价', duration_ms: 22 }],
+            total_cost: 0,
+            created_at: '',
+          });
+        }
         return ok({
           id: 'ev-1',
           suite_name: 'offline_core_v2',
@@ -218,6 +286,8 @@ describe('LectureLens v2 Agentic UI Views', () => {
     const { unmount } = render(<AgentOpsView endpoint={endpoint} />);
     await userEvent.click(await screen.findByRole('button', { name: '运行离线 0-Token 基准（8 项）' }));
     expect(await screen.findByText(/中查英混合 RRF 检索 Recall@3/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '运行本地业务评测（4 项）' }));
+    expect(await screen.findByText(/CodeAct 确认 1\/2 与 0.5 等价/)).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', { name: '启动有界 RSI 进化' }));
     expect(await screen.findByText(/RSI 进化完成/)).toBeInTheDocument();

@@ -1,7 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { BookmarkPlus, Eye, Square } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createGoldenCase } from '../../services/phase3Api';
+import { streamTutorTurn, type RetrievalMeta } from '../../services/streamingApi';
 import { listCourses, type Course } from '../../shared/api';
 import {
   addCourseMemory,
+  AgentApiError,
   askCourseAgent,
   buildCourseGraph,
   completeTutorSession,
@@ -11,6 +15,7 @@ import {
   fetchCourseGraph,
   fetchCourseMemory,
   fetchTutorSession,
+  fetchRAGIndexCoverage,
   indexCourseRAG,
   listSkills,
   listTutorSessions,
@@ -21,6 +26,7 @@ import {
   type CourseGraph,
   type FSRSMasteryItem,
   type MemoryItem,
+  type RAGIndexCoverage,
   type PrerequisiteChain,
   type SandboxResult,
   type SkillProfile,
@@ -28,17 +34,90 @@ import {
   type TutorSession,
 } from '../../shared/agentApi';
 import type { CoreEndpoint } from '../../shared/desktop';
+import { useWorkspace } from '../../stores/WorkspaceContext';
+import { MarkdownMath } from '../../ui/MarkdownMath';
+import { Badge, Button } from '../../ui/primitives';
 import { CrossCourseROIPanel } from './CrossCourseROIPanel';
 
 type SubTab = 'socratic' | 'rag_graph' | 'cross_roi' | 'memory_sandbox';
 
+const selfAssessmentLabels = {
+  understood: '我懂了',
+  still_confused: '仍需巩固',
+  partial: '部分理解',
+};
+
 export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
+  const ws = useWorkspace();
   const [courses, setCourses] = useState<Course[]>([]);
   const [skills, setSkills] = useState<SkillProfile[]>([]);
   const [courseId, setCourseId] = useState('');
   const [subTab, setSubTab] = useState<SubTab>('socratic');
+  const [launchedSession, setLaunchedSession] = useState<TutorSession | null>(null);
+  const [courseError, setCourseError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let current = true;
+    void Promise.all([ws.hasProvider ? Promise.resolve(ws.courses) : listCourses(endpoint), listSkills(endpoint)])
+      .then(([cs, sks]) => {
+        if (!current) return;
+        setCourses(cs);
+        setSkills(sks);
+        setCourseError(null);
+        setCourseId(prev => {
+          if (ws.hasProvider && ws.activeCourseId && cs.some(c => c.id === ws.activeCourseId)) return ws.activeCourseId;
+          return prev && cs.some(c => c.id === prev) ? prev : cs[0]?.id ?? '';
+        });
+      })
+      .catch(err => { if (current) setCourseError(err instanceof Error ? err.message : '加载课程失败'); });
+    return () => { current = false; };
+  }, [endpoint, ws.hasProvider, ws.courses, ws.activeCourseId]);
+
+  const effectiveCourseId = ws.hasProvider && ws.activeCourseId ? ws.activeCourseId : courseId;
+
+  return (
+    <CourseTutorGraph
+      key={JSON.stringify([endpoint.baseUrl, endpoint.token, effectiveCourseId])}
+      {...{ endpoint, courses: ws.hasProvider ? ws.courses : courses, skills, courseId: effectiveCourseId, subTab, setSubTab, courseError }}
+      initialSession={launchedSession?.course_id === effectiveCourseId ? launchedSession : null}
+      selectCourse={id => {
+        setLaunchedSession(null);
+        setCourseId(id);
+        if (ws.hasProvider) ws.setActiveCourseId(id);
+      }}
+      updateCourse={updated => setCourses(prev => prev.map(c => c.id === updated.id ? { ...c, skill_id: updated.skill_id } : c))}
+      startBridgeSession={sess => {
+        setLaunchedSession(sess);
+        setCourseId(sess.course_id);
+        if (ws.hasProvider) ws.setActiveCourseId(sess.course_id);
+        setSubTab('socratic');
+      }}
+    />
+  );
+}
+
+function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, subTab, setSubTab, updateCourse,
+  initialSession, startBridgeSession, courseError }: {
+  endpoint: CoreEndpoint;
+  courses: Course[];
+  skills: SkillProfile[];
+  courseId: string;
+  selectCourse: (courseId: string) => void;
+  subTab: SubTab;
+  setSubTab: (tab: SubTab) => void;
+  updateCourse: (course: Course) => void;
+  initialSession: TutorSession | null;
+  startBridgeSession: (session: TutorSession) => void;
+  courseError: string | null;
+}) {
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const mounted = useRef(false);
+  const sessionRequest = useRef(0);
+  const graphRequest = useRef(0);
+  const coverageRequest = useRef(0);
+  const traceRequest = useRef(0);
+  const memoryRequest = useRef(0);
 
   // Socratic state
   const [sessions, setSessions] = useState<TutorSession[]>([]);
@@ -48,61 +127,116 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
   const [turnInput, setTurnInput] = useState('');
   const [studentExpr, setStudentExpr] = useState('');
   const [expectedExpr, setExpectedExpr] = useState('');
+  const canRecordSelfAssessment = messages.some(message => message.role === 'user' && message.content.trim()) &&
+    messages.some(message => message.role === 'assistant' && message.content.trim());
 
   // Agentic RAG + Concept Graph state
   const [ragQuery, setRagQuery] = useState('');
   const [ragAnswer, setRagAnswer] = useState<AgentAskResponse | null>(null);
+  const [indexCoverage, setIndexCoverage] = useState<RAGIndexCoverage | null>(null);
+  const [indexCoverageError, setIndexCoverageError] = useState(false);
   const [graph, setGraph] = useState<CourseGraph | null>(null);
   const [traceTopic, setTraceTopic] = useState('');
   const [prereqChain, setPrereqChain] = useState<PrerequisiteChain | null>(null);
 
   // Memory + CodeAct Sandbox state
   const [memories, setMemories] = useState<MemoryItem[]>([]);
+  const [nextMemoryOffset, setNextMemoryOffset] = useState(0);
+  const [loadingMemory, setLoadingMemory] = useState(false);
   const [mastery, setMastery] = useState<FSRSMasteryItem[]>([]);
   const [dueCount, setDueCount] = useState(0);
   const [memCategory, setMemCategory] = useState('preference');
   const [memContent, setMemContent] = useState('');
+  const [memGlobal, setMemGlobal] = useState(false);
   const [sandboxCode, setSandboxCode] = useState("import sympy as sp\nx = sp.Symbol('x')\nprint('d/dx(x^3 + 2x) =', sp.diff(x**3 + 2*x, x))");
   const [sandboxRes, setSandboxRes] = useState<SandboxResult | null>(null);
 
-  const loadBase = useCallback(async () => {
-    const [cs, sks] = await Promise.all([listCourses(endpoint), listSkills(endpoint)]);
-    setCourses(cs);
-    setSkills(sks);
-    setCourseId(prev => (prev && cs.some(c => c.id === prev) ? prev : cs[0]?.id ?? ''));
-  }, [endpoint]);
+  const loadIndexCoverage = useCallback(async () => {
+    if (!courseId) return;
+    const request = ++coverageRequest.current;
+    setIndexCoverageError(false);
+    try {
+      const coverage = await fetchRAGIndexCoverage(endpoint, courseId);
+      if (mounted.current && request === coverageRequest.current) setIndexCoverage(coverage);
+    } catch {
+      if (mounted.current && request === coverageRequest.current) setIndexCoverageError(true);
+    }
+  }, [courseId, endpoint]);
 
-  const loadCourseData = useCallback(async (cid: string) => {
-    if (!cid) return;
-    const [sessList, g, mem] = await Promise.all([
-      listTutorSessions(endpoint, cid).catch(() => []),
-      fetchCourseGraph(endpoint, cid).catch(() => null),
-      fetchCourseMemory(endpoint, cid).catch(() => ({ memories: [], mastery: [], due_count: 0 })),
-    ]);
-    setSessions(sessList);
-    setGraph(g);
-    setMemories(mem.memories);
-    setMastery(mem.mastery);
-    setDueCount(mem.due_count);
-    if (sessList[0]) {
-      const detail = await fetchTutorSession(endpoint, sessList[0].id).catch(() => null);
-      if (detail) {
-        setActiveSession(detail.session);
-        setMessages(detail.messages);
+  useEffect(() => {
+    if (subTab === 'rag_graph') void loadIndexCoverage();
+  }, [subTab, loadIndexCoverage]);
+
+  const loadMemory = useCallback(async (offset = 0) => {
+    if (!courseId) return;
+    const request = ++memoryRequest.current;
+    setLoadingMemory(true);
+    try {
+      const mem = await fetchCourseMemory(endpoint, courseId, offset);
+      if (!mounted.current || request !== memoryRequest.current) return;
+      setMemories(prev => offset === 0 ? mem.memories : [...prev, ...mem.memories.filter(item => !prev.some(existing => existing.id === item.id))]);
+      setNextMemoryOffset(mem.next_offset ?? 0);
+      setMastery(mem.mastery);
+      setDueCount(mem.due_count);
+    } catch (err) {
+      if (mounted.current && request === memoryRequest.current) {
+        setNotice(err instanceof Error ? err.message : '加载学习记忆失败');
       }
-    } else {
+    } finally {
+      if (mounted.current && request === memoryRequest.current) setLoadingMemory(false);
+    }
+  }, [endpoint, courseId]);
+
+  const handleSelectSession = useCallback(async (id: string, preserveDraft = false) => {
+    const request = ++sessionRequest.current;
+    if (!preserveDraft) {
       setActiveSession(null);
       setMessages([]);
+      setTurnInput('');
+      setStudentExpr('');
+      setExpectedExpr('');
     }
-  }, [endpoint]);
+    try {
+      const detail = await fetchTutorSession(endpoint, id);
+      if (request === sessionRequest.current && detail.session.id === id && detail.session.course_id === courseId) {
+        setActiveSession(detail.session);
+        setMessages(detail.messages.filter(message => message.session_id === id));
+        setSessions(prev => prev.map(session => session.id === id ? detail.session : session));
+      }
+    } catch (err) {
+      if (request === sessionRequest.current) setNotice(err instanceof Error ? err.message : '加载辅导会话失败');
+    }
+  }, [endpoint, courseId]);
 
   useEffect(() => {
-    void loadBase();
-  }, [loadBase]);
+    mounted.current = true;
+    void loadMemory();
+    if (courseId) {
+      const request = ++graphRequest.current;
+      void fetchCourseGraph(endpoint, courseId).then(g => {
+        if (mounted.current && request === graphRequest.current) setGraph(g);
+      }).catch(() => undefined);
+    }
+    return () => { mounted.current = false; };
+  }, [courseId, endpoint, loadMemory]);
 
   useEffect(() => {
-    if (courseId) void loadCourseData(courseId);
-  }, [courseId, loadCourseData]);
+    if (!courseId) return;
+    let current = true;
+    if (initialSession) {
+      setSessions(prev => [initialSession, ...prev.filter(s => s.id !== initialSession.id)]);
+      setNotice(`已从跨课 ROI 地图启动联合苏格拉底辅导：「${initialSession.topic}」`);
+      void handleSelectSession(initialSession.id);
+    }
+    const request = sessionRequest.current;
+    void listTutorSessions(endpoint, courseId).then(list => {
+      if (!current) return;
+      const owned = list.filter(session => session.course_id === courseId);
+      setSessions(prev => [...prev.filter(session => !owned.some(s => s.id === session.id)), ...owned]);
+      if (!initialSession && request === sessionRequest.current && owned[0]) void handleSelectSession(owned[0].id);
+    }).catch(err => { if (current) setNotice(err instanceof Error ? err.message : '加载辅导会话列表失败'); });
+    return () => { current = false; sessionRequest.current++; };
+  }, [courseId, endpoint, initialSession, handleSelectSession]);
 
   const currentCourse = courses.find(c => c.id === courseId);
 
@@ -111,7 +245,8 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
     setBusy(true);
     try {
       const updated = await updateCourseSkill(endpoint, courseId, nextSkillId);
-      setCourses(prev => prev.map(c => (c.id === updated.id ? { ...c, skill_id: updated.skill_id } : c)));
+      if (updated.id !== courseId) return;
+      updateCourse(updated);
       setNotice(`已为 ${updated.code} 切换学科 Skill：${nextSkillId}`);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '切换 Skill 失败');
@@ -123,13 +258,20 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
   async function handleCreateSession(e: React.FormEvent) {
     e.preventDefault();
     if (!courseId || !newTopic.trim()) return;
+    const request = ++sessionRequest.current;
     setBusy(true);
     try {
       const sess = await createTutorSession(endpoint, courseId, { topic: newTopic.trim(), mode: 'socratic' });
+      if (sess.course_id !== courseId) return;
       setNewTopic('');
-      setActiveSession(sess);
-      setMessages([]);
-      setSessions(prev => [sess, ...prev]);
+      setSessions(prev => [sess, ...prev.filter(s => s.id !== sess.id)]);
+      if (request === sessionRequest.current) {
+        setTurnInput('');
+        setStudentExpr('');
+        setExpectedExpr('');
+        setActiveSession(sess);
+        setMessages([]);
+      }
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '创建辅导会话失败');
     } finally {
@@ -137,50 +279,99 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
     }
   }
 
-  async function handleSelectSession(id: string) {
-    const detail = await fetchTutorSession(endpoint, id);
-    setActiveSession(detail.session);
-    setMessages(detail.messages);
+  const ws = useWorkspace();
+  const [streamContent, setStreamContent] = useState('');
+  const [streamReasoning, setStreamReasoning] = useState('');
+  const [lastRetrievalMeta, setLastRetrievalMeta] = useState<RetrievalMeta | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  async function handleSaveMessageGolden(messageId: string) {
+    try {
+      await createGoldenCase(endpoint, { message_id: messageId, course_id: courseId });
+      setNotice('已将该条导师回复沉淀至黄金评测集。');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '保存黄金用例失败');
+    }
   }
 
   async function handleSendTurn(opts: { request_hint?: boolean; request_reveal?: boolean } = {}) {
-    if (!activeSession || !turnInput.trim()) return;
+    if (busy || activeSession?.status !== 'active' || activeSession.course_id !== courseId || !turnInput.trim()) return;
+    const request = sessionRequest.current;
     setBusy(true);
     setNotice(null);
+    setStreamContent('');
+    setStreamReasoning('');
+    const payload = {
+      course_id: courseId,
+      message: turnInput.trim(),
+      request_hint: opts.request_hint,
+      request_reveal: opts.request_reveal,
+      student_expr: studentExpr.trim() || undefined,
+      expected_expr: expectedExpr.trim() || undefined,
+    };
     try {
-      const resp = await sendTutorTurn(endpoint, activeSession.id, {
-        message: turnInput.trim(),
-        request_hint: opts.request_hint,
-        request_reveal: opts.request_reveal,
-        student_expr: studentExpr.trim() || undefined,
-        expected_expr: expectedExpr.trim() || undefined,
-      });
+      let resp: { session: TutorSession; user_message: TutorMessage; reply_message: TutorMessage; compacted_now: boolean; retrieval_meta?: RetrievalMeta };
+      if (ws.hasProvider) {
+        const controller = new AbortController();
+        streamAbortRef.current = controller;
+        try {
+          resp = await streamTutorTurn(endpoint, activeSession.id, payload, {
+            onReasoningDelta: d => setStreamReasoning(prev => prev + d),
+            onContentDelta: (d, meta) => setStreamContent(prev => (meta.replace ? d : prev + d)),
+          }, controller.signal);
+        } catch (streamErr) {
+          if (controller.signal.aborted) {
+            setNotice('已停止流式生成。');
+            return;
+          }
+          resp = await sendTutorTurn(endpoint, activeSession.id, payload);
+        } finally {
+          streamAbortRef.current = null;
+        }
+      } else {
+        resp = await sendTutorTurn(endpoint, activeSession.id, payload);
+      }
+      if (request !== sessionRequest.current || resp.session.id !== activeSession.id || resp.session.course_id !== courseId) return;
       setTurnInput('');
+      setStreamContent('');
+      setStreamReasoning('');
+      if (resp.retrieval_meta) setLastRetrievalMeta(resp.retrieval_meta);
       setActiveSession(resp.session);
-      setMessages(prev => [...prev, resp.user_message, resp.reply_message]);
+      setMessages(prev => [...prev, ...[resp.user_message, resp.reply_message].filter(message => message.session_id === activeSession.id)]);
       if (resp.compacted_now) {
         setNotice('已自动触发长会话上下文压缩（Context Compaction），历史核心要点已保存。');
       }
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : '发送辅导消息失败');
+      if (request === sessionRequest.current) {
+        setNotice(err instanceof Error ? err.message : '发送辅导消息失败');
+        if (err instanceof AgentApiError && err.status === 409) await handleSelectSession(activeSession.id, true);
+      }
     } finally {
       setBusy(false);
     }
   }
 
   async function handleCompleteSession(outcome: 'understood' | 'still_confused') {
-    if (!activeSession) return;
+    if (busy || !canRecordSelfAssessment || activeSession?.status !== 'active' || activeSession.course_id !== courseId) return;
+    const request = sessionRequest.current;
     setBusy(true);
     try {
       const res = await completeTutorSession(
         endpoint,
         activeSession.id,
         outcome,
-        outcome === 'understood' ? '苏格拉底引导下独立完成推导' : '前置概念仍需强化练习',
+        '',
+        courseId,
       );
+      if (request !== sessionRequest.current || res.session.id !== activeSession.id || res.session.course_id !== courseId) return;
       setActiveSession(res.session);
-      setNotice(`已回写 FSRS 记忆模型：「${res.evolved_topic.topic}」掌握度 ${(res.evolved_topic.mastery_score * 100).toFixed(0)}%，稳定性 S=${res.evolved_topic.fsrs_stability}d`);
-      await loadCourseData(courseId);
+      setSessions(prev => prev.map(s => s.id === res.session.id ? res.session : s));
+      setNotice(res.session.self_assessment ? '已保存辅导自评。' : '已结束辅导会话。');
+    } catch (err) {
+      if (request === sessionRequest.current) {
+        setNotice(err instanceof Error ? err.message : '结算辅导会话失败');
+        if (err instanceof AgentApiError && err.status === 409) await handleSelectSession(activeSession.id, true);
+      }
     } finally {
       setBusy(false);
     }
@@ -206,11 +397,17 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
     setBusy(true);
     try {
       const rep = await indexCourseRAG(endpoint, courseId);
-      setNotice(
-        rep.degraded_reason
-          ? rep.degraded_reason
-          : `云端向量索引完成：新增 ${rep.embedded_new} 条，SHA-256 缓存跳过 ${rep.skipped_cached} 条（总计 ${rep.total_items}）。`,
-      );
+      void loadIndexCoverage();
+      if (rep.degraded_reason) {
+        setNotice(rep.degraded_reason);
+      } else if (!rep.total_items) {
+        setNotice('当前课程暂无可建立向量索引的资料。');
+      } else {
+        const provider = rep.provider === 'siliconflow' ? '硅基流动' : rep.provider === 'qwen' ? '阿里云百炼' : '自定义端点';
+        const fallback = rep.failover_log?.length ? '已切换至备用服务。' : '';
+        const resumed = rep.resumed_passages ? `从上次重建进度继续，复用 ${rep.resumed_passages} 段已编码内容。` : '';
+        setNotice(`${fallback}${provider}（${rep.model}）向量索引已启用。新写入 ${rep.embedded_new} 条，复用 ${rep.skipped_cached} 条。${resumed}`);
+      }
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '向量索引失败');
     } finally {
@@ -220,11 +417,17 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
 
   async function handleBuildGraph() {
     if (!courseId) return;
+    const request = ++graphRequest.current;
     setBusy(true);
     try {
       const g = await buildCourseGraph(endpoint, courseId);
+      if (request !== graphRequest.current) return;
       setGraph(g);
-      setNotice(`前置知识图谱更新完成：${g.nodes.length} 个概念节点，${g.edges.length} 条依赖边。`);
+      traceRequest.current++;
+      setPrereqChain(null);
+      setNotice(`前置知识图谱更新完成，共 ${g.nodes.length} 个概念节点和 ${g.edges.length} 条关系。`);
+    } catch (err) {
+      if (request === graphRequest.current) setNotice(err instanceof Error ? err.message : '图谱更新失败');
     } finally {
       setBusy(false);
     }
@@ -233,16 +436,25 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
   async function handleTracePrereq(e: React.FormEvent) {
     e.preventDefault();
     if (!courseId || !traceTopic.trim()) return;
-    const chain = await traceConceptPrerequisites(endpoint, courseId, traceTopic.trim());
-    setPrereqChain(chain);
+    const request = ++traceRequest.current;
+    try {
+      const chain = await traceConceptPrerequisites(endpoint, courseId, traceTopic.trim());
+      if (request === traceRequest.current) setPrereqChain(chain);
+    } catch (err) {
+      if (request === traceRequest.current) setNotice(err instanceof Error ? err.message : '溯源前置失败');
+    }
   }
 
   async function handleAddMemory(e: React.FormEvent) {
     e.preventDefault();
     if (!courseId || !memContent.trim()) return;
-    await addCourseMemory(endpoint, courseId, { category: memCategory, content: memContent.trim() });
-    setMemContent('');
-    await loadCourseData(courseId);
+    try {
+      await addCourseMemory(endpoint, courseId, { category: memCategory, content: memContent.trim(), global: memGlobal });
+      setMemContent('');
+      await loadMemory();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '保存学习记忆失败');
+    }
   }
 
   async function handleRunSandbox() {
@@ -260,7 +472,7 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
       <section className="card toolbar-row" aria-label="AI 导师课程与学科 Skill 选择">
         <label className="inline-field">
           当前课程
-          <select value={courseId} onChange={e => setCourseId(e.target.value)} aria-label="选择辅导课程">
+          <select value={courseId} onChange={e => selectCourse(e.target.value)} aria-label="选择辅导课程">
             {courses.length === 0 ? <option value="">请先创建或从 Canvas 同步课程</option> : null}
             {courses.map(c => (
               <option key={c.id} value={c.id}>{c.code} · {c.title}</option>
@@ -298,6 +510,7 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
         </div>
       </section>
 
+      {courseError ? <p role="alert" className="banner error">{courseError}</p> : null}
       {notice ? <p role="status" className="banner info">{notice}</p> : null}
 
       {subTab === 'socratic' ? (
@@ -316,7 +529,9 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
             <ul className="item-list">
               {sessions.map(s => (
                 <li key={s.id} className={activeSession?.id === s.id ? 'list-item active' : 'list-item'}>
-                  <button type="button" className="link-btn" onClick={() => void handleSelectSession(s.id)}>
+                  <button type="button" className="link-btn" disabled={busy} onClick={() => {
+                    if (s.id !== activeSession?.id) void handleSelectSession(s.id);
+                  }}>
                     <strong>{s.topic}</strong>
                     <span className="hint">L{s.hint_level}/3 · {s.status}</span>
                   </button>
@@ -329,31 +544,128 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
           <article className="card">
             <div className="section-head">
               <h2>{activeSession ? `${activeSession.topic} · 脚手架 L${activeSession.hint_level}/3` : '苏格拉底对话区'}</h2>
-              {activeSession ? (
+              {activeSession?.status === 'active' ? (
                 <div className="btn-row">
-                  <button type="button" className="btn secondary small" disabled={busy} onClick={() => void handleCompleteSession('understood')}>
-                    ✅ 我懂了（回写 FSRS）
+                  <button type="button" className="btn secondary small" disabled={busy || !canRecordSelfAssessment} onClick={() => void handleCompleteSession('understood')}>
+                    ✅ 我懂了（自评）
                   </button>
-                  <button type="button" className="btn secondary small" disabled={busy} onClick={() => void handleCompleteSession('still_confused')}>
+                  <button type="button" className="btn secondary small" disabled={busy || !canRecordSelfAssessment} onClick={() => void handleCompleteSession('still_confused')}>
                     ❓ 仍需巩固
                   </button>
                 </div>
               ) : null}
             </div>
+            {activeSession?.skill_revision ? (
+              <p className="hint">
+                本会话 Skill <code>{activeSession.effective_skill_id ?? activeSession.skill_id}</code>{' '}
+                v{activeSession.skill_version} · <code>{activeSession.skill_revision.slice(0, 10)}</code>
+                {activeSession.effective_skill_id && activeSession.effective_skill_id !== activeSession.skill_id
+                  ? '。原 Skill 已找不到，已为后续回合固定通用策略。'
+                  : null}
+              </p>
+            ) : activeSession ? (
+              <p className="hint">
+                此旧会话未记录 Skill 修订。{activeSession.status === 'active' ? '下一轮将固定当时使用的版本。' : null}
+              </p>
+            ) : null}
+            {activeSession?.status === 'active' && !canRecordSelfAssessment ? (
+              <p className="hint">完成一轮辅导对话后可记录自评。</p>
+            ) : null}
             {activeSession?.compacted_summary ? (
               <p className="hint">📦 上下文压缩摘要：{activeSession.compacted_summary}</p>
             ) : null}
             <div className="chat-stream">
               {messages.map(m => (
                 <div key={m.id} className={m.role === 'user' ? 'chat-bubble user' : 'chat-bubble assistant'}>
-                  <div className="hint">{m.role === 'user' ? '你' : `AI 导师 · L${m.hint_level}`}</div>
-                  <pre className="pre-wrap">{m.content}</pre>
-                  {m.verification ? <p className="badge">{m.verification.diagnostic_zh}</p> : null}
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <span className="hint">{m.role === 'user' ? '你' : `AI 导师 · L${m.hint_level}`}</span>
+                    {m.role === 'assistant' && ws.hasProvider ? (
+                      <Button size="xs" variant="ghost" onClick={() => void handleSaveMessageGolden(m.id)}>
+                        <BookmarkPlus className="w-3 h-3" /> 加为黄金用例
+                      </Button>
+                    ) : null}
+                  </div>
+                  <MarkdownMath
+                    content={m.content}
+                    onCitationClick={hit => {
+                      if (!ws.hasProvider) return;
+                      const matched = (m.citations ?? []).find(c =>
+                        (hit.pageNo && c.page_no === hit.pageNo) ||
+                        (hit.timestampMs !== undefined && c.timestamp_ms !== undefined && Math.abs(c.timestamp_ms - hit.timestampMs) < 15000),
+                      );
+                      ws.openCitationPreview({
+                        kind: hit.pageNo ? 'slide' : 'transcript',
+                        citation: hit.raw,
+                        title: matched?.title,
+                        snippet: matched?.snippet,
+                        documentId: matched?.source_id,
+                        pageNo: hit.pageNo ?? matched?.page_no,
+                        lectureId: matched?.lecture_id,
+                        timestampMs: hit.timestampMs ?? matched?.timestamp_ms,
+                      });
+                    }}
+                  />
+                  {m.citations?.length > 0 && ws.hasProvider ? (
+                    <div className="flex flex-wrap gap-1.5 mt-2">
+                      {m.citations.slice(0, 6).map((c, idx) => (
+                        <button
+                          key={`${c.citation}-${idx}`}
+                          type="button"
+                          onClick={() => ws.openCitationPreview({
+                            kind: c.kind === 'transcript' ? 'transcript' : 'slide',
+                            citation: c.citation,
+                            title: c.title,
+                            snippet: c.snippet,
+                            documentId: c.source_id,
+                            pageNo: c.page_no,
+                            lectureId: c.lecture_id,
+                            timestampMs: c.timestamp_ms,
+                          })}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-[var(--ll-accent-soft)] text-[var(--ll-accent)] border-0 cursor-pointer hover:opacity-85"
+                        >
+                          <Eye className="w-3 h-3" /> {c.citation}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  {m.verification ? <p className="badge mt-1.5">{m.verification.diagnostic_zh}</p> : null}
                 </div>
               ))}
+              {busy && (streamReasoning || streamContent) ? (
+                <div className="chat-bubble assistant">
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <span className="hint">AI 导师 · 实时流式生成中…</span>
+                    <Button size="xs" variant="danger" onClick={() => streamAbortRef.current?.abort()}>
+                      <Square className="w-3 h-3" /> 停止生成
+                    </Button>
+                  </div>
+                  {streamReasoning ? (
+                    <details open className="mb-2 p-2 rounded-lg bg-[var(--ll-surface)] border border-[var(--ll-border)] text-[12px]">
+                      <summary className="cursor-pointer font-medium text-[var(--ll-muted)]">DeepSeek 深度思考过程</summary>
+                      <p className="mt-1 mb-0 whitespace-pre-wrap text-[var(--ll-muted)]">{streamReasoning}</p>
+                    </details>
+                  ) : null}
+                  {streamContent ? <MarkdownMath content={streamContent} /> : null}
+                </div>
+              ) : null}
             </div>
-            {activeSession ? (
+            {lastRetrievalMeta ? (
+              <div className="flex flex-wrap gap-1.5 mt-1">
+                <Badge tone={lastRetrievalMeta.reranked ? 'success' : 'neutral'}>
+                  {lastRetrievalMeta.reranked ? `Reranker 精排 (${lastRetrievalMeta.model ?? 'bge-reranker'})` : 'RRF 混合检索'}
+                </Badge>
+                <Badge>召回候选 {lastRetrievalMeta.candidates} 条</Badge>
+              </div>
+            ) : null}
+            {activeSession?.status === 'resolved' ? (
+              <p className="hint">
+                {activeSession.self_assessment ? `辅导自评 · ${selfAssessmentLabels[activeSession.self_assessment]}。` : '此会话已结算。'}
+                可开启新会话继续辅导。
+              </p>
+            ) : null}
+            {activeSession?.status === 'active' ? (
               <div className="stack-sm">
+                <p className="hint">辅导自评仅保存到会话。刷题记录用于更新掌握度和复习安排。</p>
                 <textarea
                   rows={2}
                   value={turnInput}
@@ -385,6 +697,17 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
                 重建云端向量索引
               </button>
             </div>
+            {courseId && (
+              <p className="hint" aria-live="polite">
+                {indexCoverageError ? '暂时无法读取向量索引覆盖率。'
+                  : !indexCoverage ? '正在读取向量索引覆盖率…'
+                  : indexCoverage.targets.length === 0 ? '未配置云端向量服务，当前使用本地检索。'
+                  : <>向量索引已覆盖 {indexCoverage.indexed_items}/{indexCoverage.total_items} 个来源（课件页或录音片段）
+                    {indexCoverage.targets.find(target => target.active)?.model
+                      ? `，当前启用 ${indexCoverage.targets.find(target => target.active)?.model}` : ''}
+                    {indexCoverage.indexed_items < indexCoverage.total_items ? '。重建索引可补齐未覆盖内容，本地关键词检索仍可用。' : '。'}</>}
+              </p>
+            )}
             <form className="inline-form" onSubmit={e => void handleAgentAsk(e)}>
               <input
                 value={ragQuery}
@@ -397,14 +720,16 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
             {ragAnswer ? (
               <div className="stack-sm">
                 <p className="hint">
-                  模式：<code>{ragAnswer.retrieval_mode}</code> · 工具步：{ragAnswer.tool_steps.join(' → ') || 'direct'} · 引用忠实度：
-                  <strong>{(ragAnswer.citation_audit.faithfulness_score * 100).toFixed(0)}%</strong>
+                  模式：<code>{ragAnswer.retrieval_mode}</code> · 工具步：{ragAnswer.tool_steps.join(' → ') || 'direct'} · 引用标签匹配率：
+                  <strong>{ragAnswer.citation_audit.verified_citations.length + ragAnswer.citation_audit.unverified_citations.length > 0
+                    ? `${(ragAnswer.citation_audit.faithfulness_score * 100).toFixed(0)}%`
+                    : '无行内引用'}</strong>
                 </p>
                 <pre className="pre-wrap">{ragAnswer.answer_zh}</pre>
                 {ragAnswer.citations.length > 0 ? (
-                  <ul className="item-list">
+                  <ul className="item-list" aria-label="本次检索材料">
                     {ragAnswer.citations.slice(0, 5).map(c => (
-                      <li key={c.citation} className="list-item">
+                      <li key={c.source_id ?? c.citation} className="list-item">
                         <strong>{c.citation}</strong> <span className="hint">RRF={c.rrf_score}{c.vector_score ? ` · Vec=${c.vector_score}` : ''}</span>
                       </li>
                     ))}
@@ -455,12 +780,7 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
         <CrossCourseROIPanel
           endpoint={endpoint}
           onStartTutorSession={sess => {
-            setCourseId(sess.course_id);
-            setActiveSession(sess);
-            setMessages([]);
-            setSessions(prev => [sess, ...prev]);
-            setSubTab('socratic');
-            setNotice(`已从跨课 ROI 地图启动联合苏格拉底辅导：「${sess.topic}」`);
+            if (mounted.current && courses.some(course => course.id === sess.course_id)) startBridgeSession(sess);
           }}
         />
       ) : null}
@@ -479,7 +799,7 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
                   <span className="hint">S={m.fsrs_stability}d · D={m.fsrs_difficulty} · Lapses={m.fsrs_lapses}</span>
                 </li>
               ))}
-              {mastery.length === 0 ? <li className="hint">完成刷题或苏格拉底辅导后自动生成 FSRS 遗忘曲线。</li> : null}
+              {mastery.length === 0 ? <li className="hint">完成刷题后自动生成 FSRS 遗忘曲线。</li> : null}
             </ul>
 
             <h3>个人学习画像记忆</h3>
@@ -491,16 +811,20 @@ export function TutorGraphView({ endpoint }: { endpoint: CoreEndpoint }) {
                 <option value="phonetic_gap">听课口音盲区</option>
               </select>
               <input value={memContent} onChange={e => setMemContent(e.target.value)} placeholder="如：先看几何直觉再看证明" />
+              <label><input type="checkbox" checked={memGlobal} onChange={e => setMemGlobal(e.target.checked)} /> 所有课程通用</label>
               <button type="submit" className="btn primary small" disabled={!courseId}>记住</button>
             </form>
             <ul className="item-list">
               {memories.map(m => (
                 <li key={m.id} className="list-item">
-                  <span><code>{m.category}</code> {m.content}（置信 {(m.confidence * 100).toFixed(0)}%）</span>
-                  <button type="button" className="btn secondary small" onClick={() => void deleteMemoryItem(endpoint, m.id).then(() => loadCourseData(courseId))}>删除</button>
+                  <span><code>{m.category}</code> {!m.course_id ? '通用 · ' : ''}{m.content}（置信 {(m.confidence * 100).toFixed(0)}%）</span>
+                  <button type="button" className="btn secondary small" onClick={() => void deleteMemoryItem(endpoint, m.id).then(() => loadMemory()).catch(err => setNotice(err instanceof Error ? err.message : '删除学习记忆失败'))}>删除</button>
                 </li>
               ))}
             </ul>
+            {nextMemoryOffset > 0 ? (
+              <button type="button" className="btn secondary small" disabled={loadingMemory} onClick={() => void loadMemory(nextMemoryOffset)}>加载更多记忆</button>
+            ) : null}
           </article>
 
           <article className="card">

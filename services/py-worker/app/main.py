@@ -15,7 +15,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from pydantic import BaseModel, Field
 
-from app.asr import ASREngineNotInstalledError, WhisperEngine
+from app.asr import ASREngineNotInstalledError, WhisperEngine, audio_duration_ms
 from app.documents import DocumentValidationError, parse_document
 from app.sandbox import run_sandboxed_python
 from app.vision import VisionEnhancer
@@ -27,10 +27,29 @@ class TranscribePayload(BaseModel):
     initial_prompt: str = Field(default="", max_length=2000)
 
 
+class VadPayload(TranscribePayload):
+    audio_path: str = Field(default="", max_length=4096)
+    pcm: str = Field(default="", max_length=128000)
+
+
+class AudioProbePayload(BaseModel):
+    audio_path: str = Field(min_length=1, max_length=4096)
+
+
 class ParseDocumentPayload(BaseModel):
     file_path: str = Field(min_length=1, max_length=1024)
     vision_base_url: str = Field(default="", max_length=512)
     vision_model: str = Field(default="", max_length=128)
+    text_only: bool = False
+    page_numbers: list[int] | None = Field(default=None, min_length=1, max_length=8)
+    page_start: int | None = Field(default=None, ge=1, le=300)
+    page_limit: int = Field(default=16, ge=1, le=16)
+
+
+class PreviewPayload(BaseModel):
+    file_path: str = Field(min_length=1, max_length=4096)
+    page_no: int = Field(ge=1, le=300)
+    image_no: int | None = Field(default=None, ge=1, le=1000)
 
 
 class OCRImagePayload(BaseModel):
@@ -50,6 +69,7 @@ def detect_capabilities() -> dict[str, bool]:
         "pdf": importlib.util.find_spec("fitz") is not None,
         "rapidocr": importlib.util.find_spec("rapidocr_onnxruntime") is not None,
         "faster_whisper": importlib.util.find_spec("faster_whisper") is not None,
+        "local_vad": all(importlib.util.find_spec(name) is not None for name in ("faster_whisper", "onnxruntime")),
         "sympy": importlib.util.find_spec("sympy") is not None,
         "numpy": importlib.util.find_spec("numpy") is not None,
         "codeact_sandbox": True,
@@ -62,12 +82,12 @@ def create_app(
     asr_engine: WhisperEngine | None = None,
     vision_enhancer: VisionEnhancer | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="LectureLens Python Worker", version="0.1.0", docs_url=None, redoc_url=None)
+    app = FastAPI(title="LectureLens Python Worker", version=os.environ.get("LECTURE_LENS_VERSION", "dev"), docs_url=None, redoc_url=None)
     capabilities = detect_capabilities()
     engine = asr_engine or WhisperEngine()
     enhancer = vision_enhancer or VisionEnhancer()
 
-    def verify_bearer(authorization: str | None = Header(default=None)) -> None:
+    async def verify_bearer(authorization: str | None = Header(default=None)) -> None:
         prefix = "Bearer "
         if not authorization or not authorization.startswith(prefix):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="missing_bearer_token")
@@ -76,8 +96,18 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid_bearer_token")
 
     @app.get("/healthz", dependencies=[Depends(verify_bearer)])
-    def healthz() -> dict[str, object]:
-        return {"status": "ok", "version": "0.1.0", "capabilities": capabilities}
+    async def healthz() -> dict[str, object]:
+        return {"status": "ok", "version": app.version, "capabilities": capabilities}
+
+    @app.post("/v1/asr/duration", dependencies=[Depends(verify_bearer)])
+    def probe_audio(payload: AudioProbePayload) -> dict[str, int]:
+        try:
+            return {"duration_ms": audio_duration_ms(payload.audio_path)}
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "invalid_audio", "message": "无法读取音频时长。"},
+            ) from exc
 
     @app.post("/v1/asr/transcribe", dependencies=[Depends(verify_bearer)])
     def transcribe_audio(payload: TranscribePayload) -> dict[str, object]:
@@ -109,23 +139,55 @@ def create_app(
                 detail={"code": "asr_failed", "message": "本地 Whisper 转写失败。"},
             )
 
+    @app.post("/v1/asr/vad-transcribe", dependencies=[Depends(verify_bearer)])
+    def vad_transcribe(payload: VadPayload) -> dict[str, object]:
+        if payload.audio_path and not payload.pcm:
+            return transcribe_audio(payload)
+        if not payload.pcm or payload.audio_path:
+            raise HTTPException(status_code=400, detail="invalid_audio")
+        try:
+            return {"segments": engine.transcribe_pcm(payload.pcm, payload.language, payload.initial_prompt)}
+        except ValueError:
+            raise HTTPException(status_code=400, detail="invalid_audio") from None
+        except ASREngineNotInstalledError:
+            raise HTTPException(status_code=503, detail={"code": "asr_engine_not_installed"}) from None
+        except Exception:
+            raise HTTPException(status_code=500, detail="asr_failed") from None
+
+    @app.post("/v1/documents/preview", dependencies=[Depends(verify_bearer)])
+    def preview_endpoint(payload: PreviewPayload) -> dict[str, object]:
+        from app.preview import preview
+        try:
+            return preview(payload.file_path, payload.page_no, payload.image_no)
+        except Exception:
+            raise HTTPException(status_code=400, detail="invalid_preview") from None
+
     @app.post("/v1/documents/parse", dependencies=[Depends(verify_bearer)])
     def parse_doc_endpoint(
         payload: ParseDocumentPayload,
+        x_deepseek_ocr_model: str = Header(default=""),
+        x_siliconflow_ocr_model: str = Header(default=""),
+        x_dashscope_ocr_model: str = Header(default=""),
         x_vision_api_key: str | None = Header(default=None),
         x_deepseek_api_key: str | None = Header(default=None),
         x_siliconflow_api_key: str | None = Header(default=None),
     ) -> dict[str, object]:
         try:
-            return parse_document(
+            scoped = enhancer.with_models(x_deepseek_ocr_model, x_siliconflow_ocr_model)
+            result = parse_document(
                 file_path=payload.file_path,
-                enhancer=enhancer,
+                enhancer=scoped,
                 vision_api_key=x_vision_api_key or "",
                 vision_base_url=payload.vision_base_url,
-                vision_model=payload.vision_model,
+                vision_model=x_dashscope_ocr_model or payload.vision_model,
                 deepseek_api_key=x_deepseek_api_key or "",
                 siliconflow_api_key=x_siliconflow_api_key or "",
+                text_only=payload.text_only,
+                page_numbers=payload.page_numbers,
+                page_start=payload.page_start,
+                page_limit=payload.page_limit,
             )
+            return {**result, "ocr_attempts": scoped.attempts}
         except DocumentValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -140,6 +202,9 @@ def create_app(
     @app.post("/v1/ocr/image", dependencies=[Depends(verify_bearer)])
     def ocr_image_endpoint(
         payload: OCRImagePayload,
+        x_deepseek_ocr_model: str = Header(default=""),
+        x_siliconflow_ocr_model: str = Header(default=""),
+        x_dashscope_ocr_model: str = Header(default=""),
         x_vision_api_key: str | None = Header(default=None),
         x_deepseek_api_key: str | None = Header(default=None),
         x_siliconflow_api_key: str | None = Header(default=None),
@@ -174,14 +239,15 @@ def create_app(
             "mime_type": mime,
             "vision_api_key": x_vision_api_key or "",
             "vision_base_url": payload.vision_base_url,
-            "vision_model": payload.vision_model,
+            "vision_model": x_dashscope_ocr_model or payload.vision_model,
         }
         if x_deepseek_api_key:
             kwargs["deepseek_api_key"] = x_deepseek_api_key
         if x_siliconflow_api_key:
             kwargs["siliconflow_api_key"] = x_siliconflow_api_key
-        md, parse_source, usage = enhancer.enhance_image(**kwargs)  # type: ignore[arg-type]
-        return {"ocr_markdown": md, "parse_source": parse_source, "usage": usage}
+        scoped = enhancer.with_models(x_deepseek_ocr_model, x_siliconflow_ocr_model)
+        md, parse_source, usage = scoped.enhance_image(**kwargs)  # type: ignore[arg-type]
+        return {"ocr_markdown": md, "parse_source": parse_source, "usage": usage, "ocr_attempts": scoped.attempts}
 
     @app.post("/v1/sandbox/exec", dependencies=[Depends(verify_bearer)])
     def sandbox_exec_endpoint(payload: SandboxExecPayload) -> dict[str, object]:
@@ -189,7 +255,7 @@ def create_app(
         return result.to_dict()
 
     @app.post("/shutdown", dependencies=[Depends(verify_bearer)])
-    def shutdown() -> dict[str, str]:
+    async def shutdown() -> dict[str, str]:
         if on_shutdown is not None:
             threading.Timer(0.05, on_shutdown).start()
         return {"status": "shutting_down"}
@@ -252,6 +318,7 @@ def main() -> None:
         await orig_startup(sockets=sockets)
         banner = {
             "event": "ready",
+            "version": app.version,
             "host": "127.0.0.1",
             "port": actual_port,
             "pid": os.getpid(),

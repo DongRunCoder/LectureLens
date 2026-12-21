@@ -1,6 +1,10 @@
 package llm
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
+)
 
 // ModelRate defines estimated pricing per 1,000,000 tokens.
 type ModelRate struct {
@@ -10,7 +14,21 @@ type ModelRate struct {
 	Currency            string
 }
 
+const referenceCNYPerUSD = 7.0
+
+// Reference Beijing DashScope and SiliconFlow peak list rates for DeepSeek V4.1 Flash.
+// https://help.aliyun.com/zh/model-studio/deepseek-v4-1-flash
+// https://www.siliconflow.cn/pricing
+var deepSeekFlashChinaPeakRate = ModelRate{
+	InputCacheHitPer1M:  0.04 / referenceCNYPerUSD,
+	InputCacheMissPer1M: 2 / referenceCNYPerUSD,
+	OutputPer1M:         8 / referenceCNYPerUSD,
+	Currency:            "USD",
+}
+
 var defaultRates = map[string]ModelRate{
+	"deepseek-flash":  {0.006, 0.30, 1.20, "USD"},
+	"deepseek-v4-pro": {0.044, 1.32, 3.96, "USD"},
 	// Reference public DeepSeek API rates (USD per 1M tokens).
 	"deepseek-chat": {
 		InputCacheHitPer1M:  0.07,
@@ -24,6 +42,8 @@ var defaultRates = map[string]ModelRate{
 		OutputPer1M:         2.19,
 		Currency:            "USD",
 	},
+	secrets.DefaultDashScopeChatModel:                    deepSeekFlashChinaPeakRate,
+	strings.ToLower(secrets.DefaultSiliconFlowChatModel): deepSeekFlashChinaPeakRate,
 	// Reference Alibaba Cloud DashScope Qwen-VL rates (USD equivalent per 1M tokens).
 	"qwen-vl-plus": {
 		InputCacheHitPer1M:  0.21,
@@ -62,12 +82,6 @@ var defaultRates = map[string]ModelRate{
 		OutputPer1M:         0,
 		Currency:            "USD",
 	},
-	"deepseek-flash": {
-		InputCacheHitPer1M:  0.07,
-		InputCacheMissPer1M: 0.27,
-		OutputPer1M:         0.80,
-		Currency:            "USD",
-	},
 	"deepseek-ai/deepseek-ocr": {
 		InputCacheHitPer1M:  0.10,
 		InputCacheMissPer1M: 0.10,
@@ -81,6 +95,9 @@ func EstimateCost(model string, promptTokens, cacheHitTokens, completionTokens i
 	rate, ok := defaultRates[key]
 	if !ok {
 		switch {
+		case strings.HasPrefix(key, secrets.DefaultDashScopeChatModel+"-") ||
+			strings.HasPrefix(key, strings.ToLower(secrets.DefaultSiliconFlowChatModel)+"-"):
+			rate = deepSeekFlashChinaPeakRate
 		case strings.Contains(key, "reasoner") || strings.Contains(key, "deepseek-r1"):
 			rate = defaultRates["deepseek-reasoner"]
 		case strings.Contains(key, "deepseek-ocr"):

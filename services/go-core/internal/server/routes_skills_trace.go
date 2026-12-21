@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,6 +10,8 @@ import (
 	"github.com/dongruncoder/lecture-lens/go-core/internal/skills"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/trace"
 )
+
+var errSkillInUse = errors.New("skill has active references")
 
 func (s *Server) registerSkillAndTraceRoutes() {
 	s.mux.HandleFunc("GET /api/v1/skills", s.requireAuth(s.handleListSkills))
@@ -54,11 +57,16 @@ func (s *Server) handleSaveCustomSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := s.deps.Skills.SaveCustom(body)
 	if err != nil {
-		if errors.Is(err, skills.ErrInvalidSkill) {
+		switch {
+		case errors.Is(err, skills.ErrInvalidSkill):
 			writeError(w, http.StatusBadRequest, "invalid_skill", err.Error())
-			return
+		case errors.Is(err, skills.ErrBuiltinProtect):
+			writeError(w, http.StatusBadRequest, "builtin_protected", "该 ID 已由内置学科 Skill 使用，请输入新的 ID。")
+		case errors.Is(err, skills.ErrSkillFileConflict):
+			writeError(w, http.StatusConflict, "skill_file_conflict", "多个本地文件使用同一个 Skill ID，请先处理重复文件。")
+		default:
+			writeError(w, http.StatusInternalServerError, "skill_save_failed", "保存自定义 Skill 失败。")
 		}
-		writeError(w, http.StatusInternalServerError, "skill_save_failed", "保存自定义 Skill 失败。")
 		return
 	}
 	writeJSON(w, http.StatusCreated, saved)
@@ -69,21 +77,48 @@ func (s *Server) handleDeleteCustomSkill(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusServiceUnavailable, "skills_unavailable", "Skill 注册表不可用。")
 		return
 	}
-	err := s.deps.Skills.DeleteCustom(r.PathValue("id"))
+	err := s.deps.Skills.DeleteCustomIf(r.PathValue("id"), func(id string) error {
+		return s.checkSkillUnused(r.Context(), id)
+	})
 	if err != nil {
 		switch {
 		case errors.Is(err, skills.ErrBuiltinProtect):
 			writeError(w, http.StatusBadRequest, "builtin_protected", "内置学科 Skill 不可删除。")
 		case errors.Is(err, skills.ErrSkillNotFound):
 			writeError(w, http.StatusNotFound, "skill_not_found", "未找到该自定义 Skill。")
-		default:
+		case errors.Is(err, skills.ErrInvalidSkill):
 			writeError(w, http.StatusBadRequest, "invalid_skill", "非法的 Skill ID。")
+		case errors.Is(err, skills.ErrSkillFileConflict):
+			writeError(w, http.StatusConflict, "skill_file_conflict", "多个本地文件使用同一个 Skill ID，请先处理重复文件。")
+		case errors.Is(err, errSkillInUse):
+			writeError(w, http.StatusConflict, "skill_in_use", "课程或旧版辅导会话仍在使用此 Skill。请更换课程绑定，或继续一次旧会话以固定其版本。")
+		default:
+			writeError(w, http.StatusInternalServerError, "skill_delete_failed", "删除自定义 Skill 失败。")
 		}
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
+func (s *Server) checkSkillUnused(ctx context.Context, id string) error {
+	if s.deps.Store == nil {
+		return nil
+	}
+	var used bool
+	err := s.deps.Store.DB().QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM courses WHERE skill_id = ?
+			UNION ALL
+			SELECT 1 FROM tutor_sessions WHERE skill_id = ? AND status = 'active' AND skill_snapshot_json = ''
+		)`, id, id).Scan(&used)
+	if err != nil {
+		return err
+	}
+	if used {
+		return errSkillInUse
+	}
+	return nil
+}
 func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Tracer == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"runs": []trace.Run{}})

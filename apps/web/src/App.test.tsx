@@ -19,6 +19,103 @@ describe('LectureLens Phase 1a Workbench & Usage Monitor', () => {
     vi.restoreAllMocks();
   });
 
+  it('shows partial Canvas sync and refreshes the already-mounted course list', async () => {
+    const courses = [{ id: 'existing', code: 'LOCAL', title: 'Existing course', lecture_count: 0 }];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/system/status')) {
+        return Response.json({ db: { ok: true, journal_mode: 'wal' }, worker: { state: 'ready' }, providers: { deepseek: true }, checked_at: '' });
+      }
+      if (url.endsWith('/api/v1/jobs/incomplete')) return Response.json({ jobs: [] });
+      if (url.endsWith('/api/v1/courses')) return Response.json({ courses });
+      if (url.endsWith('/api/v1/courses/existing/lectures')) return Response.json({ lectures: [] });
+      if (url.endsWith('/api/v1/skills')) return Response.json({ skills: [] });
+      // A local MCP error must not prevent Canvas setup or syncing.
+      if (url.endsWith('/api/v1/mcp/codex-config')) return Response.json({}, { status: 503 });
+      if (url.endsWith('/api/v1/canvas/status')) {
+        return Response.json({ connected: true, mode: 'real', base_url: 'https://school.example', has_token: true, last_sync_at: '' });
+      }
+      if (url.endsWith('/api/v1/canvas/sync')) {
+        courses.push({ id: 'imported', code: 'A', title: 'Canvas applied course', lecture_count: 0 });
+        return Response.json({
+          mode: 'real', base_url: 'https://school.example', courses_synced: 1, courses_failed: 1,
+          slides_imported: 0, assignments_synced: 2, graph_edges_added: 0,
+          notes: ['课程 B 同步失败，保留原有作业与截止日期。'], course_ids: ['imported'],
+        });
+      }
+      return Response.json({});
+    });
+    const user = userEvent.setup();
+    render(<App bridge={makeBridge()} />);
+    expect(await screen.findByRole('button', { name: /Existing course/ })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'MCP 与生态' }));
+    await user.click(screen.getByLabelText('真实高校 Canvas PAT 直连'));
+    await waitFor(() => expect(screen.getByLabelText('Canvas 域名')).toHaveValue('https://school.example'));
+    await user.click(screen.getByRole('button', { name: '只读同步学校 Canvas' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Canvas 部分同步完成');
+    expect(screen.getByText(/课程 B 同步失败/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '课程工作区' }));
+    expect(await screen.findByRole('button', { name: /Canvas applied course/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Existing course/ }).closest('li')).toHaveClass('active');
+  });
+
+  it('passes explicit clearing values only after confirming key revocation', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = String(input);
+      const data = url.endsWith('/api/v1/system/status')
+        ? { db: { ok: true, journal_mode: 'wal' }, worker: { state: 'ready' }, providers: { deepseek: false, vision: false }, checked_at: '' }
+        : url.endsWith('/jobs/incomplete') ? { jobs: [] } : { courses: [] };
+      return Response.json(data);
+    });
+    const bridge = makeBridge();
+    vi.mocked(bridge.saveSecrets).mockResolvedValue({ saved: true, encryptedWithOS: true, synced: true });
+    const user = userEvent.setup();
+    render(<App bridge={bridge} />);
+    await user.click(screen.getByRole('button', { name: '设置与系统自检' }));
+    await user.selectOptions(await screen.findByLabelText('撤销本机密钥'), 'embedding');
+    await user.click(screen.getByRole('button', { name: '撤销密钥' }));
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    expect(bridge.saveSecrets).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '撤销密钥' }));
+    await user.click(screen.getByRole('button', { name: '确认撤销' }));
+    expect(bridge.saveSecrets).toHaveBeenCalledWith({ embedding: '', embedding_base_url: '', embedding_model: '' });
+    expect(await screen.findByText('已撤销 独立 Embedding 的本机密钥，Go Core 已同步。')).toBeInTheDocument();
+  });
+
+  it('saves and revokes the dedicated Bailian ASR configuration', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = String(input);
+      const data = url.endsWith('/api/v1/system/status')
+        ? { db: { ok: true, journal_mode: 'wal' }, worker: { state: 'ready' }, providers: { bailian_asr_region: 'cn-beijing' } }
+        : url.endsWith('/jobs/incomplete') ? { jobs: [] } : { courses: [] };
+      return Response.json(data);
+    });
+    const bridge = makeBridge();
+    vi.mocked(bridge.saveSecrets).mockResolvedValue({ saved: true, encryptedWithOS: true, synced: true });
+    const user = userEvent.setup();
+    render(<App bridge={bridge} />);
+    await user.click(screen.getByRole('button', { name: '设置与系统自检' }));
+    const key = await screen.findByLabelText('百炼实时 ASR（Fun-ASR-Realtime）API Key');
+    await user.type(key, 'sk-bailian-fixture-only');
+    await user.click(screen.getByRole('button', { name: '加密保存并同步' }));
+    expect(bridge.saveSecrets).not.toHaveBeenCalled();
+    expect(await screen.findByText(/请填写百炼实时 ASR 业务空间 ID/)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText('百炼实时 ASR 业务空间 ID'), 'llm-fixture');
+    await user.selectOptions(screen.getByLabelText('百炼实时 ASR 地域'), 'ap-southeast-1');
+    await user.click(screen.getByRole('button', { name: '加密保存并同步' }));
+    expect(bridge.saveSecrets).toHaveBeenLastCalledWith({
+      bailian_asr: 'sk-bailian-fixture-only', bailian_asr_workspace: 'llm-fixture', bailian_asr_region: 'ap-southeast-1',
+    });
+    await waitFor(() => expect(key).toHaveValue(''));
+
+    await user.selectOptions(screen.getByLabelText('撤销本机密钥'), 'bailian_asr');
+    await user.click(screen.getByRole('button', { name: '撤销密钥' }));
+    await user.click(screen.getByRole('button', { name: '确认撤销' }));
+    expect(bridge.saveSecrets).toHaveBeenLastCalledWith({ bailian_asr: '', bailian_asr_workspace: '', bailian_asr_region: '' });
+    expect(await screen.findByText('已撤销 百炼实时 ASR 的本机密钥，Go Core 已同步。')).toBeInTheDocument();
+  });
+
   it('creates course, lecture, bookmark and renders DeepSeek & Qwen usage dashboard', async () => {
     const courses: Array<Record<string, unknown>> = [];
     const lectures: Array<Record<string, unknown>> = [];

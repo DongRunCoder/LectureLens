@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS courses (
   syllabus_summary TEXT NOT NULL DEFAULT '',
   skill_id TEXT NOT NULL DEFAULT 'general-academic',
   canvas_course_id TEXT NOT NULL DEFAULT '',
+  canvas_origin TEXT NOT NULL DEFAULT '',
   canvas_synced_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS audio_chunks (
   file_path TEXT NOT NULL,
   asr_status TEXT NOT NULL DEFAULT 'pending',
   sha256 TEXT NOT NULL DEFAULT '',
+  translation_pending INTEGER NOT NULL DEFAULT 2,
   created_at TEXT NOT NULL,
   UNIQUE(lecture_id, seq_index)
 );
@@ -243,25 +245,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS document_pages_fts USING fts5(
 );
 
 -- Schema v3: Agentic RAG, Concept Graph, Socratic Tutor, Cognitive Memory, AgentOps Tracing, Evals, Canvas MCP
-CREATE TABLE IF NOT EXISTS knowledge_embeddings (
-  id TEXT PRIMARY KEY,
-  course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
-  source_type TEXT NOT NULL,
-  source_id TEXT NOT NULL,
-  citation TEXT NOT NULL,
-  title TEXT NOT NULL DEFAULT '',
-  content_text TEXT NOT NULL,
-  content_sha256 TEXT NOT NULL,
-  model TEXT NOT NULL,
-  dimensions INTEGER NOT NULL DEFAULT 0,
-  vector_blob BLOB NOT NULL,
-  page_no INTEGER NOT NULL DEFAULT 0,
-  lecture_id TEXT NOT NULL DEFAULT '',
-  timestamp_ms INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  UNIQUE(source_type, source_id, model)
-);
-
 CREATE TABLE IF NOT EXISTS concept_nodes (
   id TEXT PRIMARY KEY,
   course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
@@ -376,7 +359,6 @@ CREATE TABLE IF NOT EXISTS canvas_connections (
   updated_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_embeddings_course ON knowledge_embeddings(course_id, model);
 CREATE INDEX IF NOT EXISTS idx_concept_nodes_course ON concept_nodes(course_id, canonical_key);
 CREATE INDEX IF NOT EXISTS idx_concept_edges_course ON concept_edges(course_id, to_node_id);
 CREATE INDEX IF NOT EXISTS idx_tutor_sessions_course ON tutor_sessions(course_id, updated_at DESC);
