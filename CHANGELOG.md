@@ -2,6 +2,25 @@
 
 All notable changes to **LectureLens** are documented in this file.
 
+## [0.3.0] - 2026-12-24
+
+### Highlights
+- **Provider-Centric Credential Center & Multi-Profile Management**:
+  - Rebuilt **Settings** into a unified 4-tab credential & routing center (Cloud Reasoning & Vision, Live Speech & Transcription, Local Engine & Shortcuts, Backup & Diagnostics) with full model-override hydration and explicit clear-to-default semantics.
+  - Added same-vendor key reuse (DashScope Vision → Bailian Fun-ASR / Embeddings; SiliconFlow → OCR / Embeddings) with persistent opt-out toggles, named configuration **Profiles**, password-encrypted `.llconfig` import/export, development `.env.local` sync, and safe recovery for corrupted key vaults.
+- **2-Stage Fast Slide Ingest & Concurrent Vision OCR**:
+  - Upgraded PDF/PPTX processing to two-stage fast ingest plus a 4-worker concurrent Vision OCR pool with job pause/resume/cancel, manual per-page HD rescan, and Beamer overlay-frame folding.
+  - Added a CNY cost-estimation confirmation dialog for decks over 25 pages (choose full cloud concurrency, custom page ranges, or zero-cost local RapidOCR).
+- **Full-Stack API Usage & Monthly Spend-Guard Center**:
+  - Replaced single-provider balance display with independent service cards covering all cloud and local providers (DeepSeek, DashScope/Qwen, SiliconFlow, Bailian ASR, Deepgram, Embeddings, Custom HTTPS, Local LLM), CNY primary view with USD toggle, local-timezone midnight rollover (`tz_offset_min`), Prefix Cache hit-rate tracking, explicit unpriced-call badges, feature breakdowns, and a filterable 50-row paginated ledger.
+  - Added persistent monthly hard budget caps that pause only background batch jobs without interrupting live subtitles, translation, or classroom catch-up.
+- **Immersive Viewport-Locked Workbenches & Structured Post-Class Review**:
+  - Redesigned **Courses & Live Classroom** into a 48px compact top bar + viewport-locked 2-pane split layout backed by app-level `LiveCaptureContext` (recording persists cleanly across tab switches, with zero-billing pause/resume and explicit local-audio privacy boundaries).
+  - Upgraded **Post-Class Review** into a 3-pane independent-scroll workbench splitting the center pane into **Page Study** (Structured Handout / HD Slide Preview / Raw Text) and **Lecture Summary** (collapsible AI chapter cards + Markdown export), rendered with hardened `MarkdownMath` (GFM tables, copyable code blocks, safe KaTeX fallback) and responsive `@container` layouts.
+- **Proxy Compatibility, Anki MathJax & End-to-End QA Hardening**:
+  - Upgraded SQLite schema from `v23` to `v30` with verified pre-upgrade backup and atomic migration; added MathJax + UTF-8 BOM support for Anki CSV exports and custom global shortcut remapping with conflict alerts.
+  - Enabled built-in official DashScope/SiliconFlow Embedding & Reranker endpoints to work reliably under TUN/Fake-IP proxies while keeping strict public-endpoint validation for custom gateways, and resolved 19 cross-view UI/IPC/state-sync defects verified across 82 real Electron UI scenarios and live cloud API smoke tests.
+
 ## [0.2.4] - 2026-12-21
 
 ### Highlights

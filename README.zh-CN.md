@@ -9,14 +9,14 @@
 [English](./README.md) | **简体中文**
 
 [![CI](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml/badge.svg)](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v0.2.4-2563eb)](https://github.com/DongRunCoder/LectureLens/releases)
+[![Release](https://img.shields.io/badge/Release-v0.3.0-2563eb)](https://github.com/DongRunCoder/LectureLens/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569)
 ![Stack](https://img.shields.io/badge/Stack-Electron%20%7C%20React%2019%20%7C%20Go%20%7C%20Python-0ea5e9)
 ![Storage](https://img.shields.io/badge/Storage-Local--First%20SQLite%20WAL%2BFTS5-10b981)
 ![Protocol](https://img.shields.io/badge/MCP-Codex%20CLI%20%26%20Canvas%20LMS-7c3aed)
 
-[为什么做 LectureLens](#为什么做-lecturelens) · [界面效果](#界面效果一览) · [系统架构](#系统架构与-agent-工程) · [实测指标](#实测性能与稳定性v024) · [快速开始](#快速开始) · [Codex MCP](#接入-codex-climcp)
+[为什么做 LectureLens](#为什么做-lecturelens) · [界面效果](#界面效果一览) · [系统架构](#系统架构与-agent-工程) · [实测指标](#实测性能与稳定性v030) · [快速开始](#快速开始) · [Codex MCP](#接入-codex-climcp)
 
 <br />
 
@@ -34,10 +34,10 @@
 
 | 留学生与工程痛点 | LectureLens 的真实解法 |
 | :--- | :--- |
-| **语速快、口音重、走神就跟不上** | 置顶毛玻璃 **悬浮双语字幕条 v2**（双行防闪烁中英字幕、防死锁点击穿透 + `Ctrl/Cmd+Shift+U` 紧急解锁）、`Alt+M` 一键回溯近 3 分钟 **「刚才漏听了什么」**、课后 **Diff-Guard** 对齐课件修正口音误词（原始 `raw_text` 永久不可篡改）。 |
-| **密集公式 PPT 与纯扫描真题难整理** | 分层解析 `.pdf` / `.pptx`（文本、表格、演讲者备注、扫描页、LaTeX 公式），4 并发 Vision OCR + 幻觉退化自动容灾 + 离线 **RapidOCR**，所有引用胶囊一键拉出双模原页侧抽屉核对。 |
+| **语速快、口音重、走神就跟不上** | 置顶毛玻璃 **悬浮双语字幕条 v2**（双行防闪烁中英字幕、防死锁点击穿透 + `Ctrl/Cmd+Shift+U` 紧急解锁）、跨页切换不中断的持久化录音与暂停零计费、`Alt+M` 一键回溯近 3 分钟 **「刚才漏听了什么」**、课后 **Diff-Guard** 对齐课件修正口音误词（原始 `raw_text` 永久不可篡改）。 |
+| **密集公式 PPT 与纯扫描真题难整理** | `.pdf` / `.pptx` 两阶段极速入库 + 4 并发 Vision OCR 队列，超 25 页提供人民币预估确认弹窗（全量并发 / 指定页码 / 零费用离线 **RapidOCR**），支持暂停续跑、单页高清重扫、Beamer 渐进帧折叠、结构化「本页精读 / 整课章节总结」与双模原页侧抽屉核对。 |
 | **AI 做题爱编公式、引用张冠李戴** | **Agentic 混合 RAG + GraphRAG + 可选精排** 严格核验本地证据来源；**CodeAct** 在 AST 受限 Python 沙盒（5 秒超时强杀）内用 SymPy/NumPy 独立验算标量答案、基本算术与单变量多项式求导。 |
-| **单一云 API 波动或欠费导致中断** | **四级容灾路由**（DeepSeek → 硅基流动 → 阿里云百炼 → 自定义 HTTPS 网关）自带端点熔断器 + 本机回环 **Ollama / LM Studio** 轻量任务兜底 + **零 Key 离线可用**（SQLite FTS5、RapidOCR、ONNX Silero VAD、CPU `int8` `faster-whisper`）。 |
+| **多平台密钥零散、账单不透明与单点波动** | **集中式服务商凭据中心**（同厂商 Key 一键复用、命名 Profile、密码加密 `.llconfig` 导入导出、`.env.local` 同步）、**全栈 API 用量与月度硬预算中心**（全部云端/本地独立卡片、人民币/美元切换、本地午夜账本、后台批任务硬预算保护）、**四级容灾路由** + 回环 **Ollama / LM Studio** + **零 Key 纯离线可用**。 |
 | **多 Agent 失控烧钱、崩溃重头跑** | SQLite 持久化的 **期末冲刺多 Agent 工作流** 先出规划等待 **HITL 人工审批**（并发审批 HTTP 409 防重），崩溃重启自动恢复为 `paused_recovered`，硬性限制调用次数与费用上限（默认 25 次 / \$0.15），并支持 **OpenTelemetry OTLP JSON** 导出。 |
 
 ---
@@ -68,9 +68,9 @@
 
 - **四级多厂商容灾与熔断器**：覆盖 DeepSeek 官方、硅基流动、阿里云百炼、自定义公网 HTTPS 网关及回环 Ollama / LM Studio，端点冷却状态实时呈现在 `routes_health` 与侧边栏健康指示灯中。
 - **上下文工程与流式体验**：导师、课程问答与课堂救场全面支持 SSE 流式输出（可随时中断、折叠展示推理思考链），显式计量槽位 Token 预算、裁剪记录与服务商缓存命中率。
-- **可断点续跑的 HITL 多 Agent 工作流**：期末冲刺流水线（`Planner → 人工审批 → Retriever → Author → CodeAct 验算 → Coach`）逐步落盘 SQLite (`v23`)，支持崩溃续跑与硬预算保护。
+- **可断点续跑的 HITL 多 Agent 工作流**：期末冲刺流水线（`Planner → 人工审批 → Retriever → Author → CodeAct 验算 → Coach`）逐步落盘 SQLite (`v30`)，支持崩溃续跑，配合持久化月度后台硬预算保护（绝不中断课上实时字幕与翻译）。
 - **黄金集回归门禁与 OTel 可观测**：支持将真实提问/轨迹一键沉淀为课程黄金用例，开展 `golden` / `golden_ab` 四维回归对比（Skill 晋升前强制门禁）并导出标准 **OTLP JSON**。
-- **原生桌面打磨**：无边框自定义标题栏、可折叠侧边栏 + 全局课程切换器、`Ctrl/Cmd+K` 全局命令面板、3 步首次启动引导向导、浅色/深色/跟随系统三态与本地打包 KaTeX 渲染。
+- **原生桌面打磨与沉浸式多栏工作区**：无边框自定义标题栏、可折叠侧边栏 + 统一全局课程切换器、`Ctrl/Cmd+K` 全局命令面板、3 步首次启动引导向导、视口锁定独立滚动的课堂双栏与精修三栏（`@container` 自适应断点）、快捷键自定义与冲突提示、浅色/深色/跟随系统三态与本地打包 KaTeX 渲染。
 
 > 完整架构与模块设计解析见 **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)** · 版本更新记录见 **[CHANGELOG.md](./CHANGELOG.md)**
 
@@ -81,7 +81,7 @@
 ```mermaid
 flowchart LR
   UI["Electron + React 19<br/>Tailwind v4 · Radix · KaTeX<br/>主工作台 + 悬浮字幕条 v2"]
-  Core["Go Core (127.0.0.1)<br/>SQLite WAL+FTS5 v23 · SSE/WS<br/>RAG · FSRS · 工作流 · MCP"]
+  Core["Go Core (127.0.0.1)<br/>SQLite WAL+FTS5 v30 · SSE/WS<br/>RAG · FSRS · 工作流 · MCP"]
   Py["Python 3.12 Worker<br/>PyMuPDF · python-pptx · RapidOCR<br/>ONNX VAD · faster-whisper · SymPy"]
   LLM["四级云端容灾 + 本机模型<br/>DeepSeek · 硅基流动 · 百炼<br/>自定义 HTTPS · 回环 Ollama"]
 
@@ -93,7 +93,7 @@ flowchart LR
 ```text
 apps/desktop/          Electron 安全桌面壳（contextIsolation/sandbox、双窗口、全局快捷键、OS 钥匙串、录音持久化）
 apps/web/              React 19、TypeScript、Vite、Tailwind v4、Radix UI、Lucide、本地 KaTeX（工作台与悬浮字幕条 v2）
-services/go-core/      Go 1.24+、SQLite WAL+FTS5 v23、WS/SSE 流式推送、混合 RAG、FSRS、多 Agent 工作流、黄金评测、RSI 与 MCP
+services/go-core/      Go 1.24+、SQLite WAL+FTS5 v30、WS/SSE 流式推送、混合 RAG、FSRS、多 Agent 工作流、黄金评测、RSI 与 MCP
 services/py-worker/    Python 3.12+、PyMuPDF、python-pptx、RapidOCR、ONNX Silero VAD、faster-whisper (int8)、CodeAct AST 沙盒
 scripts/               构建、三进程冒烟与并发压测、Windows x64 事务型打包与升级验收脚本
 docs/                  技术架构深度文档与真实高清产品截图
@@ -102,20 +102,20 @@ docs/                  技术架构深度文档与真实高清产品截图
 
 ---
 
-## 实测性能与稳定性（`v0.2.4`）
+## 实测性能与稳定性（`v0.3.0`）
 
-在 Windows x64 上通过 `node scripts/test-sprint-recovery.mjs --stress` 驱动 **真实 Go Core、真实 SQLite v23 与真实 Python Worker**，在三门课程上并发运行 12 个读取客户端与 3 个冲刺工作流客户端（含并发审批 HTTP 409 防重断言与 36 题 CodeAct 验算）：
+在 Windows x64 上通过 `node scripts/test-sprint-recovery.mjs --stress` 驱动 **真实 Go Core、真实 SQLite v30 与真实 Python Worker**，在三门课程上并发运行 12 个读取客户端与 3 个冲刺工作流客户端（含并发审批 HTTP 409 防重断言与 36 题 CodeAct 验算）：
 
-| 测量项 | 样本数 | P50 | P95 | 最大值 |
-| :--- | ---: | ---: | ---: | ---: |
-| 混合 RAG 检索 | 1,200 | 5 ms | 15 ms | 25 ms |
-| 救场流式 SSE 首段正文 | 1,200 | 3 ms | 11 ms | 17 ms |
-| 救场流式 SSE 完整响应 | 1,200 | 19 ms | 33 ms | 63 ms |
-| 端到端多 Agent 期末冲刺 | 12 | 4,020 ms | 4,047 ms | 4,047 ms |
+| 测量项 | 样本数 | P95 |
+| :--- | ---: | ---: |
+| 混合 RAG 检索 | 1,200 | 25 ms |
+| 救场流式 SSE 首段正文 | 1,200 | 16 ms |
+| 救场流式 SSE 完整响应 | 1,200 | 45 ms |
+| 端到端多 Agent 期末冲刺 | 12 | 3,551 ms |
 
 *说明：压测采用本机回环模拟模型以隔离引擎本身开销，不包含外部云厂商推理时延、公网波动或费用。*
 
-**全仓自动化验证门禁**：Go Core（24 个测试包，禁用缓存）· Python Worker（35 个 pytest 用例）· Web 前端（14 个测试文件 / 52 用例）· Desktop 主进程（16 用例）· 三进程强杀恢复冒烟 + Windows 空白目录安装版 E2E 与 `v19/v20 → v23` 升级回滚实测。
+**全仓自动化验证门禁**：Go Core（24 个测试包 / 520+ 测试用例）· Python Worker（62 个 pytest 用例）· Web 前端（18 个测试文件 / 86 用例）· Desktop 主进程（36 用例）· 三进程强杀恢复与内容管线冒烟 + Windows 空白目录安装版 E2E 与 `v19 → v30` 升级回滚实测。
 
 ---
 
@@ -212,7 +212,7 @@ codex mcp add lecturelens -- "<路径>/lecture-lens-core" --mcp-stdio --data-dir
 
 ## 安全、隐私与本地备份
 
-- **本地优先存储**：录音与课件原件保存在本地目录，学习记录、检索索引、FSRS 日程与调用轨迹存于本地 SQLite（`WAL + FTS5`，结构 `v23`）。仅在调用你主动配置的云端能力时才向对应服务商发送所需片段。
+- **本地优先存储**：录音与课件原件保存在本地目录，学习记录、检索索引、FSRS 日程与调用轨迹存于本地 SQLite（`WAL + FTS5`，结构 `v30`）。仅在调用你主动配置的云端能力时才向对应服务商发送所需片段。
 - **三层密钥护栏**：OS 钥匙串托管（`safeStorage`）、非密钥字段误粘贴拦截，以及错误横幅、调用日志与 OTLP 导出的全链路 `sk-...` / `Bearer ...` 自动脱敏。
 - **进程与沙盒隔离**：Electron 启用 `contextIsolation: true`、`sandbox: true` 与严格 CSP；Go Core 仅监听 `127.0.0.1` 并强制校验单次启动随机 Bearer Token 与 Origin 白名单；CodeAct 运行在 AST 受限 Python 沙盒并设 5 秒超时强杀。
 - **安全 ZIP 备份与恢复**：在 **设置** 中一键备份或恢复完整工作区（自动排除 `models/` 与 `cache/`）。恢复先在临时目录验签，再切换并保留原工作区以支持一键找回。
@@ -220,7 +220,7 @@ codex mcp add lecturelens -- "<路径>/lecture-lens-core" --mcp-stdio --data-dir
 <details>
 <summary><strong>数据库迁移与历史版本说明</strong></summary>
 
-- 当前源码版本 **`0.2.4`** · SQLite 结构 **`v23`**（可通过 `GET /api/v1/system/status` 核对运行版本、功能开关、路由熔断健康度与本机模型探测结果）。
+- 当前源码版本 **`0.3.0`** · SQLite 结构 **`v30`**（可通过 `GET /api/v1/system/status` 核对运行版本、功能开关、路由熔断健康度与本机模型探测结果）。
 - 从早期结构（`v5` / `v7` / `v8`）升级：旧版无端点归属的向量缓存会在升级时安全清理（原始课件与转写完整保留，可在 **AI 导师与图谱** 一键重建）；精修确认按修订版本绑定；跨课复习提示按课程独立保存。
 - 早期演示原型基线归档在分支 `archive/anna-demo` 及标签 `v0.1.0` / `v0.1.1`。
 

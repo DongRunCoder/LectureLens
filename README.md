@@ -9,14 +9,14 @@
 **English** | [简体中文](./README.zh-CN.md)
 
 [![CI](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml/badge.svg)](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v0.2.4-2563eb)](https://github.com/DongRunCoder/LectureLens/releases)
+[![Release](https://img.shields.io/badge/Release-v0.3.0-2563eb)](https://github.com/DongRunCoder/LectureLens/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569)
 ![Stack](https://img.shields.io/badge/Stack-Electron%20%7C%20React%2019%20%7C%20Go%20%7C%20Python-0ea5e9)
 ![Storage](https://img.shields.io/badge/Storage-Local--First%20SQLite%20WAL%2BFTS5-10b981)
 ![Protocol](https://img.shields.io/badge/MCP-Codex%20CLI%20%26%20Canvas%20LMS-7c3aed)
 
-[Why LectureLens](#why-lecturelens) · [Screenshots](#visual-showcase) · [Architecture](#architecture--agentic-engineering) · [Benchmarks](#verified-local-performance-v024) · [Quick Start](#quick-start) · [MCP](#codex-cli-mcp-integration)
+[Why LectureLens](#why-lecturelens) · [Screenshots](#visual-showcase) · [Architecture](#architecture--agentic-engineering) · [Benchmarks](#verified-local-performance-v030) · [Quick Start](#quick-start) · [MCP](#codex-cli-mcp-integration)
 
 <br />
 
@@ -34,10 +34,10 @@ Non-native English students in STEM, CS, and Quantitative Finance courses strugg
 
 | Student & Engineering Pain Point | How LectureLens Solves It |
 | :--- | :--- |
-| **Fast lectures & heavy accents** | Always-on-top translucent **Floating Caption Overlay v2** with dual-line anti-flash EN+ZH subtitles, click-through lock (`Ctrl/Cmd+Shift+U` emergency unlock), `Alt+M` instant 3-minute **"Catch Me Up"** recap, and **Diff-Guard** slide-aligned accent repair (original `raw_text` stays immutable). |
-| **Dense math PDFs & scanned exams** | Layered `.pdf` / `.pptx` parser (text, tables, speaker notes, scanned pages, LaTeX equations) with 4-worker Vision OCR + automatic hallucination failover + offline **RapidOCR**, plus authenticated PNG / structured PPTX side-drawer previews. |
+| **Fast lectures & heavy accents** | Always-on-top translucent **Floating Caption Overlay v2** with dual-line anti-flash EN+ZH subtitles, click-through lock (`Ctrl/Cmd+Shift+U` emergency unlock), cross-tab persistent recording with zero-billing pause/resume, `Alt+M` instant 3-minute **"Catch Me Up"** recap, and **Diff-Guard** slide-aligned accent repair (original `raw_text` stays immutable). |
+| **Dense math PDFs & scanned exams** | Two-stage fast `.pdf` / `.pptx` ingest + 4-worker concurrent Vision OCR pool with >25-page CNY cost confirmation (full cloud / page range / offline **RapidOCR**), manual per-page HD rescan, Beamer overlay folding, structured Page Study & AI Chapter Summary views, and authenticated PNG / structured PPTX side-drawer previews. |
 | **Hallucinated AI math & citations** | **Agentic Hybrid RAG + GraphRAG + optional Reranker** verifies every citation against local course files; **CodeAct** executes SymPy/NumPy checks inside an AST-restricted Python sandbox (5s hard timeout) to verify arithmetic and polynomial calculations locally. |
-| **Unstable APIs & cloud lock-in** | **4-tier failover routing** (DeepSeek → SiliconFlow → DashScope → Custom HTTPS) with per-endpoint circuit breakers + **loopback Ollama / LM Studio** support + **Zero-Key Offline Mode** (SQLite WAL+FTS5, local RapidOCR, ONNX Silero VAD, CPU `int8` `faster-whisper`). |
+| **Scattered keys, hidden costs & cloud lock-in** | **Provider-Centric Credential Center** (same-vendor key reuse, named Profiles, encrypted `.llconfig` import/export, `.env.local` sync), **Full-Stack Usage & Monthly Budget Guard** (all cloud/local service cards, CNY/USD toggle, local-midnight ledger, background-only hard cap), **4-tier failover routing** with circuit breakers + loopback **Ollama / LM Studio** + **Zero-Key Offline Mode**. |
 | **Uncontrolled multi-agent loops** | **Durable SQLite-backed Exam Sprint workflow** pauses at Human-in-the-Loop approval (`waiting_approval`), survives crashes (`paused_recovered`), enforces hard call/cost caps (25 calls / \$0.15 default), and exports **OpenTelemetry OTLP JSON** traces. |
 
 ---
@@ -68,9 +68,9 @@ Non-native English students in STEM, CS, and Quantitative Finance courses strugg
 
 - **4-Tier Model Failover & Circuit Breakers**: Configurable routing across DeepSeek Official, SiliconFlow, Alibaba Cloud DashScope, and custom public HTTPS OpenAI-compatible endpoints, plus optional loopback-only Ollama / LM Studio for lightweight tasks—with live cooldown monitoring in `routes_health`.
 - **Context Engineering & Streaming**: Progressive SSE streaming (with abort and collapsible reasoning chains) across Socratic Tutor, Grounded Q&A, and Catch-Up, backed by explicit token slot budgets, clipping telemetry, and provider cache-hit accounting.
-- **Durable Multi-Agent Workflows (HITL)**: Exam sprints checkpoint every stage in SQLite (`v23`), pause for user plan approval (HTTP 409 duplicate-approval guard), recover gracefully after crashes (`paused_recovered`), and enforce hard call/cost ceilings.
+- **Durable Multi-Agent Workflows (HITL)**: Exam sprints checkpoint every stage in SQLite (`v30`), pause for user plan approval (HTTP 409 duplicate-approval guard), recover gracefully after crashes (`paused_recovered`), and enforce hard call/cost ceilings alongside persistent monthly background spend caps.
 - **Golden Eval Gates & OTel Observability**: Replay curated course Golden Datasets (`golden` / `golden_ab`) across tool trajectory, citations, correctness, latency, and cost; require regression checks before Skill promotion; export **OTLP JSON** metadata for traces and eval runs.
-- **Native Desktop Craft**: Frameless custom TitleBar, collapsible Sidebar with global Course Switcher, `Ctrl/Cmd+K` Command Palette, 3-step First-Launch Wizard, Light/Dark/System themes, and local KaTeX typesetting.
+- **Native Desktop Craft & Viewport-Locked Split Workbenches**: Frameless custom TitleBar, collapsible Sidebar with unified Course Switcher, `Ctrl/Cmd+K` Command Palette, 3-step First-Launch Wizard, independent-scroll 2-pane Live & 3-pane Review layouts (`@container` responsive), custom shortcut remapping, Light/Dark/System themes, and local KaTeX typesetting.
 
 > Deep-dive technical documentation: **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)** · Release history: **[CHANGELOG.md](./CHANGELOG.md)**
 
@@ -81,7 +81,7 @@ Non-native English students in STEM, CS, and Quantitative Finance courses strugg
 ```mermaid
 flowchart LR
   UI["Electron + React 19<br/>Tailwind v4 · Radix · KaTeX<br/>Workbench + Overlay v2"]
-  Core["Go Core (127.0.0.1)<br/>SQLite WAL+FTS5 v23 · SSE/WS<br/>RAG · FSRS · Workflows · MCP"]
+  Core["Go Core (127.0.0.1)<br/>SQLite WAL+FTS5 v30 · SSE/WS<br/>RAG · FSRS · Workflows · MCP"]
   Py["Python 3.12 Worker<br/>PyMuPDF · python-pptx · RapidOCR<br/>ONNX VAD · faster-whisper · SymPy"]
   LLM["BYOK 4-Tier Cloud + Local<br/>DeepSeek · SiliconFlow · DashScope<br/>Custom HTTPS · Loopback Ollama"]
 
@@ -93,7 +93,7 @@ flowchart LR
 ```text
 apps/desktop/          Electron shell (contextIsolation/sandbox, dual windows, shortcuts, OS Keychain, audio spool)
 apps/web/              React 19, TypeScript, Vite, Tailwind v4, Radix UI, Lucide, local KaTeX (workbench & overlay v2)
-services/go-core/      Go 1.24+, SQLite WAL+FTS5 v23, WS/SSE streaming, Hybrid RAG, FSRS, Durable Workflows, Golden Eval, RSI, MCP
+services/go-core/      Go 1.24+, SQLite WAL+FTS5 v30, WS/SSE streaming, Hybrid RAG, FSRS, Durable Workflows, Golden Eval, RSI, MCP
 services/py-worker/    Python 3.12+, PyMuPDF, python-pptx, RapidOCR, ONNX Silero VAD, faster-whisper (int8), CodeAct AST sandbox
 scripts/               Cross-platform build, smoke & stress harness, transactional Windows x64 packager & upgrade tests
 docs/                  Architecture deep-dive and real UI screenshots
@@ -102,20 +102,20 @@ docs/                  Architecture deep-dive and real UI screenshots
 
 ---
 
-## Verified Local Performance (`v0.2.4`)
+## Verified Local Performance (`v0.3.0`)
 
-Measured on Windows x64 via `node scripts/test-sprint-recovery.mjs --stress` running **real Go Core, real SQLite v23, and real Python Worker** across 3 courses (12 concurrent reader clients + 3 concurrent exam-sprint clients with duplicate-approval HTTP 409 assertions and 36 CodeAct math checks):
+Measured on Windows x64 via `node scripts/test-sprint-recovery.mjs --stress` running **real Go Core, real SQLite v30, and real Python Worker** across 3 courses (12 concurrent reader clients + 3 concurrent exam-sprint clients with duplicate-approval HTTP 409 assertions and 36 CodeAct math checks):
 
-| Workload | Samples | P50 | P95 | Max |
-| :--- | ---: | ---: | ---: | ---: |
-| Hybrid RAG Retrieval | 1,200 | 5 ms | 15 ms | 25 ms |
-| Streaming Catch-Up SSE First Content Chunk | 1,200 | 3 ms | 11 ms | 17 ms |
-| Streaming Catch-Up SSE Full Response | 1,200 | 19 ms | 33 ms | 63 ms |
-| End-to-End Multi-Agent Exam Sprint | 12 | 4,020 ms | 4,047 ms | 4,047 ms |
+| Workload | Samples | P95 |
+| :--- | ---: | ---: |
+| Hybrid RAG Retrieval | 1,200 | 25 ms |
+| Streaming Catch-Up SSE First Content Chunk | 1,200 | 16 ms |
+| Streaming Catch-Up SSE Full Response | 1,200 | 45 ms |
+| End-to-End Multi-Agent Exam Sprint | 12 | 3,551 ms |
 
 *Disclosure: Stress timings use a local loopback model fixture to isolate engine latency and exclude external cloud inference time, network jitter, and provider billing.*
 
-**Automated Verification Gate**: Go Core (24 test packages, uncached) · Python Worker (35 pytest cases) · Web UI (14 Vitest files / 52 tests) · Electron Desktop (16 tests) · Three-process crash-recovery smoke + clean-profile Windows installer E2E & `v19/v20 → v23` upgrade verification.
+**Automated Verification Gate**: Go Core (24 test packages / 520+ tests) · Python Worker (62 pytest cases) · Web UI (18 Vitest files / 86 tests) · Electron Desktop (36 tests) · Three-process crash-recovery & content-pipeline smoke + clean-profile Windows installer E2E & `v19 → v30` upgrade verification.
 
 ---
 
@@ -212,7 +212,7 @@ Copy the exact OS-specific command and `config.toml` block—and run a live stdi
 
 ## Security, Privacy & Local Backup
 
-- **Local-First Storage**: Audio recordings and slides stay as local files; study records, indexes, FSRS schedules, and traces live in SQLite (`WAL + FTS5`, schema `v23`). Data is sent to external providers only when you invoke configured cloud features.
+- **Local-First Storage**: Audio recordings and slides stay as local files; study records, indexes, FSRS schedules, and traces live in SQLite (`WAL + FTS5`, schema `v30`). Data is sent to external providers only when you invoke configured cloud features.
 - **3-Layer Secret Protection**: OS Keychain storage (`safeStorage`), misplacement rejection on non-secret fields, and automatic redaction of `sk-...` / `Bearer ...` patterns across logs, traces, and OTLP exports.
 - **Hardened Boundaries**: Electron runs with `contextIsolation: true`, `sandbox: true`, and strict CSP; Go Core binds strictly to `127.0.0.1` with a per-launch Bearer token and Origin check; CodeAct executes in an AST-restricted Python sandbox with a 5-second hard timeout.
 - **Safe ZIP Backup & Restore**: Create or restore full workspace ZIP backups from **Settings** (excluding `models/` and `cache/`). Restore validates in a staging directory first and retains your prior workspace for one-click recovery.
@@ -220,7 +220,7 @@ Copy the exact OS-specific command and `config.toml` block—and run a live stdi
 <details>
 <summary><strong>Schema Migration & Legacy History Notes</strong></summary>
 
-- Current source version: **`0.2.4`** · SQLite schema **`v23`** (inspect live runtime capabilities via `GET /api/v1/system/status`).
+- Current source version: **`0.3.0`** · SQLite schema **`v30`** (inspect live runtime capabilities via `GET /api/v1/system/status`).
 - Upgrading from early schemas (`v5` / `v7` / `v8`): legacy unattributed vector caches are cleared cleanly while preserving all source slides/transcripts (rebuild cloud vectors from **AI Tutor & Graph**); repaired transcript approvals are version-bound per revision; cross-course transfer hints are tracked independently per course.
 - The original demo baseline is archived on branch `archive/anna-demo` (`v0.1.0` / `v0.1.1`).
 

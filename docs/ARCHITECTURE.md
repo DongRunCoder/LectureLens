@@ -1,6 +1,6 @@
 # LectureLens Technical Architecture
 
-> **Version**: `0.2.4` · **SQLite Schema**: `v23` · **Runtime**: Electron + React 19 + Go 1.24 + Python 3.12
+> **Version**: `0.3.0` · **SQLite Schema**: `v30` · **Runtime**: Electron + React 19 + Go 1.24 + Python 3.12
 
 LectureLens is a **local-first, three-process desktop AI workbench** designed to deliver sub-second bilingual lecture assistance, verifiable STEM tutoring, and production-grade multi-agent workflows without locking student data into a cloud SaaS.
 
@@ -29,7 +29,7 @@ flowchart TB
     WF["Durable Multi-Agent Workflow Engine (HITL + Budgets)"]
     RSI["Golden Eval Regression Gate + Real Accent RSI"]
     MCP["MCP Server (--mcp-stdio & POST /mcp · 8 Tools)"]
-    DB[("SQLite WAL + FTS5 (Schema v23)<br/>Courses · Slides · Transcripts · FSRS · Traces")]
+    DB[("SQLite WAL + FTS5 (Schema v30)<br/>Courses · Slides · Transcripts · FSRS · Traces")]
     Auth --> Live & Router & Ctx & RAG & WF & RSI
     Live & RAG & WF & RSI & MCP --> DB
   end
@@ -124,16 +124,16 @@ stateDiagram-v2
 
 ## 5. Persistence, Safe Upgrades & Verified Load Profile
 
-### SQLite WAL + FTS5 (`v23`) & Transactional Releases
+### SQLite WAL + FTS5 (`v30`) & Transactional Releases
 - Schema upgrades automatically generate a verified pre-upgrade archive (`data.before-upgrade-v*.zip`, excluding `models/` and `cache/`) alongside the workspace before executing atomic single-transaction migrations.
 - The Windows installer (`Install LectureLens.exe`) supports interrupted-install recovery and `--rollback` to a retained compatible binary without deleting user study data.
 
-### Verified Local Concurrency Profile (`v0.2.4`)
-Measured via `node scripts/test-sprint-recovery.mjs --stress` on Windows x64 against **real Go Core, real SQLite v23, and real Python Worker** (using a loopback mock LLM fixture; timings reflect local engine overhead and exclude external cloud latency):
+### Verified Local Concurrency Profile (`v0.3.0`)
+Measured via `node scripts/test-sprint-recovery.mjs --stress` on Windows x64 against **real Go Core, real SQLite v30, and real Python Worker** (using a loopback mock LLM fixture; timings reflect local engine overhead and exclude external cloud latency):
 
-| Workload | Samples | P50 | P95 | Max |
-| :--- | ---: | ---: | ---: | ---: |
-| Hybrid RAG Retrieval (12 concurrent readers across 3 courses) | 1,200 | 5 ms | 15 ms | 25 ms |
-| Streaming Catch-Up SSE First Content Chunk | 1,200 | 3 ms | 11 ms | 17 ms |
-| Streaming Catch-Up SSE Full Response | 1,200 | 19 ms | 33 ms | 63 ms |
-| End-to-End Exam Sprint (3 concurrent workflows, 36 CodeAct checks, 409 guard) | 12 | 4,020 ms | 4,047 ms | 4,047 ms |
+| Workload | Samples | P95 |
+| :--- | ---: | ---: |
+| Hybrid RAG Retrieval (12 concurrent readers across 3 courses) | 1,200 | 25 ms |
+| Streaming Catch-Up SSE First Content Chunk | 1,200 | 16 ms |
+| Streaming Catch-Up SSE Full Response | 1,200 | 45 ms |
+| End-to-End Exam Sprint (3 concurrent workflows, 36 CodeAct checks, 409 guard) | 12 | 3,551 ms |
