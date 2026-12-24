@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,9 +27,43 @@ func (s *Server) registerUsageRoutes() {
 	s.mux.HandleFunc("POST /api/v1/providers/test", s.requireAuth(s.handleProviderTest))
 }
 
+func usageFilter(q url.Values) (repo.UsageFilter, error) {
+	f := repo.UsageFilter{CourseID: q.Get("course_id"), Provider: q.Get("provider"), Feature: q.Get("feature"), Status: q.Get("status")}
+	for _, key := range []string{"tz_offset_min", "limit", "offset"} {
+		if !q.Has(key) {
+			continue
+		}
+		n, err := strconv.Atoi(q.Get(key))
+		if err != nil {
+			return f, repo.ErrInvalidInput
+		}
+		switch key {
+		case "tz_offset_min":
+			if n < -12*60 || n > 14*60 {
+				return f, repo.ErrInvalidInput
+			}
+			f.Location = time.FixedZone("client", n*60)
+		case "limit":
+			if n < 1 || n > 200 {
+				return f, repo.ErrInvalidInput
+			}
+			f.Limit = n
+		case "offset":
+			if n < 0 {
+				return f, repo.ErrInvalidInput
+			}
+			f.Offset = n
+		}
+	}
+	return f, nil
+}
 func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request) {
-	courseID := r.URL.Query().Get("course_id")
-	summary, err := s.deps.Repo.GetUsageSummary(r.Context(), courseID)
+	filter, err := usageFilter(r.URL.Query())
+	if err != nil {
+		writeError(w, 400, "invalid_usage_filter", "时区或分页参数无效。")
+		return
+	}
+	summary, err := s.deps.Repo.FilterUsage(r.Context(), filter)
 	if err != nil {
 		writeRepoError(w, err)
 		return

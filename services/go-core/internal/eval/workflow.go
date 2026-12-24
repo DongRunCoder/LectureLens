@@ -93,15 +93,14 @@ func (h *Harness) runWorkflowSuite(ctx context.Context, registry *skills.Registr
 		}
 		results = append(results, w.runCase(ctx, spec, live, ar))
 	}
-	var tokens, hits, successes, balanceErrors int64
-	var usd float64
-	if err := store.DB().QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0),
-		       COALESCE(SUM(cache_hit_tokens), 0),
-		       COALESCE(SUM(CASE WHEN currency = 'USD' THEN estimated_cost ELSE 0 END), 0),
-		       COUNT(CASE WHEN status = 'ok' THEN 1 END),
-		       COUNT(CASE WHEN status = 'insufficient_balance' THEN 1 END)
-		FROM api_usage_logs`).Scan(&tokens, &hits, &usd, &successes, &balanceErrors); err != nil {
+	totals, err := w.repo.GetUsageSummary(ctx, "")
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	tokens, hits, usd := totals.AllTime.PromptTokens+totals.AllTime.CompletionTokens, totals.AllTime.CacheHitTokens, totals.AllTime.EstimatedCostUSD
+	var successes, balanceErrors int64
+	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(CASE WHEN status='ok' THEN 1 END),COUNT(CASE WHEN status='insufficient_balance' THEN 1 END)
+ FROM api_usage_logs WHERE is_probe=0`).Scan(&successes, &balanceErrors); err != nil {
 		return nil, 0, nil, err
 	}
 	if live && successes == 0 && balanceErrors > 0 {
@@ -118,7 +117,7 @@ func (h *Harness) runWorkflowSuite(ctx context.Context, registry *skills.Registr
 func readWorkflowModelUsage(ctx context.Context, store *db.Store) ([]EvalModelUsage, error) {
 	rows, err := store.DB().QueryContext(ctx, `
 		SELECT feature_tag, provider, model, count(*) FROM api_usage_logs
-		WHERE status = 'ok'
+		WHERE status = 'ok' AND is_probe=0
 		GROUP BY feature_tag, provider, model ORDER BY feature_tag, provider, model`)
 	if err != nil {
 		return nil, err

@@ -149,7 +149,15 @@ export interface JobRecord {
   error_code?: string;
 }
 
-export interface UsageTotals {
+export interface CurrencySummary {
+  currency_totals?: Record<string, number>;
+  estimated_cost_cny?: number;
+  estimated_cost_usd?: number;
+  llm_cache_hit_rate?: number;
+  unpriced_requests?: number;
+}
+
+export interface UsageTotals extends CurrencySummary {
   requests: number;
   prompt_tokens: number;
   cache_hit_tokens: number;
@@ -160,7 +168,8 @@ export interface UsageTotals {
   cache_hit_rate: number;
 }
 
-export interface BreakdownItem {
+export interface BreakdownItem extends CurrencySummary {
+  audio_seconds?: number;
   key: string;
   requests: number;
   total_tokens: number;
@@ -194,7 +203,12 @@ export interface UsageLogRow {
   created_at: string;
 }
 
-export interface UsageSummary {
+export interface UsageSummary extends CurrencySummary {
+  total?: number;
+  offset?: number;
+  limit?: number;
+  cny_per_usd?: number;
+  write_failures?: number;
   today: UsageTotals;
   month: UsageTotals;
   all_time: UsageTotals;
@@ -277,8 +291,23 @@ export const controlJob = (ep: CoreEndpoint, id: string, action: 'pause' | 'resu
 
 export const listIncompleteJobs = (ep: CoreEndpoint) =>
   request<{ jobs: JobRecord[] }>(ep, '/api/v1/jobs/incomplete').then(r => r.jobs);
-export const fetchUsageSummary = (ep: CoreEndpoint, courseId = '') =>
-  request<UsageSummary>(ep, `/api/v1/usage/summary${courseId ? `?course_id=${encodeURIComponent(courseId)}` : ''}`);
+export interface UsageFilter {
+  tz_offset_min?: number;
+  provider?: string;
+  feature?: string;
+  status?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export const fetchUsageSummary = (ep: CoreEndpoint, courseId = '', filter: UsageFilter = {}) => {
+  const query = new URLSearchParams();
+  if (courseId) query.set('course_id', courseId);
+  for (const [key, value] of Object.entries(filter)) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  return request<UsageSummary>(ep, '/api/v1/usage/summary' + (query.size ? '?' + query.toString() : ''));
+};
 export const fetchUsageBalance = (ep: CoreEndpoint, force = false) =>
   request<UsageBalanceResponse>(ep, `/api/v1/usage/balance${force ? '?force=true' : ''}`);
 export interface ProviderTestResult {

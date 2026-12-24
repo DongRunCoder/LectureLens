@@ -35,18 +35,29 @@ type UsageLog struct {
 	CreatedAt        string  `json:"created_at"`
 }
 
+type CurrencySummary struct {
+	CurrencyTotals   map[string]float64 `json:"currency_totals"`
+	EstimatedCostCNY float64            `json:"estimated_cost_cny"`
+	EstimatedCostUSD float64            `json:"estimated_cost_usd"`
+	LLMCacheHitRate  float64            `json:"llm_cache_hit_rate"`
+	UnpricedRequests int64              `json:"unpriced_requests"`
+}
 type UsageTotals struct {
-	Requests         int64   `json:"requests"`
-	PromptTokens     int64   `json:"prompt_tokens"`
-	CacheHitTokens   int64   `json:"cache_hit_tokens"`
-	CompletionTokens int64   `json:"completion_tokens"`
-	ReasoningTokens  int64   `json:"reasoning_tokens"`
-	AudioSeconds     float64 `json:"audio_seconds"`
-	EstimatedCost    float64 `json:"estimated_cost"`
-	CacheHitRate     float64 `json:"cache_hit_rate"`
+	CurrencySummary
+	llmPrompt, llmHit int64
+	Requests          int64   `json:"requests"`
+	PromptTokens      int64   `json:"prompt_tokens"`
+	CacheHitTokens    int64   `json:"cache_hit_tokens"`
+	CompletionTokens  int64   `json:"completion_tokens"`
+	ReasoningTokens   int64   `json:"reasoning_tokens"`
+	AudioSeconds      float64 `json:"audio_seconds"`
+	EstimatedCost     float64 `json:"estimated_cost"`
+	CacheHitRate      float64 `json:"cache_hit_rate"`
 }
 
 type BreakdownItem struct {
+	CurrencySummary
+	AudioSeconds  float64 `json:"audio_seconds"`
 	Key           string  `json:"key"`
 	Requests      int64   `json:"requests"`
 	TotalTokens   int64   `json:"total_tokens"`
@@ -56,12 +67,18 @@ type BreakdownItem struct {
 }
 
 type UsageSummary struct {
-	Today      UsageTotals     `json:"today"`
-	Month      UsageTotals     `json:"month"`
-	AllTime    UsageTotals     `json:"all_time"`
-	ByProvider []BreakdownItem `json:"by_provider"`
-	ByFeature  []BreakdownItem `json:"by_feature"`
-	Recent     []UsageLog      `json:"recent"`
+	CurrencySummary
+	Total         int64           `json:"total"`
+	Limit         int             `json:"limit"`
+	Offset        int             `json:"offset"`
+	WriteFailures uint64          `json:"write_failures"`
+	CNYPerUSD     float64         `json:"cny_per_usd"`
+	Today         UsageTotals     `json:"today"`
+	Month         UsageTotals     `json:"month"`
+	AllTime       UsageTotals     `json:"all_time"`
+	ByProvider    []BreakdownItem `json:"by_provider"`
+	ByFeature     []BreakdownItem `json:"by_feature"`
+	Recent        []UsageLog      `json:"recent"`
 }
 
 func (r *Repository) UsageWriteFailures() uint64 { return r.usageFailures.Load() }
@@ -151,55 +168,66 @@ func ToUSD(currency string, amount float64) float64 {
 	return 0
 }
 
-// Group in the stored currency first. The original API's estimated_cost
-// remains a USD equivalent even for providers with mixed historical rates.
-func (r *Repository) usageGroups(ctx context.Context, column, since, courseID string) (UsageTotals, []BreakdownItem, error) {
-	if column == "" {
-		column = "''"
-	}
-	query := `SELECT ` + column + `,currency,COUNT(*),SUM(prompt_tokens),SUM(cache_hit_tokens),SUM(completion_tokens),SUM(reasoning_tokens),SUM(audio_seconds),SUM(estimated_cost)
- FROM api_usage_logs WHERE 1=1`
+type UsageFilter struct {
+	CourseID, Provider, Feature, Status string
+	Limit, Offset                       int
+	Location                            *time.Location
+}
+
+func (f UsageFilter) where() (string, []any) {
+	clause := " WHERE is_probe=0"
 	args := []any{}
-	if since != "" {
-		query += " AND created_at>=?"
-		args = append(args, since)
-	}
-	if courseID != "" {
-		query += " AND course_id=?"
-		args = append(args, courseID)
-	}
-	rows, err := r.store.DB().QueryContext(ctx, query+" GROUP BY 1,2", args...)
-	if err != nil {
-		return UsageTotals{}, nil, err
-	}
-	defer rows.Close()
-	var total UsageTotals
-	groups := map[string]*UsageTotals{}
-	for rows.Next() {
-		var key, currency string
-		var v UsageTotals
-		if err = rows.Scan(&key, &currency, &v.Requests, &v.PromptTokens, &v.CacheHitTokens, &v.CompletionTokens, &v.ReasoningTokens, &v.AudioSeconds, &v.EstimatedCost); err != nil {
-			return UsageTotals{}, nil, err
-		}
-		if groups[key] == nil {
-			groups[key] = new(UsageTotals)
-		}
-		for _, d := range []*UsageTotals{&total, groups[key]} {
-			d.Requests += v.Requests
-			d.PromptTokens += v.PromptTokens
-			d.CacheHitTokens += v.CacheHitTokens
-			d.CompletionTokens += v.CompletionTokens
-			d.ReasoningTokens += v.ReasoningTokens
-			d.AudioSeconds += v.AudioSeconds
-			d.EstimatedCost += ToUSD(currency, v.EstimatedCost)
-			if d.PromptTokens > 0 {
-				d.CacheHitRate = float64(d.CacheHitTokens) / float64(d.PromptTokens)
-			}
+	for _, pair := range [][2]string{{"course_id", f.CourseID}, {"provider", f.Provider}, {"feature_tag", f.Feature}, {"status", f.Status}} {
+		if pair[1] != "" {
+			clause += " AND " + pair[0] + "=?"
+			args = append(args, pair[1])
 		}
 	}
-	items := make([]BreakdownItem, 0, len(groups))
-	for key, v := range groups {
-		items = append(items, BreakdownItem{Key: key, Requests: v.Requests, TotalTokens: v.PromptTokens + v.CompletionTokens, CacheHitRate: v.CacheHitRate, EstimatedCost: v.EstimatedCost, Currency: "USD"})
+	return clause, args
+}
+func newTotals() UsageTotals {
+	return UsageTotals{CurrencySummary: CurrencySummary{CurrencyTotals: map[string]float64{}}}
+}
+func (d *UsageTotals) add(v UsageTotals, currency string) {
+	d.Requests += v.Requests
+	d.PromptTokens += v.PromptTokens
+	d.CacheHitTokens += v.CacheHitTokens
+	d.CompletionTokens += v.CompletionTokens
+	d.ReasoningTokens += v.ReasoningTokens
+	d.AudioSeconds += v.AudioSeconds
+	d.UnpricedRequests += v.UnpricedRequests
+	if currency != "" {
+		d.CurrencyTotals[currency] += v.EstimatedCost
+	}
+	d.EstimatedCostUSD += ToUSD(currency, v.EstimatedCost)
+	d.EstimatedCost = d.EstimatedCostUSD
+	d.EstimatedCostCNY = d.EstimatedCostUSD * ReferenceCNYPerUSD
+	d.llmPrompt += v.llmPrompt
+	d.llmHit += v.llmHit
+	if d.llmPrompt > 0 {
+		d.LLMCacheHitRate = float64(d.llmHit) / float64(d.llmPrompt)
+	}
+	// Preserve the aggregate ratio for v0.2.4. New clients use the
+	// separately scoped llm_cache_hit_rate, including when it is zero.
+	if d.PromptTokens > 0 {
+		d.CacheHitRate = float64(d.CacheHitTokens) / float64(d.PromptTokens)
+	}
+}
+
+type usageDimension map[string]UsageTotals
+
+func (d usageDimension) add(key string, v UsageTotals, currency string) {
+	total, ok := d[key]
+	if !ok {
+		total = newTotals()
+	}
+	total.add(v, currency)
+	d[key] = total
+}
+func (d usageDimension) items() []BreakdownItem {
+	items := make([]BreakdownItem, 0, len(d))
+	for key, v := range d {
+		items = append(items, BreakdownItem{CurrencySummary: v.CurrencySummary, AudioSeconds: v.AudioSeconds, Key: key, Requests: v.Requests, TotalTokens: v.PromptTokens + v.CompletionTokens, CacheHitRate: v.CacheHitRate, EstimatedCost: v.EstimatedCost, Currency: "USD"})
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].EstimatedCost == items[j].EstimatedCost {
@@ -207,63 +235,90 @@ func (r *Repository) usageGroups(ctx context.Context, column, since, courseID st
 		}
 		return items[i].EstimatedCost > items[j].EstimatedCost
 	})
-	return total, items, rows.Err()
+	return items
+}
+func (r *Repository) GetUsageSummary(ctx context.Context, courseID string) (UsageSummary, error) {
+	return r.FilterUsage(ctx, UsageFilter{CourseID: courseID})
+}
+func (r *Repository) FilterUsage(ctx context.Context, f UsageFilter) (UsageSummary, error) {
+	return r.usageSummary(ctx, f, time.Now())
 }
 
-func (r *Repository) GetUsageSummary(ctx context.Context, courseID string) (UsageSummary, error) {
-	now := time.Now().UTC()
-	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
-	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
-
-	today, _, err := r.usageGroups(ctx, "", todayStart, courseID)
+// Use one read snapshot and one set of predicates for every dimension and
+// the detail page. Historical rows without a known capability cannot safely
+// contribute to the chat-only cache metric.
+func (r *Repository) usageSummary(ctx context.Context, f UsageFilter, now time.Time) (UsageSummary, error) {
+	if f.Limit == 0 {
+		f.Limit = 50
+	}
+	if f.Offset < 0 || f.Limit < 1 || f.Limit > 200 {
+		return UsageSummary{}, ErrInvalidInput
+	}
+	if f.Location == nil {
+		f.Location = time.Local
+	}
+	local := now.In(f.Location)
+	day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, f.Location)
+	month := time.Date(local.Year(), local.Month(), 1, 0, 0, 0, 0, f.Location)
+	utc := func(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+	where, args := f.where()
+	const cloudChat = `status='ok' AND usage_source!='local' AND provider NOT IN ('ollama','lmstudio','local_llm') AND capability IN ('chat','reasoning','live_translate')`
+	query := `SELECT provider,feature_tag,currency,created_at>=? AND created_at<?,created_at>=? AND created_at<?,
+ COUNT(*),SUM(prompt_tokens),SUM(cache_hit_tokens),SUM(completion_tokens),SUM(reasoning_tokens),
+ SUM(audio_seconds),SUM(estimated_cost),
+ SUM(CASE WHEN ` + cloudChat + ` THEN prompt_tokens ELSE 0 END),
+ SUM(CASE WHEN ` + cloudChat + ` THEN MIN(prompt_tokens,MAX(0,cache_hit_tokens)) ELSE 0 END),
+ SUM(CASE WHEN price_status IN ('missing_usage','unknown_rate') OR currency NOT IN ('CNY','USD','') THEN 1 ELSE 0 END)
+ FROM api_usage_logs` + where + ` GROUP BY 1,2,3,4,5`
+	tx, err := r.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return UsageSummary{}, err
 	}
-	month, _, err := r.usageGroups(ctx, "", monthStart, courseID)
-	if err != nil {
-		return UsageSummary{}, err
-	}
-	allTime, _, err := r.usageGroups(ctx, "", "", courseID)
-	if err != nil {
-		return UsageSummary{}, err
-	}
-	_, byProvider, err := r.usageGroups(ctx, "provider", "", courseID)
-	if err != nil {
-		return UsageSummary{}, err
-	}
-	_, byFeature, err := r.usageGroups(ctx, "feature_tag", "", courseID)
-	if err != nil {
-		return UsageSummary{}, err
-	}
-
-	recentQuery := `SELECT ` + usageColumns + ` FROM api_usage_logs`
-	args := make([]any, 0, 1)
-	if courseID != "" {
-		recentQuery += ` WHERE course_id = ?`
-		args = append(args, courseID)
-	}
-	recentQuery += ` ORDER BY created_at DESC LIMIT 20`
-
-	rows, err := r.store.DB().QueryContext(ctx, recentQuery, args...)
+	defer tx.Rollback()
+	dates := []any{utc(day), utc(day.AddDate(0, 0, 1)), utc(month), utc(month.AddDate(0, 1, 0))}
+	rows, err := tx.QueryContext(ctx, query, append(dates, args...)...)
 	if err != nil {
 		return UsageSummary{}, err
 	}
 	defer rows.Close()
-	recent := make([]UsageLog, 0)
+	providers, features := usageDimension{}, usageDimension{}
+	sum := UsageSummary{Limit: f.Limit, Offset: f.Offset, Today: newTotals(), Month: newTotals(), AllTime: newTotals(), CNYPerUSD: ReferenceCNYPerUSD, Recent: []UsageLog{}, WriteFailures: r.UsageWriteFailures()}
 	for rows.Next() {
-		u, err := scanUsage(rows)
-		if err != nil {
+		var v UsageTotals
+		var provider, feature, currency string
+		var isToday, isMonth bool
+		if err = rows.Scan(&provider, &feature, &currency, &isToday, &isMonth, &v.Requests, &v.PromptTokens, &v.CacheHitTokens, &v.CompletionTokens, &v.ReasoningTokens, &v.AudioSeconds, &v.EstimatedCost, &v.llmPrompt, &v.llmHit, &v.UnpricedRequests); err != nil {
 			return UsageSummary{}, err
 		}
-		recent = append(recent, u)
+		sum.AllTime.add(v, currency)
+		if isToday {
+			sum.Today.add(v, currency)
+		}
+		if isMonth {
+			sum.Month.add(v, currency)
+		}
+		providers.add(provider, v, currency)
+		features.add(feature, v, currency)
 	}
 	if err := rows.Err(); err != nil {
 		return UsageSummary{}, err
 	}
-	return UsageSummary{
-		Today: today, Month: month, AllTime: allTime,
-		ByProvider: byProvider, ByFeature: byFeature, Recent: recent,
-	}, nil
+	sum.Total = sum.AllTime.Requests
+	sum.CurrencySummary = sum.AllTime.CurrencySummary
+	sum.ByProvider, sum.ByFeature = providers.items(), features.items()
+	recent, err := tx.QueryContext(ctx, `SELECT `+usageColumns+` FROM api_usage_logs`+where+` ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?`, append(args, f.Limit, f.Offset)...)
+	if err != nil {
+		return UsageSummary{}, err
+	}
+	defer recent.Close()
+	for recent.Next() {
+		row, err := scanUsage(recent)
+		if err != nil {
+			return UsageSummary{}, err
+		}
+		sum.Recent = append(sum.Recent, row)
+	}
+	return sum, recent.Err()
 }
 
 // UsageRate reads an explicit per-provider/model override, never a wildcard.
