@@ -853,8 +853,8 @@ type embeddingSourceQueryer interface {
 func collectCourseCandidates(ctx context.Context, db embeddingSourceQueryer, courseID string) ([]indexCandidate, error) {
 	auto := ctx.Value(backgroundIndex{}) != nil
 	rows, err := db.QueryContext(ctx, `
-		SELECT 'slide', p.id, d.title, p.page_no, '', 0, p.raw_text, p.enhanced_markdown, '',0,'',''
-		FROM document_pages p
+		SELECT 'slide', p.id, d.title, p.page_no, '', 0, p.study_text, '', '',0,'',''
+		FROM searchable_pages p
 		JOIN documents d ON d.is_active=1 AND d.id = p.document_id
 		WHERE d.course_id = ? AND (NOT ? OR d.parse_status IN ('ready','partial'))
 		UNION ALL
@@ -862,7 +862,11 @@ func collectCourseCandidates(ctx context.Context, db embeddingSourceQueryer, cou
 		FROM transcript_knowledge s JOIN transcript_segments t ON s.id=t.id
 		JOIN lectures l ON l.id = s.lecture_id
 		WHERE l.course_id = ? AND (NOT ? OR l.status IN ('recorded','repaired','recovered','imported'))
-		ORDER BY 1,5,6,2`, courseID, auto, courseID, auto)
+		UNION ALL
+ SELECT 'snapshot',b.id,l.title,0,l.id,b.timestamp_ms,b.ocr_markdown,'','',0,'',''
+ FROM snapshots b JOIN lectures l ON l.id=b.lecture_id
+ WHERE l.course_id=? AND (NOT ? OR l.status IN ('recorded','repaired','recovered','imported'))
+ ORDER BY 1,5,6,2`, courseID, auto, courseID, auto, courseID, auto)
 	if err != nil {
 		return nil, err
 	}
@@ -877,6 +881,9 @@ func collectCourseCandidates(ctx context.Context, db embeddingSourceQueryer, cou
 		c.Text = embeddingSourceText(c.SourceType, raw, enhanced, zh)
 		if c.SourceType == "slide" {
 			c.Citation = fmt.Sprintf("[Slide %d · %s]", c.PageNo, c.Title)
+		} else if c.SourceType == "snapshot" {
+			sec := c.TimestampMS / 1000
+			c.Citation = fmt.Sprintf("[快照 %02d:%02d · %s · %s]", sec/60, sec%60, c.Title, c.SourceID)
 		} else {
 			sec := c.TimestampMS / 1000
 			c.Citation = fmt.Sprintf("[录音 %02d:%02d · %s]", sec/60, sec%60, c.Title)

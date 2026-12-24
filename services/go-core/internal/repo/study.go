@@ -37,7 +37,7 @@ type KnowledgeHit struct {
 	SourceHeading  string `json:"-"`
 	PageNo         int    `json:"page_no,omitempty"`
 	LectureID      string `json:"lecture_id,omitempty"`
-	TimestampMS    int64  `json:"timestamp_ms,omitempty"`
+	TimestampMS    int64  `json:"timestamp_ms"`
 	ChunkID        string `json:"chunk_id,omitempty"`
 	StartMS        int64  `json:"start_ms"`
 	EndMS          int64  `json:"end_ms"`
@@ -263,6 +263,9 @@ func (r *Repository) KnowledgeCitation(ctx context.Context, courseID string, hit
 			  AND replace(replace(replace(replace(d.title, '[', '［'), ']', '］'), char(10), ' '), char(13), ' ') = ?
 			  AND p.page_no = ? AND p.id != ?
 		)`, courseID, docType, title, hit.PageNo, hit.SourceID).Scan(&duplicate)
+	} else if hit.Kind == "snapshot" {
+		sec := hit.TimestampMS / 1000
+		label = fmt.Sprintf("快照 %02d:%02d · %s · %s", sec/60, sec%60, title, hit.SourceID)
 	} else {
 		sec := hit.TimestampMS / 1000
 		label = fmt.Sprintf("录音 %02d:%02d · %s", sec/60, sec%60, title)

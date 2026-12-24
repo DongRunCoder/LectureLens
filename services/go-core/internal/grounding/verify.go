@@ -13,7 +13,7 @@ import (
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 )
 
-var citationPattern = regexp.MustCompile(`(?i)\[(?:slide\b|study guide\b|syllabus\b|past exam\b|homework\b|录音|\d{1,4}:\d{2}\b)[^\[\]\r\n]*\]`)
+var citationPattern = regexp.MustCompile(`(?i)\[(?:slide\b|study guide\b|syllabus\b|past exam\b|homework\b|录音|快照|\d{1,4}:\d{2}\b)[^\[\]\r\n]*\]`)
 
 func InlineCitations(answer string) []string {
 	return citationPattern.FindAllString(answer, -1)

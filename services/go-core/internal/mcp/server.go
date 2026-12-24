@@ -90,7 +90,7 @@ func (s *Server) ToolCatalog() []ToolSchema {
 		},
 		{
 			Name:        "search_course_materials",
-			Description: "Cross-lingual search across a course's slides, repaired transcripts, and exam items with exact [Slide X] / [录音 mm:ss] citations.",
+			Description: "Cross-lingual search across a course's slides, snapshots, repaired transcripts, and exam items with exact [Slide X] / [录音 mm:ss] / [快照 mm:ss] citations.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

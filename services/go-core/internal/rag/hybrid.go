@@ -78,6 +78,7 @@ var bilingualSTEMGlossary = []struct {
 	zh string
 	en string
 }{
+	{"梯度下降", "gradient descent"},
 	{"梯度消失", "vanishing gradient backpropagation"},
 	{"梯度爆炸", "exploding gradient norm clipping"},
 	{"特征值", "eigenvalue eigenvector spectral decomposition"},
@@ -396,10 +397,11 @@ func (e *Engine) vectorSearch(ctx context.Context, courseID, space string, qVec 
 				  AND child.embedding_space = e.embedding_space AND length(child.vector_blob) = e.dimensions * 4
 			) AS passage_count
 			FROM knowledge_embeddings e
-			LEFT JOIN document_pages p ON e.source_type = 'slide' AND p.id = e.source_id
+			LEFT JOIN searchable_pages p ON e.source_type = 'slide' AND p.id = e.source_id
 			LEFT JOIN documents d ON d.is_active=1 AND d.id = p.document_id AND d.course_id = e.course_id
 			LEFT JOIN transcript_segments s ON e.source_type = 'transcript' AND s.id = e.source_id
-			LEFT JOIN lectures l ON l.id = s.lecture_id AND l.course_id = e.course_id
+			LEFT JOIN snapshots b ON e.source_type='snapshot' AND b.id=e.source_id AND b.lecture_id=e.lecture_id AND b.timestamp_ms=e.timestamp_ms
+ LEFT JOIN lectures l ON l.id = coalesce(s.lecture_id,b.lecture_id) AND l.course_id = e.course_id
 			WHERE e.course_id = ? AND e.embedding_space = ? AND e.dimensions = ?
 			AND ((d.id IS NOT NULL AND (NOT ? OR d.doc_type NOT IN ('past_exam', 'homework'))) OR l.id IS NOT NULL)
 		)
@@ -490,9 +492,9 @@ func loadVectorEvidence(ctx context.Context, tx *sql.Tx, courseID, query string,
 				substr(value, instr(value, ':') + 1) AS id
 			FROM json_each(?)
 		)
-		SELECT candidates.key, p.raw_text, p.enhanced_markdown, '', d.doc_type
+		SELECT candidates.key, p.study_text, '', '', d.doc_type
 		FROM candidates
-		JOIN document_pages p ON p.id = candidates.id
+		JOIN searchable_pages p ON p.id = candidates.id
 		JOIN documents d ON d.is_active=1 AND d.id = p.document_id
 		WHERE candidates.kind = 'slide' AND d.course_id = ?
 		UNION ALL
@@ -501,7 +503,10 @@ func loadVectorEvidence(ctx context.Context, tx *sql.Tx, courseID, query string,
 		JOIN transcript_knowledge s ON s.id = candidates.id
 		JOIN lectures l ON l.id = s.lecture_id
 		WHERE candidates.kind = 'transcript' AND l.course_id = ?
-	`, string(encoded), courseID, courseID)
+	UNION ALL
+ SELECT candidates.key,b.ocr_markdown,'','','' FROM candidates JOIN snapshots b ON b.id=candidates.id JOIN lectures l ON b.lecture_id=l.id
+ WHERE candidates.kind='snapshot' AND l.course_id=?
+ `, string(encoded), courseID, courseID, courseID)
 	if err != nil {
 		return nil
 	}

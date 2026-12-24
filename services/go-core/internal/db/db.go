@@ -17,6 +17,9 @@ import (
 	"modernc.org/sqlite"
 )
 
+//go:embed knowledge_v29.sql
+var knowledgeSchema string
+
 //go:embed alignment_v28.sql
 var alignmentSchema string
 
@@ -92,7 +95,7 @@ var ragAccentSchema string
 //go:embed context_v21.sql
 var contextSchema string
 
-const currentSchemaVersion = 28
+const currentSchemaVersion = 29
 
 // CurrentSchemaVersion is the newest schema this build can open and migrate.
 const CurrentSchemaVersion = currentSchemaVersion

@@ -130,6 +130,8 @@ func checkKnowledgeEvidence(ctx context.Context, tx *sql.Tx, courseID string, hi
 		source, idColumn = knowledgeSources[0], "p.id"
 	case "transcript":
 		source, idColumn = knowledgeSources[1], "s.id"
+	case "snapshot":
+		source, idColumn = knowledgeSources[2], "b.id"
 	default:
 		return ErrResultInputsChanged
 	}

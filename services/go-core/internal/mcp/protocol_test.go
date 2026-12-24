@@ -137,6 +137,14 @@ func TestMCPScopesToolsAndCentersEvidenceClip(t *testing.T) {
 			t.Fatalf("out-of-scope or unordered segment: %+v", item)
 		}
 	}
+	board, err := r.CreateSnapshot(ctx, repo.Snapshot{LectureID: lectureA.ID, ImagePath: "private.png", OCRMarkdown: "eigenvalue"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := toolText(call("search_course_materials", map[string]any{"course_id": first.ID, "query": "特征值"}), false)
+	if !strings.Contains(data, board.ID) || !strings.Contains(data, "快照") || strings.Contains(data, "private.png") {
+		t.Fatal(data)
+	}
 	firstClip := readClip(0)
 	if len(firstClip) != 12 || firstClip[0].StartMS != 1000 || firstClip[11].StartMS != 12000 {
 		t.Fatalf("unexpected lecture start: %+v", firstClip)

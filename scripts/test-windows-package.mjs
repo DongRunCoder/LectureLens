@@ -197,7 +197,7 @@ async function waitForBundledWorker(window) {
     }
     return snapshot;
   }, 'the bundled Go Core and Python Worker');
-  assert.equal(status.db.schema_version, 28);
+  assert.equal(status.db.schema_version, 29);
   assert.equal(status.version, manifest.version);
   assert.equal(status.worker.version, manifest.version);
   for (const feature of ['streaming_llm', 'durable_workflow', 'context_engineering', 'golden_eval', 'model_manager']) {
@@ -330,7 +330,7 @@ try {
     assert.equal(pending.status, 'waiting_approval');
     assert.equal(pending.llm_calls, 0);
     assert.deepEqual(pending.steps.map(step => step.step), ['planner']);
-    console.log('Verified installed v28, matching runtime versions, model catalog, offline QA SSE and durable approval after restart.');
+    console.log('Verified installed v29, matching runtime versions, model catalog, offline QA SSE and durable approval after restart.');
   }
   await until(() => restarted.evaluate('document.body.textContent.includes("PKG-101") && document.body.textContent.includes("Packaged fixture lecture")'), 'the course and lecture after restart');
   if (liveKey) {

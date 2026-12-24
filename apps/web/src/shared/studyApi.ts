@@ -30,7 +30,7 @@ export interface PreclassPrepResult {
 }
 
 export interface KnowledgeHit {
-  kind: 'slide' | 'transcript';
+  kind: 'slide' | 'transcript' | 'snapshot';
   source_id?: string;
   document_id?: string;
   doc_type?: string;

@@ -21,12 +21,16 @@ type knowledgeSource struct {
 
 var knowledgeSources = []knowledgeSource{
 	{
-		"SELECT 'slide', p.id AS source_id, d.id, '', d.title, p.page_no, 0, trim(p.raw_text || char(10) || p.enhanced_markdown) AS body, d.doc_type FROM documents d JOIN document_pages p ON d.is_active=1 AND p.document_id = d.id",
+		"SELECT 'slide', p.id AS source_id, d.id, '', d.title, p.page_no, 0, p.study_text AS body, d.doc_type FROM documents d JOIN searchable_pages p ON d.is_active=1 AND p.document_id = d.id",
 		"d.course_id", "document_pages_fts", "p.id = f.page_id",
 	},
 	{
 		"SELECT 'transcript', s.id AS source_id, '', l.id, l.title, 0, s.start_ms, trim(COALESCE(NULLIF(s.repaired_text, ''), s.raw_text) || CASE WHEN s.zh_translation != '' THEN char(10) || s.zh_translation ELSE '' END) AS body, '' FROM lectures l JOIN transcript_knowledge s ON s.lecture_id = l.id",
 		"l.course_id", "transcript_fts", "s.id = f.segment_id",
+	},
+	{
+		"SELECT 'snapshot', b.id AS source_id, '', l.id, l.title, 0, b.timestamp_ms, trim(b.ocr_markdown) AS body, '' FROM lectures l JOIN snapshots b ON b.lecture_id = l.id",
+		"l.course_id", "snapshot_fts", "b.id = f.snapshot_id",
 	},
 }
 
@@ -102,8 +106,10 @@ func parseLexicalQuery(query string) lexicalQuery {
 		}
 		if han {
 			letters := []rune(term)
-			for i := 0; len(letters) >= 5 && i+3 <= len(letters) && i < 12; i++ {
-				group = append(group, newLexicalToken(string(letters[i:i+3]), 0.35, false, false))
+			for size := 3; size >= 2; size-- {
+				for i := 0; len(letters) > size && i+size <= len(letters) && i < 12; i++ {
+					group = append(group, newLexicalToken(string(letters[i:i+size]), 0.12*float64(size), false, false))
+				}
 			}
 		}
 		var variants []string
@@ -165,13 +171,14 @@ type lexicalCandidate struct {
 func (r *Repository) HasCourseSearchMaterial(ctx context.Context, courseID string, teachingOnly bool) (bool, error) {
 	var exists bool
 	err := r.store.DB().QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM documents d JOIN document_pages p ON d.is_active=1 AND d.id = p.document_id
+		SELECT 1 FROM documents d JOIN searchable_pages p ON d.is_active=1 AND d.id = p.document_id
 		WHERE d.course_id = ? AND (NOT ? OR d.doc_type NOT IN ('past_exam', 'homework'))
-		  AND (trim(p.raw_text) <> '' OR trim(p.enhanced_markdown) <> '')
+		  AND p.study_text <> ''
+ UNION ALL SELECT 1 FROM lectures l JOIN snapshots b ON b.lecture_id=l.id WHERE l.course_id=? AND trim(b.ocr_markdown)<>''
 		UNION ALL
 		SELECT 1 FROM lectures l JOIN transcript_knowledge s ON s.lecture_id = l.id
 		WHERE l.course_id = ? AND (trim(s.raw_text) <> '' OR trim(s.repaired_text) <> '' OR trim(s.zh_translation) <> '')
-	)`, courseID, teachingOnly, courseID).Scan(&exists)
+	)`, courseID, teachingOnly, courseID, courseID).Scan(&exists)
 	return exists, err
 }
 
@@ -195,7 +202,7 @@ func (r *Repository) searchCourseKnowledge(ctx context.Context, courseID, query 
 		return []KnowledgeHit{}, nil
 	}
 
-	// Pull bounded candidates from both retrieval methods and both source types.
+	// Pull bounded candidates from both retrieval methods and all source types.
 	// A common literal can use its whole lane without excluding a rare FTS hit.
 	pool := make(map[string]*lexicalCandidate)
 	budget := max(48, limit*2)
