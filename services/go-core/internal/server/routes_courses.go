@@ -233,5 +233,8 @@ func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
 		writeRepoError(w, err)
 		return
 	}
+	if r.Method == http.MethodPost {
+		s.publishJob(job)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"job": job})
 }

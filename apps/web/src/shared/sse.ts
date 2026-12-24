@@ -1,7 +1,27 @@
 import type { CoreEndpoint } from './desktop';
 
+export interface JobProgress {
+  job_id: string;
+  job_type: string;
+  target_id: string;
+  state: string;
+  progress_current: number;
+  progress_total: number;
+  generation: number;
+  error_code?: string;
+  pause_reason?: string;
+}
+
+export interface DocumentProgress extends JobProgress {
+  document_id: string;
+}
+
 export interface LiveEventMessage {
+  id?: string;
   type:
+    | 'resync_required'
+    | 'job_progress'
+    | 'document_progress'
     | 'session'
     | 'segment'
     | 'asr_draft'
@@ -116,10 +136,13 @@ export function subscribeLiveEvents(
   async function runLoop() {
     let attempt = 0;
     let disconnected = false;
+    let lastEventId: string | undefined;
+    const delivered = new Set<string>();
     while (!stopped) {
       try {
         await consumeSSEStream(endpoint, '/api/v1/live/stream', {
           method: 'GET',
+          lastEventId,
           signal: controller.signal,
           onFrame: frame => {
             if (stopped) return;
@@ -131,7 +154,15 @@ export function subscribeLiveEvents(
                   disconnected = false;
                   onConnectionChange?.(true);
                 }
-                if (!stopped) onEvent(parsed);
+                if (stopped) return;
+                // A session snapshot may share the last replayed event's cursor.
+                if (frame.id && parsed.type !== 'session' && parsed.type !== 'resync_required') {
+                  if (delivered.has(frame.id)) return;
+                  delivered.add(frame.id);
+                  if (delivered.size > 256) delivered.delete(delivered.values().next().value!);
+                }
+                if (frame.id) lastEventId = frame.id;
+                onEvent(parsed);
               }
             } catch {
               // Ignore malformed frames or heartbeats.

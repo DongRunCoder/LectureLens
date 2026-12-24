@@ -64,7 +64,7 @@ func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch, unsub := s.deps.Hub.Subscribe()
+	ch, unsub := s.deps.Hub.SubscribeFrom(r.Header.Get("Last-Event-ID"))
 	defer unsub()
 
 	keepalive := time.NewTicker(15 * time.Second)
@@ -78,7 +78,15 @@ func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", msg)
+			var cursor struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(msg, &cursor) != nil {
+				continue
+			}
+			if _, err := fmt.Fprintf(w, "data: %s\nid: %s\n\n", msg, cursor.ID); err != nil {
+				return
+			}
 			flusher.Flush()
 		case <-keepalive.C:
 			_, _ = fmt.Fprint(w, ": ping\n\n")

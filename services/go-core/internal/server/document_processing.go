@@ -120,6 +120,9 @@ func (s *Server) RunDocumentProcessing(ctx context.Context) {
 				continue
 			}
 			advanced := s.processDocumentJob(ctx, job)
+			if latest, err := s.deps.Repo.GetJob(ctx, job.ID); err == nil && (latest.UpdatedAt != job.UpdatedAt || advanced || latest.State != job.State) {
+				s.publishJob(latest)
+			}
 			s.documentClaims.Delete(job.TargetID)
 			if advanced {
 				s.WakeDocumentProcessing()
@@ -181,6 +184,7 @@ func (s *Server) processDocumentBase(ctx context.Context, doc repo.Document, job
 			return err
 		}
 		job = *next
+		s.publishJob(job)
 	}
 	return nil
 }
@@ -343,5 +347,21 @@ func (s *Server) extractFinishedDocumentLocally(ctx context.Context, id string) 
 	pages, err := s.deps.Repo.ListDocumentPages(ctx, doc.ID)
 	if err == nil {
 		_, _ = s.examEngine().ExtractDocumentItems(ctx, doc.CourseID, doc, pages, "")
+	}
+}
+
+func (s *Server) publishJob(job repo.Job) {
+	if s.deps.Hub == nil {
+		return
+	}
+	progress := map[string]any{
+		"job_id": job.ID, "job_type": job.JobType, "target_id": job.TargetID,
+		"state": job.State, "progress_current": job.ProgressCurrent, "progress_total": job.ProgressTotal,
+		"generation": job.Generation, "error_code": job.ErrorCode, "pause_reason": job.PauseReason,
+	}
+	s.deps.Hub.Publish("job_progress", progress)
+	if job.JobType == repo.DocumentProcessingJob {
+		progress["document_id"] = job.TargetID
+		s.deps.Hub.Publish("document_progress", progress)
 	}
 }

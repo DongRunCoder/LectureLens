@@ -41,3 +41,17 @@ it('stops delivering buffered events immediately on unsubscribe', async () => {
   expect(event).toHaveBeenCalledTimes(1);
   expect(change).not.toHaveBeenCalled();
 });
+
+it('resumes from the last complete event and suppresses duplicate deltas', async () => {
+  vi.useFakeTimers();
+  const delta = 'id: first:7\ndata: {"type":"asr_translation_delta","data":"hi"}\n\n';
+  const responses = [delta + 'id: first:8\ndata: bad\n\n', delta + 'id: next:1\ndata: {"type":"resync_required"}\n\n'];
+  const fetch = vi.fn(async (_url: string, _init: RequestInit) => new Response(responses.shift()));
+  vi.stubGlobal('fetch', fetch);
+  const event = vi.fn();
+  const stop = subscribeLiveEvents(endpoint, event);
+  await vi.advanceTimersByTimeAsync(600);
+  stop();
+  expect(new Headers(fetch.mock.calls[1][1].headers).get('Last-Event-ID')).toBe('first:7');
+  expect(event.mock.calls.map(([e]) => e.type)).toEqual(['asr_translation_delta', 'resync_required']);
+});
