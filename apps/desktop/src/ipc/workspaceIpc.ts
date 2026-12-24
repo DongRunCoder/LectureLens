@@ -100,6 +100,8 @@ export async function startWorkspaceIpc(
   registerProxyIpc(mainWindow);
   const dataDir = join(app.getPath('userData'), 'data');
   secretStore = new SecretStore(dataDir);
+  const envFile = app.isPackaged ? '' : app.commandLine.getSwitchValue('env-file');
+  secretStore.configureEnv(app.isPackaged, resolveRepoRoot(), envFile || undefined);
   sidecar = new SidecarManager({
     binaryPath: resolveCoreBinary(),
     dataDir,
@@ -248,7 +250,7 @@ export async function startWorkspaceIpc(
   }
   ipcMain.handle('secrets:status', event => {
     requireMain(event);
-    return secretStore!.status();
+    return { ...secretStore!.status(), env: secretStore!.envStatus };
   });
   function writeSecrets(event: Electron.IpcMainInvokeEvent, operation: () =>
     { syncPayload: SecretPayload; encryptedWithOS: boolean; backup?: string }) {
@@ -276,6 +278,8 @@ export async function startWorkspaceIpc(
   }
   ipcMain.handle('secrets:save', (event, payload: SecretPayload) =>
     writeSecrets(event, () => secretStore!.save(payload)));
+  ipcMain.handle('secrets:load-local-env', event =>
+    writeSecrets(event, () => secretStore!.loadLocalEnv()));
   ipcMain.handle('secrets:recover', (event, confirmed: boolean) =>
     writeSecrets(event, () => secretStore!.recover(confirmed)));
   ipcMain.handle('shell:open-external', async (_event, rawUrl: string) => {

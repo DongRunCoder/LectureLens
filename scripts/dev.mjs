@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import { ROOT, buildEnv, run, stopChildTree } from './lib.mjs';
@@ -17,7 +18,11 @@ async function waitForVite(url, timeoutMs = 20_000) {
 }
 
 const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-const electronBin = resolve(ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'electron.cmd' : 'electron');
+const electronBin = createRequire(import.meta.url)('electron');
+const args = process.argv.slice(2);
+const explicit = args[0] === '--env-file' ? args[1] : args[0]?.match(/^--env-file=(.+)$/)?.[1];
+if (args.length && !explicit) throw new Error('Usage: npm run dev -- --env-file <path>');
+const switches = explicit ? ['--env-file=' + resolve(explicit)] : [];
 
 await run(process.execPath, [resolve(ROOT, 'scripts/build-go.mjs')]);
 await run(npmCmd, ['--workspace', 'apps/desktop', 'run', 'build'], { shell: process.platform === 'win32' });
@@ -45,11 +50,11 @@ try {
   await waitForVite(devUrl);
   const electronEnv = buildEnv({ LECTURE_LENS_DEV_URL: devUrl });
   delete electronEnv.ELECTRON_RUN_AS_NODE;
-  electron = spawn(electronBin, [resolve(ROOT, 'apps/desktop')], {
+  electron = spawn(electronBin, [resolve(ROOT, 'apps/desktop'), ...switches], {
     cwd: ROOT,
     env: electronEnv,
     stdio: 'inherit',
-    shell: process.platform === 'win32',
+    shell: false,
   });
   await new Promise((resolveExit, rejectExit) => {
     electron.once('error', rejectExit);

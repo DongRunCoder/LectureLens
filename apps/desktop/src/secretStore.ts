@@ -1,6 +1,6 @@
 import { safeStorage } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { BlockList, isIP } from 'node:net';
 import { dirname, join } from 'node:path';
 import type { SecretPayload } from './sidecar';
@@ -65,11 +65,86 @@ function applyOptions(dst: SecretPayload, src: SecretPayload) {
   if (typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 1048576) dst.local_llm_num_ctx = n || 8192;
 }
 
+const envFields = new Map<string, keyof SecretPayload>([
+  ['DEEPSEEK_API_KEY', 'deepseek'], ['SILICONFLOW_API_KEY', 'siliconflow'],
+  ['DASHSCOPE_API_KEY', 'vision'], ['DEEPGRAM_API_KEY', 'cloud_asr'],
+  ['BAILIAN_ASR_API_KEY', 'bailian_asr'], ['EMBEDDING_API_KEY', 'embedding'],
+  ['CUSTOM_LLM_API_KEY', 'custom_llm_api_key'], ['CANVAS_TOKEN', 'canvas_token'],
+  ['LOCAL_LLM_ENABLED', 'local_llm_enabled'], ['LOCAL_LLM_NUM_CTX', 'local_llm_num_ctx'],
+  ['RERANK_ENABLED', 'rerank_enabled'],
+]);
+for (const name of settingFields) envFields.set(name.toUpperCase(), name);
+
+function readEnv(path: string): SecretPayload {
+  const stat = statSync(path);
+  if (!stat.isFile() || stat.size > 64 * 1024) throw new Error('配置文件无效或过大。');
+  const result: Record<string, string | number | boolean> = {};
+  for (const raw of readFileSync(path, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = /^([A-Z_][A-Z_0-9]*)\s*=\s*(.*)$/.exec(line);
+    if (!match) throw new Error('配置文件格式无效。');
+    const key = envFields.get(match[1]);
+    if (!key) continue;
+    if (key in result) throw new Error('配置项重复。');
+    const value = match[2].replace(/^(["'])(.*)\1$/, '$2').trim();
+    if (!value) continue;
+    if (/[\x00-\x1f\x60]|\$[({]/.test(value)) throw new Error('配置文件仅支持字面量。');
+    if (key === 'local_llm_enabled' || key === 'rerank_enabled') {
+      if (!/^(true|false)$/.test(value)) throw new Error('开关配置无效。');
+      result[key] = value === 'true';
+    } else if (key === 'local_llm_num_ctx') {
+      if (!/^\d+$/.test(value) || Number(value) > 1048576) throw new Error('上下文长度无效。');
+      result[key] = Number(value);
+    } else {
+      const field = settingFields.find(f => f === key);
+      if (field && !cleanNonSecretField(field, value)) throw new Error('模型或端点配置无效。');
+      result[key] = value;
+    }
+  }
+  if (!Object.keys(result).length) throw new Error('配置文件没有可导入的字段。');
+  return result;
+}
+
 class CorruptStore extends Error {}
 
 export class SecretStore {
   private readonly filePath: string;
   private memoryCache: SecretPayload = {};
+  private localEnv?: string;
+  private session?: SecretPayload;
+  private envState: 'disabled' | 'idle' | 'seeded' | 'session' | 'failed' = 'disabled';
+
+  configureEnv(packaged: boolean, root: string, explicit?: string) {
+    this.localEnv = undefined;
+    this.session = undefined;
+    this.envState = 'disabled';
+    if (packaged) return;
+    this.localEnv = join(root, '.env.local');
+    this.envState = 'idle';
+    if (explicit) {
+      this.session = readEnv(explicit);
+      this.envState = 'session';
+      return;
+    }
+    const status = this.status();
+    if (status.state === 'empty' && status.encryptedWithOS && existsSync(this.localEnv)) {
+      try {
+        this.loadLocalEnv();
+        this.envState = 'seeded';
+      } catch { this.envState = 'failed'; }
+    }
+  }
+
+  loadLocalEnv() {
+    if (!this.localEnv) throw new Error('打包版本不读取本地环境文件。');
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('系统加密存储暂不可用。');
+    const saved = this.save(readEnv(this.localEnv));
+    if (!this.session) this.envState = 'seeded';
+    return saved;
+  }
+
+  get envStatus() { return this.envState; }
 
   constructor(userDataDir: string) {
     this.filePath = join(userDataDir, 'secrets.enc');
@@ -99,9 +174,9 @@ export class SecretStore {
   load(): SecretPayload {
     try {
       this.memoryCache = this.read();
-      return { ...this.memoryCache };
+      return this.session ? this.merge(this.memoryCache, this.session) : { ...this.memoryCache };
     } catch {
-      return {};
+      return this.session ? this.merge({}, this.session) : {};
     }
   }
 
@@ -131,6 +206,10 @@ export class SecretStore {
 
   save(patch: SecretPayload): { encryptedWithOS: boolean; syncPayload: SecretPayload } {
     const current = this.read();
+    return this.persist(this.merge(current, patch), current, patch);
+  }
+
+  private merge(current: SecretPayload, patch: SecretPayload) {
     const merged = { ...current };
     applyOptions(merged, patch);
     for (const key of keyFields) {
@@ -167,7 +246,7 @@ export class SecretStore {
       if (allowed && patch[key]?.trim() === '' && patch[source] === undefined) merged[disabled] = true;
       if (allowed && typeof patch[disabled] === 'boolean') merged[disabled] = patch[disabled];
     }
-    return this.persist(merged, current, patch);
+    return merged;
   }
 
   private persist(merged: SecretPayload, current: SecretPayload, patch: SecretPayload, backup?: string) {
@@ -190,6 +269,10 @@ export class SecretStore {
       }
     }
     this.memoryCache = merged;
+    if (this.session) {
+      merged = this.merge(merged, this.session);
+      patch = { ...patch, ...this.session };
+    }
     // Send explicit empty fields so a running Core can discard previously loaded values.
     const syncPayload = Object.fromEntries(fields
       .filter(key => backup || !optionalFields.has(key) || key in current || key in patch || key in merged)

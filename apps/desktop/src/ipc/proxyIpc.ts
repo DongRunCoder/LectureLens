@@ -21,7 +21,7 @@ export function registerProxyIpc(main: () => BrowserWindow | null) {
 // PAC rules are per destination. Keep the resolved addresses out of secrets.enc.
 export async function withSystemProxy(settings: SecretPayload): Promise<SecretPayload> {
   if (settings.proxy_mode && settings.proxy_mode !== 'follow_system') return settings;
-  const urls = ['https://api.deepseek.com', 'https://api.siliconflow.cn', 'https://dashscope.aliyuncs.com',
+  const urls = ['https://api.deepseek.com', 'https://api.siliconflow.cn', 'https://dashscope.aliyuncs.com', 'https://dashscope-intl.aliyuncs.com',
     'wss://api.deepgram.com', 'https://huggingface.co', 'https://hf-mirror.com', 'https://us.aws.cdn.hf.co', 'https://cas-bridge.xethub.hf.co',
     'https://cdn-lfs.hf.co', 'https://cdn-lfs-us-1.hf.co', 'https://cdn-lfs-eu-1.hf.co', 'https://cdn-lfs.huggingface.co',
     settings.custom_llm_base_url, settings.embedding_base_url];

@@ -19,6 +19,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+!/.env.local.example
 *.log
 !evidence/*.log
 /.agent_design.md

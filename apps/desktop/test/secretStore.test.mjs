@@ -145,3 +145,50 @@ test('revoking inherited capabilities preserves independent keys after restart',
   assert.equal(saved.syncPayload.siliconflow_reuse_disabled, false);
   assert.equal(saved.syncPayload.bailian_asr_reuse_disabled, false);
 });
+
+test('dev seed runs once, explicit file is session-only, manual sync is persisted', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lecture-lens-dev-env-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const local = join(dir, '.env.local');
+  const explicit = join(dir, 'manual');
+  writeFileSync(local, '\uFEFFDEEPSEEK_API_KEY="first"\r\nDASHSCOPE_API_KEY=vision\r\nIGNORED=never');
+  const store = new SecretStore(dir);
+  store.configureEnv(false, dir);
+  assert.deepEqual(store.load(), { deepseek: 'first', vision: 'vision' });
+  store.save({ deepseek: '' });
+  writeFileSync(local, 'DEEPSEEK_API_KEY=second');
+  const reopened = new SecretStore(dir);
+  reopened.configureEnv(false, dir);
+  assert.deepEqual(reopened.load(), { vision: 'vision' });
+  writeFileSync(explicit, 'DEEPSEEK_API_KEY=session\nRERANK_ENABLED=false');
+  reopened.configureEnv(false, dir, explicit);
+  assert.equal(reopened.load().deepseek, 'session');
+  assert.equal(reopened.save({ cloud_asr: 'speech' }).syncPayload.deepseek, 'session');
+  assert.equal(reopened.load().rerank_enabled, false);
+  assert.deepEqual(new SecretStore(dir).load(), { vision: 'vision', cloud_asr: 'speech' });
+  assert.equal(reopened.loadLocalEnv().syncPayload.deepseek, 'session');
+  assert.equal(new SecretStore(dir).load().deepseek, 'second');
+});
+
+test('packaged and damaged stores cannot be seeded, invalid input never replaces disk', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lecture-lens-block-env-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, '.env.local');
+  writeFileSync(file, 'DEEPSEEK_API_KEY=fixture');
+  const packaged = new SecretStore(dir);
+  packaged.configureEnv(true, dir, file);
+  assert.deepEqual(packaged.load(), {});
+  assert.throws(() => packaged.loadLocalEnv());
+  writeFileSync(join(dir, 'secrets.enc'), 'bad');
+  const dev = new SecretStore(dir);
+  dev.configureEnv(false, dir);
+  assert.equal(dev.status().state, 'corrupt');
+  assert.throws(() => dev.loadLocalEnv());
+  dev.recover(true);
+  for (const text of ['DEEPSEEK_API_KEY=$' + '{BAD}', 'EMBEDDING_BASE_URL=http://localhost',
+    'DEEPSEEK_API_KEY=one\nDEEPSEEK_API_KEY=two', 'LOCAL_LLM_NUM_CTX=bad']) {
+    writeFileSync(file, text);
+    assert.throws(() => dev.loadLocalEnv());
+    assert.deepEqual(dev.load(), {});
+  }
+});
