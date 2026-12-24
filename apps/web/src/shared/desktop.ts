@@ -56,7 +56,15 @@ export interface AudioSourceItem {
   kind: 'screen' | 'window';
 }
 
+export interface PowerState {
+  state: 'suspend' | 'resume';
+  recordingActive: boolean;
+  sessionConfirmed: boolean;
+  requiresDeviceCheck: boolean;
+}
+
 export interface ShortcutStatus {
+  bindings?: Record<string, string>;
   active: boolean;
   registered: string[];
   conflicts: string[];
@@ -109,6 +117,9 @@ export interface DesktopBridge {
   getPendingRecordingPosition?(lectureId: string): Promise<{ nextSeqIndex: number; endMs: number; count: number }>;
   getRecordingSpoolIssues?(lectureId: string): Promise<{ lectureChunks: number; unassignedChunks: number }>;
   setRecordingActive?(active: boolean, lectureId?: string, phase?: 'starting' | 'capturing' | 'paused' | 'saving', selection?: { captureId?: string; audioLocalOnly?: boolean }): Promise<void>;
+  setShortcutBindings?(bindings: Record<string, string>): Promise<ShortcutStatus>;
+  notifyRecordingInterrupted?(): Promise<void>;
+  onPowerState?(handler: (state: PowerState) => void): () => void;
   getShortcutStatus?(): Promise<ShortcutStatus>;
   onShortcutStatus?(handler: (status: ShortcutStatus) => void): () => void;
   onRecordingClose?(handler: () => Promise<boolean>): () => void;

@@ -399,6 +399,8 @@ try {
   await until(async () => !(await json(ep, '/live/session')).active, 'abandoned renderer session retired');
   await until(async () => (await chunks(ep))?.some(chunk => chunk.seq_index === rendererDraft.seqIndex && chunk.end_ms >= rendererDraft.endMs),
     'durable draft recovered after renderer crash');
+  assert.equal((await ui.evaluate('window.lectureLens.getShortcutStatus()')).active, false);
+  assert.equal(await ui.evaluate('typeof window.lectureLens.onPowerState'), 'function');
   console.log('Electron reloaded its crashed renderer, recovered the draft and released the old recording session.');
   await beginRecording(ui);
   const partial = await checkpoint(lecture.id, record => record.seqIndex > rendererDraft.seqIndex && record.endMs - record.startMs < 2600);

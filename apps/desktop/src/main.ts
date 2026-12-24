@@ -1,10 +1,10 @@
-import { app, type BrowserWindow, dialog, globalShortcut, ipcMain } from 'electron';
-import { RecordingShortcuts } from './shortcuts';
+import { app, type BrowserWindow, dialog, globalShortcut, ipcMain, Notification, powerMonitor, powerSaveBlocker } from 'electron';
+import { RecordingShortcuts, CapturePower, shortcutBindings } from './shortcuts';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { registerWindowIpc, updateOverlayPreferences } from './ipc/windowIpc';
-import { startWorkspaceIpc, stopWorkspace, dataMaintenance, recordingActive, abandonCapture } from './ipc/workspaceIpc';
+import { startWorkspaceIpc, stopWorkspace, dataMaintenance, recordingActive, abandonCapture, suspendCapture, checkWakeSession } from './ipc/workspaceIpc';
 import { createMainWindow, resolvePreloadPath } from './windows/mainWindow';
 import { createOverlayWindow } from './windows/overlayWindow';
 
@@ -89,7 +89,51 @@ const shortcuts = new RecordingShortcuts(globalShortcut, action => {
   else broadcastShortcut(action);
 });
 
+const power = new CapturePower(powerSaveBlocker);
+
+function interrupted() {
+  if (Notification.isSupported()) {
+    new Notification({ title: 'LectureLens', body: '录音已中断，请检查麦克风和录音状态。', silent: true }).show();
+  }
+}
+
+function sendPower(state: 'suspend' | 'resume', sessionConfirmed = false) {
+  const target = mainWindow?.webContents;
+  if (target && !target.isDestroyed() && !target.isCrashed()) {
+    target.send('power:state', { state, recordingActive, sessionConfirmed, requiresDeviceCheck: state === 'resume' && recordingActive });
+  }
+}
+
+function registerPowerAndShortcuts() {
+  const file = join(app.getPath('userData'), 'shortcuts.json');
+  try { shortcuts.configure(JSON.parse(readFileSync(file, 'utf8'))); } catch { /* Missing or invalid preferences use defaults. */ }
+  ipcMain.handle('shortcut:configure', (event, value: unknown) => {
+    if (event.sender !== mainWindow?.webContents) throw new Error('请在课程窗口设置快捷键。');
+    const keys = shortcutBindings(value);
+    writeFileSync(file + '.tmp', JSON.stringify(keys), { flush: true });
+    renameSync(file + '.tmp', file);
+    shortcuts.configure(keys);
+    captureChanged(shortcuts.status().active);
+    return shortcuts.status();
+  });
+  ipcMain.handle('recording:interrupted', event => {
+    if (event.sender === mainWindow?.webContents && recordingActive) {
+      suspendCapture();
+      interrupted();
+    }
+  });
+  powerMonitor.on('suspend', () => {
+    sendPower('suspend');
+    if (power.suspend()) suspendCapture();
+  });
+  powerMonitor.on('resume', () => {
+    power.wake();
+    void checkWakeSession().catch(() => false).then(ok => sendPower('resume', ok));
+  });
+}
+
 function captureChanged(active: boolean) {
+  try { power.active(active); } catch { console.warn('无法设置防休眠状态。'); }
   shortcuts.setActive(active);
   const status = shortcuts.status();
   for (const win of [mainWindow, overlayWindow]) {
@@ -110,6 +154,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(async () => {
+    registerPowerAndShortcuts();
     await startWorkspaceIpc(windowAccessors.mainWindow, windowAccessors.overlayWindow, () => preparingQuit, captureChanged);
     ipcMain.handle('overlay:toggle', () => toggleOverlay());
     registerWindowIpc(windowAccessors);
@@ -118,9 +163,12 @@ if (!app.requestSingleInstanceLock()) {
       devServerUrl,
       webPagePath: resolveWebPage('index.html'),
       isQuitting: () => allowQuit || preparingQuit,
-      onAbandonCapture: abandonCapture,
+      onAbandonCapture: () => {
+        if (recordingActive) interrupted();
+        return abandonCapture();
+      },
       onClosed: () => {
-        shortcuts.setActive(false);
+        captureChanged(false);
         mainWindow = null;
         if (overlayWindow && !overlayWindow.isDestroyed()) overlayWindow.close();
       },
@@ -141,7 +189,7 @@ if (!app.requestSingleInstanceLock()) {
     preparingQuit = true;
     void finishRecordingBeforeQuit().then(async ready => {
       if (!ready) return;
-      shortcuts.setActive(false);
+      captureChanged(false);
       try {
         await stopWorkspace();
       } finally {

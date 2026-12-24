@@ -10,7 +10,65 @@ const bindings = [
   ['Alt+S', 'snapshot:capture'],
 ] as const;
 
+export class CapturePower {
+  private id?: number;
+  private sleeping = false;
+  constructor(private readonly blocker: Pick<Electron.PowerSaveBlocker, 'start' | 'stop'>) {}
+
+  active(on: boolean) {
+    if (on && !this.sleeping && this.id === undefined) {
+      this.id = this.blocker.start('prevent-app-suspension');
+    } else if (!on && this.id !== undefined) {
+      const id = this.id;
+      this.id = undefined;
+      this.blocker.stop(id);
+    }
+  }
+
+  suspend() {
+    const capturing = this.id !== undefined;
+    this.sleeping = true;
+    this.active(false);
+    return capturing;
+  }
+
+  wake() { this.sleeping = false; }
+}
+
+const defaults: Record<string, string> = Object.fromEntries(bindings.map(([key, action]) => [action, key]));
+
+export function shortcutBindings(value: unknown) {
+  if (!value || Array.isArray(value) || typeof value !== 'object') throw new Error('快捷键设置无效。');
+  const keys = { ...defaults };
+  for (const [action, key] of Object.entries(value)) {
+    if (!Object.hasOwn(defaults, action) || typeof key !== 'string' || (key &&
+        !/^(?:(?:CommandOrControl|Command|Control|Alt|Shift|Super)\+){1,4}(?:[0-9A-Z]|F[1-9]|F1[0-9]|F2[0-4]|Space|Enter|Tab)$/.test(key))) {
+      throw new Error('快捷键格式无效。');
+    }
+    keys[action] = key;
+  }
+  const seen = new Set<string>();
+  for (const key of Object.values(keys).filter(Boolean)) {
+    const parts = key.replace('CommandOrControl', process.platform === 'darwin' ? 'Command' : 'Control').split('+');
+    const canonical = parts.sort().join('+');
+    if (seen.has(canonical) || new Set(parts).size !== parts.length) throw new Error('快捷键重复。');
+    seen.add(canonical);
+  }
+  return keys;
+}
+
 export class RecordingShortcuts {
+  private keys = defaults;
+
+  configure(value: unknown) {
+    const keys = shortcutBindings(value);
+    const active = this.active;
+    this.setActive(false);
+    this.keys = keys;
+    this.conflicts = [];
+    this.setActive(active);
+  }
+
   private generation = 0;
   private active = false;
   private registered = new Set<string>();
@@ -22,7 +80,7 @@ export class RecordingShortcuts {
   ) {}
 
   status() {
-    return { active: this.active, conflicts: [...this.conflicts], registered: [...this.registered] };
+    return { bindings: { ...this.keys }, active: this.active, conflicts: [...this.conflicts], registered: [...this.registered] };
   }
 
   setActive(active: boolean): void {
@@ -38,7 +96,8 @@ export class RecordingShortcuts {
       return;
     }
     this.conflicts = [];
-    for (const [key, action] of bindings) {
+    for (const [action, key] of Object.entries(this.keys)) {
+      if (!key) continue;
       try {
         if (this.shortcuts.register(key, () => {
           if (this.generation === generation && this.active) this.dispatch(action);

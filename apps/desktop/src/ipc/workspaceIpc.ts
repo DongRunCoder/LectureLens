@@ -18,6 +18,9 @@ export let recordingActive = false;
 let recordingLectureId: string | undefined;
 let captureSelection: CaptureSelection = {};
 let capturePhase: CapturePhase | undefined;
+let captureThrough = 0;
+let powerPause = Promise.resolve();
+
 let captureGate: CaptureGate | undefined;
 let captureRevision = 0;
 let captureRecovery = Promise.resolve();
@@ -39,13 +42,47 @@ function resolveWorkerDir(): string {
 }
 
 function setCaptureIntent(active: boolean, lectureId?: string, phase?: CapturePhase, selection?: CaptureSelection): void {
-  if (!active || lectureId !== recordingLectureId) captureSelection = {};
+  if (!active || lectureId !== recordingLectureId) {
+    captureSelection = {};
+    captureThrough = 0;
+  }
   if (selection && active) captureSelection = { ...captureSelection, ...selection };
   capturePhase = active ? phase : undefined;
   recordingActive = active;
   recordingLectureId = active ? lectureId : undefined;
   captureRevision++;
   captureGate?.intent(recordingLectureId, phase);
+}
+
+export function suspendCapture() {
+  const lectureId = recordingLectureId;
+  if (!lectureId || capturePhase === 'paused' || capturePhase === 'saving') return;
+  setCaptureIntent(true, lectureId, 'paused');
+  const revision = captureRevision;
+  powerPause = (async () => {
+    // Give the renderer one turn to submit the pre-suspend tail. The last
+    // checkpoint remains recoverable even if Windows suspends immediately.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    if (revision !== captureRevision || !sidecar) return;
+    const ep = sidecar.getEndpoint();
+    const status = await captureRequest(ep, lectureId, 'pause', AbortSignal.timeout(3000));
+    if (status !== 200) throw new Error('录音暂停尚未确认。');
+  })().catch(() => console.warn('本地服务未确认暂停，请在唤醒后核验。'));
+}
+
+export async function checkWakeSession() {
+  await powerPause;
+  const revision = captureRevision;
+  if (!recordingLectureId || !sidecar) return false;
+  const ep = sidecar.getEndpoint();
+  if (capturePhase === 'paused') await captureRequest(ep, recordingLectureId, 'pause', AbortSignal.timeout(3000));
+  const res = await fetch(ep.baseUrl + '/api/v1/live/session', {
+    headers: { Authorization: 'Bearer ' + ep.token }, redirect: 'error', signal: AbortSignal.timeout(3000),
+  });
+  if (!res.ok) return false;
+  const state = await res.json() as { active: boolean; paused: boolean; lecture_id: string; capture_id?: string };
+  return revision === captureRevision && state.active && state.paused && state.lecture_id === recordingLectureId &&
+    (!captureSelection.captureId || state.capture_id === captureSelection.captureId);
 }
 
 export function abandonCapture(): Promise<void> {
@@ -69,11 +106,13 @@ export function abandonCapture(): Promise<void> {
   return captureRecovery;
 }
 
-async function captureRequest(endpoint: { baseUrl: string; token: string }, lectureId: string, action: 'start' | 'stop', signal: AbortSignal) {
+async function captureRequest(endpoint: { baseUrl: string; token: string }, lectureId: string, action: 'start' | 'pause' | 'stop', signal: AbortSignal) {
   const response = await fetch(`${endpoint.baseUrl}/api/v1/lectures/${encodeURIComponent(lectureId)}/live/${action}`, {
     method: 'POST', headers: { Authorization: `Bearer ${endpoint.token}`, 'Content-Type': 'application/json' }, signal,
     body: action === 'start' ? JSON.stringify({ capture_id: captureSelection.captureId,
-      audio_local_only: captureSelection.audioLocalOnly, paused: capturePhase === 'paused' }) : undefined,
+      audio_local_only: captureSelection.audioLocalOnly, paused: capturePhase === 'paused' }) : action === 'pause'
+      ? JSON.stringify({ capture_id: captureSelection.captureId, duration_ms: captureThrough }) : undefined,
+    redirect: 'error',
   });
   await response.body?.cancel();
   return response.status;
@@ -186,7 +225,11 @@ export async function startWorkspaceIpc(
           (!chunk.captureId || chunk.captureId === captureSelection.captureId)) {
         chunk = { ...chunk, captureId: captureSelection.captureId, audioLocalOnly: captureSelection.audioLocalOnly || chunk.audioLocalOnly };
       }
-      return recordingSpool[method](chunk);
+      const accepted = recordingSpool[method](chunk);
+      if (chunk.lectureId === recordingLectureId && Number.isSafeInteger(chunk.endMs)) {
+        captureThrough = Math.max(captureThrough, chunk.endMs);
+      }
+      return accepted;
     });
   }
   ipcMain.handle('recording:pending-position', (event, lectureId: string) => {

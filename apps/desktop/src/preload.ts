@@ -31,6 +31,13 @@ contextBridge.exposeInMainWorld('lectureLens', {
   getRecordingSpoolIssues: (lectureId: string) => ipcRenderer.invoke('recording:spool-issues', lectureId),
   setRecordingActive: (active: boolean, lectureId?: string, phase?: string, selection?: { captureId?: string; audioLocalOnly?: boolean }) =>
     ipcRenderer.invoke('recording:set-active', active, lectureId, phase, selection),
+  setShortcutBindings: (bindings: Record<string, string>) => ipcRenderer.invoke('shortcut:configure', bindings),
+  notifyRecordingInterrupted: () => ipcRenderer.invoke('recording:interrupted'),
+  onPowerState: (handler: (state: unknown) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, state: unknown) => handler(state);
+    ipcRenderer.on('power:state', listener);
+    return () => ipcRenderer.removeListener('power:state', listener);
+  },
   getShortcutStatus: () => ipcRenderer.invoke('shortcut:status'),
   onShortcutStatus: (handler: (status: unknown) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, status: unknown) => handler(status);
