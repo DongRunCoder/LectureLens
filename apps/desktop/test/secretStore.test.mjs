@@ -32,13 +32,14 @@ test('advanced routes keep typed values and revoke an encrypted custom key', () 
   }
 });
 
-let SecretStore;
+let SecretStore, Profiles;
 try {
   Module._load = function (specifier, ...args) {
     if (specifier === 'electron') return { safeStorage };
     return originalLoad.call(this, specifier, ...args);
   };
   ({ SecretStore } = require('../dist/secretStore.js'));
+  ({ Profiles } = require('../dist/profiles.js'));
 } finally {
   Module._load = originalLoad;
 }
@@ -191,4 +192,64 @@ test('packaged and damaged stores cannot be seeded, invalid input never replaces
     assert.throws(() => dev.loadLocalEnv());
     assert.deepEqual(dev.load(), {});
   }
+});
+
+test('named profiles and authenticated portable files keep all secret fields encrypted', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lecture-lens-profiles-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new SecretStore(join(dir, 'data'));
+  const profiles = new Profiles(dir, store);
+  const path = join(dir, 'transfer.llconfig');
+  const sample = { vision: 'fixture-value', custom_llm_model: 'example', rerank_enabled: false };
+  store.save(sample);
+  profiles.save('课程 A');
+  assert.throws(() => profiles.save('课程 A'));
+  assert.throws(() => profiles.save('../test'));
+  assert.deepEqual(profiles.list(), ['课程 A']);
+  await profiles.exportFile(path, 'fixture long password');
+  assert.doesNotMatch(readFileSync(path, 'utf8'), /fixture-value|custom_llm/);
+  store.save({ vision: 'old', custom_llm_api_key: 'old-key', custom_llm_base_url: 'https://old.example' });
+  const before = store.load();
+  await assert.rejects(profiles.importFile(path, 'wrong password', async () => {}));
+  assert.deepEqual(store.load(), before);
+  const seen = [];
+  await assert.rejects(profiles.activate('课程 A', async payload => {
+    seen.push(payload);
+    if (seen.length === 1) throw new Error('rejected');
+  }));
+  assert.deepEqual(store.load(), before);
+  assert.equal(seen.at(-1).vision, 'old');
+  await profiles.importFile(path, 'fixture long password', async payload => {
+    assert.equal(payload.custom_llm_api_key, '');
+    assert.equal(payload.custom_llm_base_url, '');
+    assert.equal(payload.vision, sample.vision);
+  });
+  assert.deepEqual(new SecretStore(join(dir, 'data')).load(), sample);
+  const envelope = JSON.parse(readFileSync(path, 'utf8'));
+  for (const patch of [{ version: 2 }, { n: 1 }, { tag: 'invalid' }, { data: envelope.data.slice(4) }]) {
+    writeFileSync(path, JSON.stringify({ ...envelope, ...patch }));
+    await assert.rejects(profiles.importFile(path, 'fixture long password', async () => {}));
+  }
+  writeFileSync(path, Buffer.alloc(300000));
+  await assert.rejects(profiles.importFile(path, 'fixture long password', async () => {}));
+  assert.deepEqual(store.load(), sample);
+});
+
+test('full profile replacement validates every field before changing disk or Core', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lecture-lens-validation-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new SecretStore(dir);
+  store.save({ deepseek: 'original' });
+  let calls = 0;
+  for (const bad of [
+    { custom_llm_base_url: 'https://127.0.0.1' }, { embedding_base_url: 'https://user@example.com' },
+    { canvas_base_url: 'http://localhost' }, { deepseek_chat_model: 'invalid name' },
+    { rerank_enabled: 'true' }, { deepseek: {} }, { system_proxies: {} }, { bad: 1 },
+  ]) {
+    await assert.rejects(store.replace(bad, async () => { calls++; }));
+  }
+  t.mock.method(safeStorage, 'encryptString', () => { throw new Error('locked'); });
+  await assert.rejects(store.replace({ vision: 'new' }, async () => { calls++; }));
+  assert.equal(calls, 0);
+  assert.deepEqual(store.load(), { deepseek: 'original' });
 });

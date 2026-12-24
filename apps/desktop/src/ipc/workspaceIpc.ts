@@ -4,6 +4,7 @@ import { registerProxyIpc, withSystemProxy } from './proxyIpc';
 import { holdWorkspace, runDataBackup, type DataBackupReport } from '../dataBackup';
 import { CaptureGate, type CapturePhase } from '../shortcuts';
 import { RecordingSpool, type RecordingChunk } from '../recordingSpool';
+import { Profiles } from '../profiles';
 import { SecretStore } from '../secretStore';
 import { SidecarManager, type SecretPayload } from '../sidecar';
 
@@ -100,6 +101,7 @@ export async function startWorkspaceIpc(
   registerProxyIpc(mainWindow);
   const dataDir = join(app.getPath('userData'), 'data');
   secretStore = new SecretStore(dataDir);
+  const profiles = new Profiles(app.getPath('userData'), secretStore);
   const envFile = app.isPackaged ? '' : app.commandLine.getSwitchValue('env-file');
   secretStore.configureEnv(app.isPackaged, resolveRepoRoot(), envFile || undefined);
   sidecar = new SidecarManager({
@@ -252,11 +254,41 @@ export async function startWorkspaceIpc(
     requireMain(event);
     return { ...secretStore!.status(), env: secretStore!.envStatus };
   });
+  function queueSecrets<T>(event: Electron.IpcMainInvokeEvent, operation: () => T | Promise<T>) {
+    requireMain(event);
+    const write = secretWrites.then(() => {
+      if (dataMaintenance || preparingQuit()) throw new Error('请等待工作区就绪再管理设置。');
+      return operation();
+    });
+    secretWrites = write.then(() => undefined, () => undefined);
+    return write;
+  }
+  const syncProfile = async (snapshot: SecretPayload) => core.syncSecrets(await withSystemProxy(snapshot));
+  ipcMain.handle('secrets:profiles-list', event => queueSecrets(event, () => profiles.list()));
+  ipcMain.handle('secrets:save-profile', (event, name: string) =>
+    queueSecrets(event, () => profiles.save(name)));
+  ipcMain.handle('secrets:activate-profile', (event, name: string) =>
+    queueSecrets(event, () => profiles.activate(name, syncProfile)));
+  const filters = [{ name: 'LectureLens', extensions: ['llconfig'] }];
+  ipcMain.handle('secrets:export-profile', (event, password: string) => queueSecrets(event, async () => {
+    const choice = await dialog.showSaveDialog(mainWindow()!, {
+      title: '导出加密方案', filters, defaultPath: 'LectureLens.llconfig',
+    });
+    if (choice.canceled || !choice.filePath) return false;
+    if (!choice.filePath.toLowerCase().endsWith('.llconfig')) throw new Error('请使用 .llconfig 文件扩展名。');
+    await profiles.exportFile(choice.filePath, password);
+    return true;
+  }));
+  ipcMain.handle('secrets:import-profile', (event, password: string) => queueSecrets(event, async () => {
+    const choice = await dialog.showOpenDialog(mainWindow()!, {
+      title: '导入加密方案并替换当前设置', filters, properties: ['openFile'],
+    });
+    if (choice.canceled || !choice.filePaths[0]) return null;
+    return profiles.importFile(choice.filePaths[0], password, syncProfile);
+  }));
   function writeSecrets(event: Electron.IpcMainInvokeEvent, operation: () =>
     { syncPayload: SecretPayload; encryptedWithOS: boolean; backup?: string }) {
-    requireMain(event);
-    const write = secretWrites.then(async () => {
-      if (dataMaintenance) throw new Error('请等待数据维护完成再保存设置。');
+    return queueSecrets(event, async () => {
       const saved = operation();
       const snapshot = await withSystemProxy(saved.syncPayload);
       let synced = false;
@@ -273,8 +305,6 @@ export async function startWorkspaceIpc(
       }
       return { saved: true, encryptedWithOS: saved.encryptedWithOS, synced, backup: saved.backup };
     });
-    secretWrites = write.then(() => undefined, () => undefined);
-    return write;
   }
   ipcMain.handle('secrets:save', (event, payload: SecretPayload) =>
     writeSecrets(event, () => secretStore!.save(payload)));

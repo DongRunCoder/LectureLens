@@ -204,9 +204,64 @@ export class SecretStore {
     return clean;
   }
 
-  save(patch: SecretPayload): { encryptedWithOS: boolean; syncPayload: SecretPayload } {
+  // Strict import is a full replacement. Never carry a credential across profiles.
+  private validateProfile(input: SecretPayload) {
+    const invalid = () => new Error('方案包含不支持的字段或无效设置。');
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid();
+    for (const [name, value] of Object.entries(input)) {
+      if (['local_llm_enabled', 'rerank_enabled', 'siliconflow_reuse_disabled', 'bailian_asr_reuse_disabled'].includes(name)) {
+        if (typeof value !== 'boolean') throw invalid();
+      } else if (name === 'local_llm_num_ctx') {
+        if (!Number.isInteger(value) || value < 0 || value > 1048576) throw invalid();
+      } else {
+        if (typeof value !== 'string' || value.length > 8192 || /[\x00-\x1f]/.test(value)) throw invalid();
+        if (keyFields.some(k => k === name)) continue;
+        const field = settingFields.find(k => k === name);
+        if (!field || (value && !cleanNonSecretField(field, value))) throw invalid();
+        if (field === 'canvas_base_url' && value && !cleanNonSecretField('embedding_base_url', value)) throw invalid();
+      }
+    }
+  }
+
+  snapshot(): SecretPayload {
+    const stored = this.read();
+    this.validateProfile(stored);
+    return stored;
+  }
+
+  async replace(profile: SecretPayload, sync: (settings: SecretPayload) => Promise<void>) {
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('系统加密存储暂不可用。');
+    const previous = this.read();
+    const original = existsSync(this.filePath) ? readFileSync(this.filePath) : undefined;
+    const saved = this.save(profile, true);
+    try {
+      await sync(saved.syncPayload);
+    } catch {
+      if (original) this.writeCipher(original);
+      else unlinkSync(this.filePath);
+      this.memoryCache = previous;
+      const rollback = this.session ? this.merge(previous, this.session) : previous;
+      await sync(this.fullSync(rollback));
+      throw new Error('方案同步失败，已恢复原配置。');
+    }
+    return { saved: true, synced: true, encryptedWithOS: true };
+  }
+
+  private fullSync(settings: SecretPayload): SecretPayload {
+    return {
+      ...Object.fromEntries(fields.map(key => [key, ''])),
+      local_llm_enabled: true, local_llm_num_ctx: 8192, rerank_enabled: true,
+      siliconflow_reuse_disabled: false, bailian_asr_reuse_disabled: false, ...settings,
+    };
+  }
+
+  save(patch: SecretPayload, replace = false): { encryptedWithOS: boolean; syncPayload: SecretPayload } {
     const current = this.read();
-    return this.persist(this.merge(current, patch), current, patch);
+    if (replace) this.validateProfile(patch);
+    const merged = this.merge(replace ? {} : current, patch);
+    const saved = this.persist(merged, current, patch);
+    if (replace) saved.syncPayload = this.fullSync(this.session ? this.merge(merged, this.session) : merged);
+    return saved;
   }
 
   private merge(current: SecretPayload, patch: SecretPayload) {
@@ -249,24 +304,27 @@ export class SecretStore {
     return merged;
   }
 
+  private writeCipher(cipher: Buffer, backup?: string) {
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    const temporary = `${this.filePath}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, cipher, { flag: 'wx', mode: 0o600, flush: true });
+      if (backup) {
+        if (this.status().state !== 'corrupt') throw new Error('密钥文件状态已改变，请刷新后重试。');
+        writeFileSync(join(dirname(this.filePath), backup), readFileSync(this.filePath),
+          { flag: 'wx', mode: 0o600, flush: true });
+      }
+      renameSync(temporary, this.filePath);
+    } finally {
+      if (existsSync(temporary)) unlinkSync(temporary);
+    }
+  }
+
   private persist(merged: SecretPayload, current: SecretPayload, patch: SecretPayload, backup?: string) {
     const encryptedWithOS = safeStorage.isEncryptionAvailable();
     if (!encryptedWithOS && (backup || existsSync(this.filePath))) throw new Error('系统加密存储暂不可用。');
     if (encryptedWithOS) {
-      mkdirSync(dirname(this.filePath), { recursive: true });
-      const temporary = `${this.filePath}.${randomUUID()}.tmp`;
-      try {
-        const cipher = safeStorage.encryptString(JSON.stringify(merged));
-        writeFileSync(temporary, cipher, { flag: 'wx', mode: 0o600, flush: true });
-        if (backup) {
-          if (this.status().state !== 'corrupt') throw new Error('密钥文件状态已改变，请刷新后重试。');
-          writeFileSync(join(dirname(this.filePath), backup), readFileSync(this.filePath),
-            { flag: 'wx', mode: 0o600, flush: true });
-        }
-        renameSync(temporary, this.filePath);
-      } finally {
-        if (existsSync(temporary)) unlinkSync(temporary);
-      }
+      this.writeCipher(safeStorage.encryptString(JSON.stringify(merged)), backup);
     }
     this.memoryCache = merged;
     if (this.session) {

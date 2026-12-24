@@ -9,6 +9,11 @@ contextBridge.exposeInMainWorld('lectureLens', {
     return () => ipcRenderer.removeListener('core:connection', listener);
   },
   toggleOverlay: () => ipcRenderer.invoke('overlay:toggle'),
+  listProfiles: () => ipcRenderer.invoke('secrets:profiles-list'),
+  saveProfile: (name: string) => ipcRenderer.invoke('secrets:save-profile', name),
+  activateProfile: (name: string) => ipcRenderer.invoke('secrets:activate-profile', name),
+  exportProfile: (password: string) => ipcRenderer.invoke('secrets:export-profile', password),
+  importProfile: (password: string) => ipcRenderer.invoke('secrets:import-profile', password),
   loadLocalEnv: () => ipcRenderer.invoke('secrets:load-local-env'),
   getSecretStoreStatus: () => ipcRenderer.invoke('secrets:status'),
   recoverSecretStore: (confirmed: boolean) => ipcRenderer.invoke('secrets:recover', confirmed),

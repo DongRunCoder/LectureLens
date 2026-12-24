@@ -83,6 +83,11 @@ export interface DesktopBridge {
   getCoreEndpoint(): Promise<CoreEndpoint>;
   onCoreConnection?(handler: (endpoint: CoreEndpoint | null) => void): () => void;
   toggleOverlay(): Promise<{ visible: boolean }>;
+  listProfiles?(): Promise<string[]>;
+  saveProfile?(name: string): Promise<void>;
+  activateProfile?(name: string): Promise<{ saved: boolean; encryptedWithOS: boolean; synced: boolean }>;
+  exportProfile?(password: string): Promise<boolean>;
+  importProfile?(password: string): Promise<{ saved: boolean; encryptedWithOS: boolean; synced: boolean } | null>;
   loadLocalEnv?(): Promise<{ saved: boolean; encryptedWithOS: boolean; synced: boolean }>;
   getSecretStoreStatus?(): Promise<{
     env?: 'disabled' | 'idle' | 'seeded' | 'session' | 'failed';
