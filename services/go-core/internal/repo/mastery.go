@@ -268,7 +268,7 @@ func evolveMastery(m *TopicMastery, outcome, errPattern, now string) {
 	if err != nil {
 		nowTime = time.Now().UTC()
 	}
-	fsrs := memory.UpdateFSRS(m.FSRSStability, m.FSRSDifficulty, m.FSRSLapses, outcome, prevPracticed, nowTime)
+	fsrs := memory.UpdateFSRS(m.FSRSStability, m.FSRSDifficulty, m.FSRSLapses, outcome, prevPracticed, nowTime.Local())
 	m.FSRSStability = fsrs.Stability
 	m.FSRSDifficulty = fsrs.Difficulty
 	m.FSRSLapses = fsrs.Lapses

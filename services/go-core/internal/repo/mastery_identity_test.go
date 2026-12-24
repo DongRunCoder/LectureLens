@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/db"
 )
@@ -85,5 +86,34 @@ func TestMasteryIdentitySharesUnambiguousGlossaryAndCase(t *testing.T) {
 	key, err := r.MasteryTopicKeyForCourse(ctx, course.ID, rows)
 	if err != nil || key("Gradient") == key("GRADIENT") {
 		t.Fatalf("reading the competing legacy rows merged identities: %v", err)
+	}
+}
+
+func TestMasteryReopenSameDay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reopen.db")
+	var id string
+	for i := 1; i <= 3; i++ {
+		store, err := db.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := New(store)
+		if i == 1 {
+			c, err := r.CreateCourse(t.Context(), "FSRS", "FSRS", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			id = c.ID
+		}
+		row, err := r.RecordTutorTopicOutcome(t.Context(), id, "T", "mastered", "")
+		store.Close()
+		if err != nil || row.Attempts != i {
+			t.Fatal(row, err)
+		}
+		due, e1 := time.Parse(time.RFC3339, row.NextReviewAt)
+		last, e2 := time.Parse(time.RFC3339, row.LastPracticedAt)
+		if e1 != nil || e2 != nil || due.Sub(last) > 72*time.Hour {
+			t.Fatal(row)
+		}
 	}
 }

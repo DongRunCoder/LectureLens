@@ -91,3 +91,33 @@ func seedMemoryCourses(t *testing.T, store *db.Store, ids ...string) {
 		}
 	}
 }
+
+func TestLocalDayRepeats(t *testing.T) {
+	tz := time.FixedZone("UTC+8", 8*3600)
+	now := time.Date(2026, 12, 1, 7, 59, 0, 0, tz)
+	previous := ""
+	st := FSRSState{Stability: 1.5, Difficulty: 5}
+	for i := 0; i < 10; i++ {
+		st = UpdateFSRS(st.Stability, st.Difficulty, 0, "mastered", previous, now)
+		previous = now.UTC().Format(time.RFC3339)
+		next, err := time.Parse(time.RFC3339, st.NextReviewAt)
+		if err != nil || next.Sub(now) > 72*time.Hour || st.Stability > 1.89 {
+			t.Fatalf("%d %+v %v", i, st, err)
+		}
+		now = now.Add(time.Minute)
+	}
+	next := UpdateFSRS(st.Stability, st.Difficulty, 0, "mastered", now.Add(-time.Minute).UTC().Format(time.RFC3339), now)
+	midnight := time.Date(2026, 12, 2, 0, 0, 0, 0, tz)
+	across := UpdateFSRS(st.Stability, st.Difficulty, 0, "mastered", midnight.Add(-time.Minute).UTC().Format(time.RFC3339), midnight)
+	if across.Stability <= next.Stability {
+		t.Fatalf("missed day boundary %+v %+v", across, next)
+	}
+	wrong := UpdateFSRS(1.5, 5, 0, "wrong", previous, now)
+	if wrong.Lapses != 1 || wrong.Stability >= 1.5 {
+		t.Fatal(wrong)
+	}
+	mature := UpdateFSRS(14, 5, 0, "mastered", previous, now)
+	if mature.Stability != 14 {
+		t.Fatal(mature)
+	}
+}

@@ -62,9 +62,14 @@ func UpdateFSRS(curStability, curDifficulty float64, curLapses int, outcome, las
 		d = 5.0
 	}
 	lapses := curLapses
+	// The caller supplies the local practice timezone. Compare calendar
+	// dates, not a rolling 24-hour window or the UTC storage date.
+	initial := lastPracticedAt == ""
+	sameDay := false
 	elapsedDays := 0.0
 	if lastPracticedAt != "" {
 		if prev, err := time.Parse(time.RFC3339, lastPracticedAt); err == nil {
+			sameDay = prev.In(now.Location()).Format(time.DateOnly) == now.Format(time.DateOnly) || prev.After(now)
 			elapsedDays = math.Max(0, now.Sub(prev).Hours()/24.0)
 		}
 	}
@@ -72,11 +77,25 @@ func UpdateFSRS(curStability, curDifficulty float64, curLapses int, outcome, las
 
 	switch outcome {
 	case "mastered":
+		if initial || sameDay {
+			// At 85% retention, stability 1.88 schedules just under three
+			// days. Rehearsal alone cannot grow an established longer interval.
+			if s < 1.88 {
+				s = math.Min(1.88, s+0.12)
+			}
+			if initial {
+				d = math.Max(1, d-0.45)
+			}
+			break
+		}
 		// Stability grows faster when recalled successfully at lower retrievability (desirable difficulty).
 		gain := 1.0 + (11.0-d)*0.18*(1.0+math.Exp(1.0-rNow)*0.55)
 		s = math.Min(180.0, math.Max(2.0, s*gain))
 		d = math.Max(1.0, d-0.45)
 	case "partial":
+		if sameDay {
+			break
+		}
 		s = math.Min(60.0, math.Max(1.0, s*1.12))
 		d = math.Min(10.0, d+0.25)
 	case "wrong":
