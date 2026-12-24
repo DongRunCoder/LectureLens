@@ -115,20 +115,23 @@ export function subscribeLiveEvents(
 
   async function runLoop() {
     let attempt = 0;
+    let disconnected = false;
     while (!stopped) {
       try {
         await consumeSSEStream(endpoint, '/api/v1/live/stream', {
           method: 'GET',
           signal: controller.signal,
           onFrame: frame => {
-            if (attempt !== 0) {
-              attempt = 0;
-            }
-            onConnectionChange?.(true);
+            if (stopped) return;
             try {
               const parsed = JSON.parse(frame.data) as LiveEventMessage;
               if (parsed && typeof parsed.type === 'string') {
-                onEvent(parsed);
+                attempt = 0;
+                if (disconnected) {
+                  disconnected = false;
+                  onConnectionChange?.(true);
+                }
+                if (!stopped) onEvent(parsed);
               }
             } catch {
               // Ignore malformed frames or heartbeats.
@@ -139,10 +142,22 @@ export function subscribeLiveEvents(
         // Reconnect with bounded backoff unless explicitly unsubscribed.
       }
       if (stopped) break;
-      onConnectionChange?.(false);
+      if (!disconnected) {
+        disconnected = true;
+        onConnectionChange?.(false);
+        if (stopped) break;
+      }
       attempt += 1;
       const delayMs = Math.min(5000, 600 * attempt);
-      await new Promise(resolve => setTimeout(resolve, delayMs));
+      await new Promise<void>(resolve => {
+        const finish = () => {
+          clearTimeout(timer);
+          controller.signal.removeEventListener('abort', finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, delayMs);
+        controller.signal.addEventListener('abort', finish, { once: true });
+      });
     }
   }
 
