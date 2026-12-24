@@ -499,7 +499,10 @@ func (e *Engine) indexCourse(ctx context.Context, courseID, apiKey, baseURL, mod
 				if err != nil || len(now) > 0 {
 					return err
 				}
-				return advanceWatermarks(ctx, tx, courseID, chain)
+				if err := advanceWatermarks(ctx, tx, courseID, chain); err != nil {
+					return err
+				}
+				return repo.FinishBatchTx(ctx, tx, repo.IndexJob, courseID, courseID)
 			}, guard)
 		}
 		return rep, nil
@@ -526,7 +529,7 @@ func (e *Engine) indexCourse(ctx context.Context, courseID, apiKey, baseURL, mod
 		}
 		tryRep, failErr := e.indexCourseWithTarget(ctx, run, candidates, target, refresh, guard)
 		rep.PromptTokens += tryRep.PromptTokens
-		if repo.SpendPause(failErr) != "" {
+		if repo.SpendPause(failErr) != "" || errors.Is(failErr, repo.ErrJobConflict) {
 			return rep, failErr
 		}
 		if failErr == nil {
@@ -688,8 +691,11 @@ func (e *Engine) indexCourseWithTarget(ctx context.Context, run embeddingRun, ca
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM course_embedding_runs WHERE course_id = ?`, courseID)
-		return err
+		_, err = tx.ExecContext(ctx, `DELETE FROM course_embedding_runs WHERE course_id=?`, courseID)
+		if err != nil {
+			return err
+		}
+		return repo.FinishBatchTx(ctx, tx, repo.IndexJob, courseID, run.generation)
 	}, guard)
 	if err != nil {
 		return rep, err
@@ -763,6 +769,9 @@ func (e *Engine) embedCandidates(ctx context.Context, run embeddingRun, pending 
 		if staged {
 			resumed += len(batchVectors)
 		} else if err := e.saveEmbeddingBatch(ctx, run, space, batch, inputs, batchVectors, guard); err != nil {
+			return nil, tokens, resumed, err
+		}
+		if err := e.repo.ReportBatchProgress(ctx, end*95/len(texts)); err != nil {
 			return nil, tokens, resumed, err
 		}
 		vectors = append(vectors, batchVectors...)

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 	"sync"
 )
 
@@ -15,9 +16,14 @@ func (s *Server) RunContentProcessing(ctx context.Context) {
 	var workers sync.WaitGroup
 	workers.Add(3)
 	go func() { defer workers.Done(); s.RunSnapshotProcessing(ctx) }()
-	if s.deps.RAG != nil && s.deps.Vault != nil {
+	if s.deps.Repo != nil {
+		workers.Add(2)
+		go func() { defer workers.Done(); s.runQueue(ctx, repo.MockJob, s.mockAvailable, s.processBatch) }()
+		go func() { defer workers.Done(); s.runQueue(ctx, repo.IndexJob, s.indexAvailable, s.processBatch) }()
+	}
+	if s.deps.RAG != nil && s.deps.Vault != nil && s.deps.Repo != nil {
 		workers.Add(1)
-		go func() { defer workers.Done(); s.deps.RAG.RunIndexer(ctx, s.deps.Vault) }()
+		go func() { defer workers.Done(); s.deps.RAG.RunIndexer(ctx, s.deps.Vault, s.enqueueAutoIndex) }()
 	}
 	go func() {
 		defer workers.Done()

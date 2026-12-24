@@ -190,7 +190,8 @@ func (r *Repository) ControlJob(ctx context.Context, id, action string) (Job, er
 			if j.State == "queued" {
 				return nil
 			}
-			if j.State != "paused" || j.PauseReason != "" && j.PauseReason != "user" {
+			budget := j.PauseReason == ErrMonthlyLimit.Error() || j.PauseReason == ErrUnknownRate.Error() || j.PauseReason == ErrBudgetUnavailable.Error()
+			if j.State != "paused" || j.PauseReason != "" && j.PauseReason != "user" && !budget {
 				return ErrJobConflict
 			}
 			state = "queued"

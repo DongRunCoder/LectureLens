@@ -272,7 +272,10 @@ func (r *Repository) CreateMockExam(ctx context.Context, m MockExam) (MockExam, 
 			INSERT INTO mock_exams (id, course_id, title, questions_json, rubric_json, answers_json, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			m.ID, m.CourseID, m.Title, m.QuestionsJSON, m.RubricJSON, m.AnswersJSON, m.CreatedAt)
-		return err
+		if err != nil {
+			return err
+		}
+		return FinishBatchTx(ctx, tx, MockJob, m.CourseID, m.ID)
 	})
 	return m, err
 }

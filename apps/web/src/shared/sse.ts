@@ -12,6 +12,7 @@ export interface LiveTranslationEvent {
 }
 
 export interface JobProgress {
+  result_ref?: string;
   job_id: string;
   job_type: string;
   target_id: string;

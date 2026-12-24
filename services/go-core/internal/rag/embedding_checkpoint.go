@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 )
 
 var errEmbeddingRunSuperseded = errors.New("索引任务已被新的重建请求替代。")
@@ -57,6 +59,9 @@ func (e *Engine) beginEmbeddingRun(ctx context.Context, courseID string, candida
 	run := embeddingRun{courseID: courseID, generation: rand.Text(), attempt: rand.Text()}
 	snapshot := sourceSnapshot(candidates)
 	err := e.store.WriteTxGuarded(ctx, func(tx *sql.Tx) error {
+		if err := repo.CheckBatch(ctx, tx); err != nil {
+			return err
+		}
 		current, err := collectCourseCandidates(ctx, tx, courseID)
 		if err != nil {
 			return err
@@ -99,6 +104,9 @@ type embeddingRowQueryer interface {
 }
 
 func (run embeddingRun) check(ctx context.Context, db embeddingRowQueryer) error {
+	if err := repo.CheckBatch(ctx, db); err != nil {
+		return err
+	}
 	var attempt string
 	err := db.QueryRowContext(ctx, `SELECT attempt_id FROM course_embedding_runs WHERE course_id = ?`, run.courseID).Scan(&attempt)
 	switch {

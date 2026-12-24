@@ -1,5 +1,5 @@
 import type { CoreEndpoint } from './desktop';
-import type { Course } from './api';
+import type { AsyncJobAccepted, Course } from './api';
 
 export class AgentApiError extends Error {
   readonly status: number;
@@ -298,6 +298,10 @@ export interface RAGIndexCoverage {
 
 export const fetchRAGIndexCoverage = (ep: CoreEndpoint, courseId: string) =>
   req<RAGIndexCoverage>(ep, `/api/v1/courses/${courseId}/rag/index`);
+export const queueCourseRAGIndex = (ep: CoreEndpoint, courseId: string, requestId?: string) =>
+  req<AsyncJobAccepted>(ep, '/api/v1/courses/' + encodeURIComponent(courseId) + '/rag/index',
+    { method: 'POST', headers: { Prefer: 'respond-async' }, body: JSON.stringify({ request_id: requestId }) });
+
 export const indexCourseRAG = (ep: CoreEndpoint, courseId: string) =>
   req<{ total_items: number; embedded_new: number; skipped_cached: number; resumed_passages?: number;
     provider?: string; model: string; failover_log?: string[]; degraded_reason?: string }>(

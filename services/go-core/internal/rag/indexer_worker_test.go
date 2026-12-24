@@ -81,3 +81,11 @@ func TestIndexerUsesTenItemCheckpointsAndResumesAfterKeyRotation(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// Exercise one scan and its consumer synchronously in the engine tests.
+func (e *Engine) indexPending(ctx context.Context, guard embeddingGuard) error {
+	return e.scanPending(ctx, guard, func(ctx context.Context, id, chain string) error {
+		_, err := e.IndexScheduled(ctx, id, chain, guard)
+		return err
+	})
+}

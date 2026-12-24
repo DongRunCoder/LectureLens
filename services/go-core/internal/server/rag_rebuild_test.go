@@ -237,3 +237,58 @@ func TestManualRAGRebuildRefreshesAndPublishesOneProvider(t *testing.T) {
 		t.Fatalf("index coverage not refreshed: %d/%d", indexed, total)
 	}
 }
+
+func TestAsyncIndexCancelBlocksPublication(t *testing.T) {
+	st, e := db.Open(filepath.Join(t.TempDir(), "index.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer st.Close()
+	api := New(Dependencies{Store: st, Token: "test-secret-session-token-123456"})
+	r, ctx := api.deps.Repo, t.Context()
+	c, _ := r.CreateCourse(ctx, "M", "Test", "")
+	_, _, e = r.CreateDocumentWithPages(ctx, repo.Document{CourseID: c.ID, DocType: "slides", Title: "Lesson", SHA256: "id"}, []repo.DocumentPage{{PageNo: 1, RawText: "learning algorithms"}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		entered <- struct{}{}
+		<-release
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1,0]}]}`))
+	}))
+	defer up.Close()
+	syncTestSecrets(t, api.Handler(), `{"embedding":"fixture","embedding_base_url":"https://primary.example","embedding_model":"test-model"}`)
+	api.embeddingClient().SetTransport(embeddingFixtures{"primary.example": up.URL})
+	req := httptest.NewRequest("POST", "/api/v1/courses/"+c.ID+"/rag/index", nil)
+	req.Header.Set("Authorization", "Bearer test-secret-session-token-123456")
+	req.Header.Set("Prefer", "respond-async")
+	res := httptest.NewRecorder()
+	api.Handler().ServeHTTP(res, req)
+	var body struct {
+		ID string `json:"job_id"`
+	}
+	if res.Code != 202 || json.Unmarshal(res.Body.Bytes(), &body) != nil || body.ID == "" {
+		t.Fatal(res.Code, res.Body)
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); api.processBatch(ctx, body.ID) }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		<-done
+		t.Fatal("no request")
+	}
+	_, e = r.ControlJob(ctx, body.ID, "cancel")
+	close(release)
+	<-done
+	if e != nil {
+		t.Fatal(e)
+	}
+	j, _ := r.GetJob(ctx, body.ID)
+	var n int
+	if e := st.DB().QueryRow("SELECT count(*) FROM course_embedding_publications").Scan(&n); e != nil || j.State != "cancelled" || n != 0 {
+		t.Fatal(j, n, e)
+	}
+}

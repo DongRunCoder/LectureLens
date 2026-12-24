@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -119,19 +120,16 @@ func (s *Server) handleAnalyzeExam(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGenerateMockExam(w http.ResponseWriter, r *http.Request) {
-	courseID := r.PathValue("courseId")
 	r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
-	var body struct {
-		Title         string                 `json:"title"`
-		Mode          string                 `json:"mode"` // weakness_sprint | full_mock
-		QuestionCount int                    `json:"question_count"`
-		Format        exam.MockFormatOptions `json:"format"`
+	var body mockOptions
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && err != io.EOF {
+		writeRepoError(w, repo.ErrInvalidInput)
+		return
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
-	dsKey, _ := s.resolveChatKey()
-	view, err := s.examEngine().GenerateAdaptiveMockExamWithOptions(
-		r.Context(), courseID, body.Title, body.Mode, body.QuestionCount, body.Format, dsKey,
-	)
+	view, err, accepted := s.startBatch(w, r, repo.MockJob, body)
+	if accepted {
+		return
+	}
 	if err != nil {
 		if writeSpendPause(w, err) {
 			return

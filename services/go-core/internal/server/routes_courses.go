@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -234,6 +235,12 @@ func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
+		if job.State == "paused" || job.State == "cancelled" {
+			if fn, ok := s.batchCancels.Load(batchKey{job.ID, job.Generation - 1}); ok {
+				fn.(context.CancelFunc)()
+			}
+		}
+		s.wakeBatch(job)
 		s.publishJob(job)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"job": job})

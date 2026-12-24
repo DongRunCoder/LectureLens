@@ -164,3 +164,58 @@ func TestJobDurableCheckpointAndSinglePublication(t *testing.T) {
 		t.Fatal(due, err)
 	}
 }
+
+func TestBudgetPauseDoesNotCreateSecondBatch(t *testing.T) {
+	r := openTestRepo(t)
+	ctx := t.Context()
+	c, _ := r.CreateCourse(ctx, "C", "Subject", "")
+	spec := JobSpec{Type: IndexJob, Target: c.ID, Parameters: "{}", Total: 100}
+	j, e := r.ScheduleBatch(ctx, spec, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	paused, e := r.CommitJobStep(ctx, j, JobStep{State: "paused", Reason: ErrMonthlyLimit.Error()}, nil)
+	if e != nil || paused.State != "paused" {
+		t.Fatal(paused, e)
+	}
+	other, e := r.ScheduleBatch(ctx, spec, false)
+	if e != nil || other.ID != j.ID {
+		t.Fatal(other, e)
+	}
+	if _, e = r.ControlJob(ctx, j.ID, "resume"); e != nil {
+		t.Fatal(e)
+	}
+	if e := r.ReportBatchProgress(WithBatch(ctx, j, nil), 50); !errors.Is(e, ErrJobConflict) {
+		t.Fatal(e)
+	}
+}
+
+func TestCrashReleasesKnownBatchAndSuppressesCancelledAutoIndex(t *testing.T) {
+	r := openTestRepo(t)
+	ctx := t.Context()
+	c, _ := r.CreateCourse(ctx, "R", "Restart", "")
+	spec := JobSpec{Type: IndexJob, Target: c.ID, Parameters: `{"auto_chain":"initial"}`, Total: 100}
+	started, e := r.ScheduleBatch(ctx, spec, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = r.RecoverInterruptedLectures(ctx); e != nil {
+		t.Fatal(e)
+	}
+	due, e := r.DueJobs(ctx, IndexJob, 2)
+	if e != nil || len(due) != 1 || due[0].Generation <= started.Generation {
+		t.Fatal("lease not released", e, due)
+	}
+	if _, e = r.ControlJob(ctx, started.ID, "cancel"); e != nil {
+		t.Fatal(e)
+	}
+	retry, e := r.ScheduleBatch(ctx, spec, false)
+	if e != nil || retry.State != "cancelled" {
+		t.Fatal(retry, e)
+	}
+	_, _, _ = r.CreateDocumentWithPages(ctx, Document{CourseID: c.ID, DocType: "slides", Title: "new", SHA256: "id"}, []DocumentPage{{PageNo: 1, RawText: "new"}})
+	next, e := r.ScheduleBatch(ctx, spec, false)
+	if e != nil || next.ID == started.ID || next.State != "queued" {
+		t.Fatal(next, e)
+	}
+}

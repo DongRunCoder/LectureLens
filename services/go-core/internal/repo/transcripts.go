@@ -110,6 +110,17 @@ func (r *Repository) RecoverInterruptedLectures(ctx context.Context) (int64, err
 			return err
 		}
 		recovered, _ = res.RowsAffected()
+		// Startup runs under the exclusive workspace lock. Keep paused and
+		// cancelled work untouched and invalidate leases from the old Core.
+		for _, statement := range []string{
+			`UPDATE jobs SET state='queued',generation=generation+1,lease_until_ms=0,retry_at_ms=0 WHERE state='running' AND dedupe_key IS NOT NULL AND job_type IN ('snapshot_ocr','mock_exam','rag_index')`,
+			`UPDATE snapshots SET processing_status='queued' WHERE processing_status='running' AND job_id IN(SELECT id FROM jobs WHERE state='queued')`,
+			`UPDATE document_page_tasks SET state='queued',lease_token='',lease_until_ms=0 WHERE state='running'`,
+		} {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+		}
 		// No repair goroutine survives a restart. Retain its page checkpoint
 		// for a resume and release the course for background indexing.
 		_, err = tx.ExecContext(ctx, `UPDATE jobs SET state='paused', error_code='repair_interrupted', updated_at=?

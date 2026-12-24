@@ -333,6 +333,9 @@ func (e *Engine) GenerateAdaptiveMockExamWithOptions(
 		}
 	}
 
+	if err := e.repo.ReportBatchProgress(ctx, 20); err != nil {
+		return MockExamView{}, err
+	}
 	typePlan := buildQuestionTypePlan(questionCount, mode, fmtOpts)
 	var questions []MockQuestion
 	var rubric []MockRubric
@@ -374,6 +377,9 @@ func (e *Engine) GenerateAdaptiveMockExamWithOptions(
 			return MockExamView{}, err
 		}
 		if err != nil || !parseMockResp(resp.Content) {
+			if err := e.repo.ReportBatchProgress(ctx, 55); err != nil {
+				return MockExamView{}, err
+			}
 			// Fallback to deepseek-chat (higher JSON compliance & no CoT token budget pressure) before degrading to offline templates.
 			temp := 0.25
 			if chatResp, chatErr := e.deepseek.ChatComplete(ctx, deepseekKey, llm.ChatRequest{
@@ -420,6 +426,9 @@ func (e *Engine) GenerateAdaptiveMockExamWithOptions(
 	}
 	qBytes, _ := json.Marshal(env)
 	rBytes, _ := json.Marshal(rubric)
+	if err := e.repo.ReportBatchProgress(ctx, 90); err != nil {
+		return MockExamView{}, err
+	}
 	saved, err := e.repo.CreateMockExam(ctx, repo.MockExam{
 		CourseID:      courseID,
 		Title:         title,

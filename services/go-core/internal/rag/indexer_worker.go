@@ -18,7 +18,9 @@ const idleCourse = `NOT EXISTS (SELECT 1 FROM lectures WHERE course_id=c.id AND 
  WHERE l.course_id=c.id AND j.job_type='ppt_repair' AND j.state IN ('queued','running'))
  AND NOT EXISTS (SELECT 1 FROM audio_chunks a JOIN lectures l ON l.id=a.lecture_id WHERE l.course_id=c.id AND a.asr_status='saved')`
 
-func (e *Engine) RunIndexer(ctx context.Context, v *secrets.Vault) {
+type scheduleIndex func(context.Context, string, string) error
+
+func (e *Engine) RunIndexer(ctx context.Context, v *secrets.Vault, schedule scheduleIndex) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -27,12 +29,23 @@ func (e *Engine) RunIndexer(ctx context.Context, v *secrets.Vault) {
 			return
 		case <-ticker.C:
 			_, guard := v.CaptureEmbeddingCredentials()
-			_ = e.indexPending(ctx, guard)
+			_ = e.scanPending(ctx, guard, schedule)
 		}
 	}
 }
 
-func (e *Engine) indexPending(ctx context.Context, guard embeddingGuard) error {
+func (e *Engine) IndexScheduled(ctx context.Context, id, chain string, guard func(func() error) error) (IndexReport, error) {
+	spaces := []string{}
+	for _, target := range e.buildEmbeddingTargets("", "", "") {
+		spaces = append(spaces, target.spaceKey())
+	}
+	if contentHash(strings.Join(spaces, "/")) != chain {
+		return IndexReport{}, errEmbeddingSourcesChanged
+	}
+	return e.indexCourse(context.WithValue(ctx, backgroundIndex{}, chain), id, "", "", "", false, guard)
+}
+
+func (e *Engine) scanPending(ctx context.Context, guard embeddingGuard, schedule scheduleIndex) error {
 	targets := e.buildEmbeddingTargets("", "", "")
 	if len(targets) == 0 {
 		return nil
@@ -75,7 +88,7 @@ func (e *Engine) indexPending(ctx context.Context, guard embeddingGuard) error {
 		if err := guard.check(); err != nil {
 			return err
 		}
-		if _, err := e.indexCourse(context.WithValue(ctx, backgroundIndex{}, chain), id, "", "", "", false, guard); err != nil {
+		if err := schedule(ctx, id, chain); err != nil {
 			return err
 		}
 	}

@@ -32,13 +32,19 @@ func (s *Server) handleRAGIndexCoverage(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleRAGIndex(w http.ResponseWriter, r *http.Request) {
-	courseID := r.PathValue("courseId")
-	targets, guard := s.deps.Vault.CaptureEmbeddingCredentials()
-	var target secrets.RouteTarget
-	if len(targets) > 0 {
-		target = targets[0]
+	var body struct {
+		RequestID string `json:"request_id"`
 	}
-	rep, err := s.deps.RAG.RebuildCourseIndexGuarded(r.Context(), courseID, target.APIKey, target.BaseURL, target.Model, guard)
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
+			writeRepoError(w, repo.ErrInvalidInput)
+			return
+		}
+	}
+	rep, err, accepted := s.startBatch(w, r, repo.IndexJob, indexOptions{RequestID: body.RequestID})
+	if accepted {
+		return
+	}
 	if writeSpendPause(w, err) {
 		return
 	}

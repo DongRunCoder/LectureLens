@@ -426,7 +426,7 @@ func (s *Server) publishJob(job repo.Job) {
 	progress := map[string]any{
 		"job_id": job.ID, "job_type": job.JobType, "target_id": job.TargetID,
 		"state": job.State, "progress_current": job.ProgressCurrent, "progress_total": job.ProgressTotal,
-		"generation": job.Generation, "error_code": job.ErrorCode, "pause_reason": job.PauseReason,
+		"generation": job.Generation, "result_ref": job.ResultRef, "error_code": job.ErrorCode, "pause_reason": job.PauseReason,
 	}
 	s.deps.Hub.Publish("job_progress", progress)
 	if job.JobType == repo.DocumentProcessingJob {

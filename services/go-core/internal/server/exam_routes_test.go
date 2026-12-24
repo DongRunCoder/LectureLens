@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/db"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/exam"
@@ -281,4 +282,77 @@ func TestExamRoutesAdaptiveMasteryOverrideAndVariant(t *testing.T) {
 		return
 	}
 	t.Fatal("original exam missing from dashboard")
+}
+
+func TestQueuedMockIsUniqueAndResumes(t *testing.T) {
+	st, e := db.Open(filepath.Join(t.TempDir(), "mock.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer st.Close()
+	api := New(Dependencies{Store: st, Token: "tok"})
+	r, ctx := api.deps.Repo, t.Context()
+	c, _ := r.CreateCourse(ctx, "M", "Test", "")
+	send := func(path string, code int) string {
+		req := httptest.NewRequest("POST", "/api/v1/"+path, strings.NewReader(`{"mode":"full_mock","question_count":3,"request_id":"mock-1"}`))
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Prefer", "respond-async")
+		res := httptest.NewRecorder()
+		api.Handler().ServeHTTP(res, req)
+		if res.Code != code {
+			t.Fatal(res.Code, res.Body)
+		}
+		var reply struct {
+			ID string `json:"job_id"`
+		}
+		_ = json.Unmarshal(res.Body.Bytes(), &reply)
+		return reply.ID
+	}
+	route := "courses/" + c.ID + "/exam/mock"
+	id := send(route, 202)
+	if id == "" || id != send(route, 202) {
+		t.Fatal("duplicate producer")
+	}
+	send("jobs/"+id+"/pause", 200)
+	if list, _ := r.ListMockExams(ctx, c.ID); len(list) > 0 {
+		t.Fatal(list)
+	}
+	send("jobs/"+id+"/resume", 200)
+	api.processBatch(ctx, id)
+	api.processBatch(ctx, id)
+	j, e := r.GetJob(ctx, id)
+	list, _ := r.ListMockExams(ctx, c.ID)
+	if e != nil || j.State != "done" || len(list) != 1 || list[0].ID != j.ResultRef || j.ProgressCurrent != j.ProgressTotal {
+		t.Fatal(j, len(list), e)
+	}
+	if id != send(route, 202) {
+		t.Fatal("lost request identity")
+	}
+}
+
+func TestExpiredMockLeaseCannotPublish(t *testing.T) {
+	st, e := db.Open(":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer st.Close()
+	api := New(Dependencies{Store: st, Token: "tok"})
+	r, ctx := api.deps.Repo, t.Context()
+	c, _ := r.CreateCourse(ctx, "M", "Test", "")
+	j, e := r.ScheduleBatch(ctx, repo.JobSpec{Type: repo.MockJob, Target: c.ID, Parameters: "{}", Total: 100}, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	stale, e := r.ClaimJob(ctx, j.ID, time.Millisecond)
+	if e != nil {
+		t.Fatal(e)
+	}
+	time.Sleep(4 * time.Millisecond)
+	api.processBatch(ctx, j.ID)
+	if _, e := r.CreateMockExam(repo.WithBatch(ctx, stale, nil), repo.MockExam{CourseID: c.ID, QuestionsJSON: "[]", RubricJSON: "[]"}); e == nil {
+		t.Fatal("stale persisted")
+	}
+	if list, _ := r.ListMockExams(ctx, c.ID); len(list) != 1 {
+		t.Fatal(list)
+	}
 }

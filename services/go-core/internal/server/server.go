@@ -59,26 +59,28 @@ type Dependencies struct {
 }
 
 type Server struct {
-	quota                *llm.Quota
-	models               *models.Manager
-	localMu              sync.Mutex
-	lastProbe            time.Time
-	deps                 Dependencies
-	mux                  *http.ServeMux
-	storageFilesMu       sync.Mutex
-	documentUploadMu     sync.Mutex
-	documentAvailable    chan struct{}
-	snapshotAvailable    chan struct{}
-	documentClaims       sync.Map
-	audioSessionMu       sync.Mutex
-	audioClaimsMu        sync.Mutex
-	audioClaims          map[string]bool
-	audioAvailable       chan struct{}
-	audioRecover         chan struct{}
-	translationAvailable chan struct{}
-	liveASR              liveASRRegistry
-	liveBreaker          llm.Breaker
-	ocrBreaker           llm.Breaker
+	batchCancels                  sync.Map
+	mockAvailable, indexAvailable chan struct{}
+	quota                         *llm.Quota
+	models                        *models.Manager
+	localMu                       sync.Mutex
+	lastProbe                     time.Time
+	deps                          Dependencies
+	mux                           *http.ServeMux
+	storageFilesMu                sync.Mutex
+	documentUploadMu              sync.Mutex
+	documentAvailable             chan struct{}
+	snapshotAvailable             chan struct{}
+	documentClaims                sync.Map
+	audioSessionMu                sync.Mutex
+	audioClaimsMu                 sync.Mutex
+	audioClaims                   map[string]bool
+	audioAvailable                chan struct{}
+	audioRecover                  chan struct{}
+	translationAvailable          chan struct{}
+	liveASR                       liveASRRegistry
+	liveBreaker                   llm.Breaker
+	ocrBreaker                    llm.Breaker
 }
 
 func New(deps Dependencies) *Server {
@@ -206,7 +208,7 @@ func New(deps Dependencies) *Server {
 		deps.RAG.Embedder().SetQuota(quota)
 	}
 	deps.ASR.SetQuota(quota)
-	s := &Server{quota: quota,
+	s := &Server{quota: quota, mockAvailable: make(chan struct{}, 1), indexAvailable: make(chan struct{}, 1),
 		deps: deps, mux: http.NewServeMux(),
 		audioClaims:    make(map[string]bool),
 		audioAvailable: make(chan struct{}, 1), audioRecover: make(chan struct{}, 1), translationAvailable: make(chan struct{}, 1),

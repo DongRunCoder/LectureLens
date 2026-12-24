@@ -207,6 +207,9 @@ func (r *Repository) DeleteCourse(ctx context.Context, id string) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE job_type='snapshot_ocr' AND target_id IN(SELECT s.id FROM snapshots s JOIN lectures l ON l.id=s.lecture_id WHERE l.course_id=?)`, id); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE target_id=? AND job_type IN ('mock_exam','rag_index')`, id); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM courses WHERE id = ?`, id)
 		if err != nil {
 			return err

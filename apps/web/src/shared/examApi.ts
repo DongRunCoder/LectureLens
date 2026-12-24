@@ -1,3 +1,4 @@
+import type { AsyncJobAccepted } from './api';
 import type { CoreEndpoint } from './desktop';
 import type { DocumentItem } from './reviewApi';
 
@@ -157,6 +158,12 @@ export const generateMockExam = (
   courseId: string,
   body: { title?: string; mode: 'weakness_sprint' | 'full_mock'; question_count: number; format?: MockFormatOptions },
 ) => examReq<MockExamView>(ep, `/api/v1/courses/${courseId}/exam/mock`, { method: 'POST', body: JSON.stringify(body) });
+
+export const queueMockExam = (
+  ep: CoreEndpoint, courseId: string,
+  body: Parameters<typeof generateMockExam>[2] & { request_id?: string },
+) => examReq<AsyncJobAccepted>(ep, '/api/v1/courses/' + encodeURIComponent(courseId) + '/exam/mock',
+  { method: 'POST', body: JSON.stringify(body), headers: { Prefer: 'respond-async' } });
 
 export const submitMockAttempt = (
   ep: CoreEndpoint,
