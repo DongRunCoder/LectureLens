@@ -9,6 +9,8 @@ contextBridge.exposeInMainWorld('lectureLens', {
     return () => ipcRenderer.removeListener('core:connection', listener);
   },
   toggleOverlay: () => ipcRenderer.invoke('overlay:toggle'),
+  getSecretStoreStatus: () => ipcRenderer.invoke('secrets:status'),
+  recoverSecretStore: (confirmed: boolean) => ipcRenderer.invoke('secrets:recover', confirmed),
   saveSecrets: (payload: Record<string, string | boolean | number | undefined>) => ipcRenderer.invoke('secrets:save', payload),
   createDataBackup: () => ipcRenderer.invoke('data:backup'),
   restoreDataBackup: () => ipcRenderer.invoke('data:restore'),

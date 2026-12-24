@@ -65,12 +65,35 @@ function applyOptions(dst: SecretPayload, src: SecretPayload) {
   if (typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 1048576) dst.local_llm_num_ctx = n || 8192;
 }
 
+class CorruptStore extends Error {}
+
 export class SecretStore {
   private readonly filePath: string;
   private memoryCache: SecretPayload = {};
 
   constructor(userDataDir: string) {
     this.filePath = join(userDataDir, 'secrets.enc');
+  }
+
+  status() {
+    const encryptedWithOS = safeStorage.isEncryptionAvailable();
+    if (!existsSync(this.filePath)) {
+      return { state: Object.keys(this.memoryCache).length ? 'memory' : 'empty', encryptedWithOS };
+    }
+    if (!encryptedWithOS) return { state: 'locked', encryptedWithOS };
+    try {
+      this.read();
+      return { state: 'ready', encryptedWithOS };
+    } catch (err) {
+      return { state: err instanceof CorruptStore ? 'corrupt' : 'unavailable', encryptedWithOS };
+    }
+  }
+
+  recover(confirmed: boolean) {
+    if (confirmed !== true || this.status().state !== 'corrupt') throw new Error('请先确认恢复损坏的密钥文件。');
+    const backup = 'secrets.enc.' + randomUUID() + '.corrupt';
+    const saved = this.persist({}, {}, {}, backup);
+    return { ...saved, backup };
   }
 
   load(): SecretPayload {
@@ -85,7 +108,14 @@ export class SecretStore {
   private read(): SecretPayload {
     if (!existsSync(this.filePath)) return { ...this.memoryCache };
     if (!safeStorage.isEncryptionAvailable()) throw new Error('系统加密存储暂不可用。');
-    const stored = JSON.parse(safeStorage.decryptString(readFileSync(this.filePath))) as SecretPayload;
+    const encrypted = readFileSync(this.filePath);
+    let stored: SecretPayload;
+    try {
+      stored = JSON.parse(safeStorage.decryptString(encrypted));
+      if (!stored || typeof stored !== 'object' || Array.isArray(stored)) throw new Error();
+    } catch {
+      throw new CorruptStore('无法解密或解析密钥文件，已保留原件。');
+    }
     const clean: SecretPayload = {};
     for (const key of keyFields) {
       if (typeof stored[key] === 'string' && stored[key].trim()) clean[key] = stored[key].trim();
@@ -140,13 +170,23 @@ export class SecretStore {
       delete merged.custom_llm_api_key;
     }
 
+    return this.persist(merged, current, patch);
+  }
+
+  private persist(merged: SecretPayload, current: SecretPayload, patch: SecretPayload, backup?: string) {
     const encryptedWithOS = safeStorage.isEncryptionAvailable();
+    if (!encryptedWithOS && (backup || existsSync(this.filePath))) throw new Error('系统加密存储暂不可用。');
     if (encryptedWithOS) {
       mkdirSync(dirname(this.filePath), { recursive: true });
       const temporary = `${this.filePath}.${randomUUID()}.tmp`;
       try {
         const cipher = safeStorage.encryptString(JSON.stringify(merged));
         writeFileSync(temporary, cipher, { flag: 'wx', mode: 0o600, flush: true });
+        if (backup) {
+          if (this.status().state !== 'corrupt') throw new Error('密钥文件状态已改变，请刷新后重试。');
+          writeFileSync(join(dirname(this.filePath), backup), readFileSync(this.filePath),
+            { flag: 'wx', mode: 0o600, flush: true });
+        }
         renameSync(temporary, this.filePath);
       } finally {
         if (existsSync(temporary)) unlinkSync(temporary);
@@ -155,8 +195,9 @@ export class SecretStore {
     this.memoryCache = merged;
     // Send explicit empty fields so a running Core can discard previously loaded values.
     const syncPayload = Object.fromEntries(fields
-      .filter(key => !optionalFields.has(key) || key in current || key in patch || key in merged)
+      .filter(key => backup || !optionalFields.has(key) || key in current || key in patch || key in merged)
       .map(key => [key, merged[key] ?? ''])) as SecretPayload;
+    if (backup) Object.assign(syncPayload, { local_llm_enabled: false, local_llm_num_ctx: 8192, rerank_enabled: false });
     applyOptions(syncPayload, merged);
     return { encryptedWithOS, syncPayload };
   }

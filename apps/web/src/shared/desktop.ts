@@ -81,6 +81,10 @@ export interface DesktopBridge {
   getCoreEndpoint(): Promise<CoreEndpoint>;
   onCoreConnection?(handler: (endpoint: CoreEndpoint | null) => void): () => void;
   toggleOverlay(): Promise<{ visible: boolean }>;
+  getSecretStoreStatus?(): Promise<{
+    state: 'empty' | 'memory' | 'ready' | 'locked' | 'corrupt' | 'unavailable'; encryptedWithOS: boolean;
+  }>;
+  recoverSecretStore?(confirmed: boolean): Promise<{ saved: boolean; synced: boolean; backup: string }>;
   saveSecrets(payload: SecretPayload): Promise<{ saved: boolean; encryptedWithOS: boolean; synced?: boolean }>;
   createDataBackup?(): Promise<DataBackupReport | null>;
   restoreDataBackup?(): Promise<DataBackupReport | null>;

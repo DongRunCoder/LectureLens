@@ -243,11 +243,19 @@ export async function startWorkspaceIpc(
     const ep = await core.waitForEndpoint();
     return { baseUrl: ep.baseUrl, token: ep.token };
   });
-  ipcMain.handle('secrets:save', (event, payload: SecretPayload) => {
+  function requireMain(event: Electron.IpcMainInvokeEvent) {
     if (event.sender !== mainWindow()?.webContents) throw new Error('请从主窗口管理密钥。');
+  }
+  ipcMain.handle('secrets:status', event => {
+    requireMain(event);
+    return secretStore!.status();
+  });
+  function writeSecrets(event: Electron.IpcMainInvokeEvent, operation: () =>
+    { syncPayload: SecretPayload; encryptedWithOS: boolean; backup?: string }) {
+    requireMain(event);
     const write = secretWrites.then(async () => {
       if (dataMaintenance) throw new Error('请等待数据维护完成再保存设置。');
-      const saved = secretStore!.save(payload);
+      const saved = operation();
       const snapshot = await withSystemProxy(saved.syncPayload);
       let synced = false;
       try {
@@ -261,11 +269,15 @@ export async function startWorkspaceIpc(
           // Each Core startup reloads the current encrypted or in-memory snapshot.
         }
       }
-      return { saved: true, encryptedWithOS: saved.encryptedWithOS, synced };
+      return { saved: true, encryptedWithOS: saved.encryptedWithOS, synced, backup: saved.backup };
     });
     secretWrites = write.then(() => undefined, () => undefined);
     return write;
-  });
+  }
+  ipcMain.handle('secrets:save', (event, payload: SecretPayload) =>
+    writeSecrets(event, () => secretStore!.save(payload)));
+  ipcMain.handle('secrets:recover', (event, confirmed: boolean) =>
+    writeSecrets(event, () => secretStore!.recover(confirmed)));
   ipcMain.handle('shell:open-external', async (_event, rawUrl: string) => {
     const allowed = ['https://bailian.console.aliyun.com/', 'https://platform.deepseek.com/', 'https://cloud.siliconflow.cn/'];
     if (typeof rawUrl !== 'string' || !allowed.some(prefix => rawUrl.startsWith(prefix))) {

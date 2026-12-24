@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import Module, { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -83,4 +83,48 @@ test('saves independent Bailian ASR credentials and cancels them without clearin
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('protected files survive unavailable storage, failed recovery and restart', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lecture-lens-recovery-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'secrets.enc');
+  const s = new SecretStore(dir);
+  assert.equal(s.status().state, 'empty');
+  s.save({ vision: 'private-fixture' });
+  const original = readFileSync(path);
+  const lock = t.mock.method(safeStorage, 'isEncryptionAvailable', () => false);
+  assert.equal(s.status().state, 'locked');
+  assert.throws(() => s.save({ vision: 'changed' }));
+  assert.throws(() => s.recover(true));
+  assert.deepEqual(readFileSync(path), original);
+  lock.mock.restore();
+  assert.equal(new SecretStore(dir).load().vision, 'private-fixture');
+  writeFileSync(path, 'damaged');
+  assert.equal(s.status().state, 'corrupt');
+  assert.deepEqual(s.load(), {});
+  assert.throws(() => s.recover(false));
+  assert.throws(() => s.save({ vision: 'changed' }));
+  assert.deepEqual(readdirSync(dir), ['secrets.enc']);
+  const failure = t.mock.method(safeStorage, 'encryptString', () => { throw new Error('locked'); });
+  assert.throws(() => s.recover(true));
+  assert.equal(readFileSync(path, 'utf8'), 'damaged');
+  failure.mock.restore();
+  const recovered = s.recover(true);
+  assert.equal(recovered.syncPayload.vision, '');
+  assert.equal(readFileSync(join(dir, recovered.backup), 'utf8'), 'damaged');
+  assert.equal(new SecretStore(dir).status().state, 'ready');
+  assert.deepEqual(new SecretStore(dir).load(), {});
+  assert.throws(() => s.recover(true));
+});
+
+test('a session without OS storage never writes plaintext', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lecture-lens-memory-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.mock.method(safeStorage, 'isEncryptionAvailable', () => false);
+  const store = new SecretStore(dir);
+  assert.equal(store.save({ deepseek: 'memory-only' }).encryptedWithOS, false);
+  assert.equal(store.status().state, 'memory');
+  assert.equal(store.load().deepseek, 'memory-only');
+  assert.deepEqual(readdirSync(dir), []);
 });
