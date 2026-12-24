@@ -57,6 +57,15 @@ func (b *Breaker) RequestProbe(k Route) {
 	}
 }
 
+// CoolingDown skips idle queue polls without claiming a half-open probe.
+// Unlike display health, it accounts for credentials that have just changed.
+func (b *Breaker) CoolingDown(route Route, key string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	state := b.states[route]
+	return state != nil && state.credential == hashKey(key) && (state.probing || b.clock().Before(state.until))
+}
+
 // Begin returns nil for an open circuit. A completion from an older credential
 // or a concurrent request started before the circuit opened cannot close it.
 func (b *Breaker) Begin(k Route, credential string) func(int) {
@@ -88,6 +97,10 @@ func (b *Breaker) Begin(k Route, credential string) func(int) {
 		} // canceled or revoked
 		cooldown := time.Minute
 		switch {
+		case k.Capability == "embedding" && (status == 400 || status == 404 || status == 413 || status == 422):
+			s.reason = "invalid_embedding_request"
+			s.failures = max(1, s.failures)
+			cooldown = 5 * time.Minute
 		case k.Capability == "ocr" && (status == 400 || status == 404):
 			s.reason = "unsupported_ocr_route"
 			s.failures = max(1, s.failures)

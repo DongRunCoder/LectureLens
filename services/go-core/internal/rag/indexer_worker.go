@@ -38,8 +38,16 @@ func (e *Engine) indexPending(ctx context.Context, guard embeddingGuard) error {
 		return nil
 	}
 	spaces := []string{}
+	available := false
 	for _, t := range targets {
 		spaces = append(spaces, t.spaceKey())
+		if !e.embedder.breaker.CoolingDown(embeddingRoute(t.BaseURL, t.Model), t.APIKey) {
+			available = true
+		}
+	}
+	// Leave the source revision queued, without opening a new run every tick.
+	if !available {
+		return nil
 	}
 	chain := contentHash(strings.Join(spaces, "/"))
 	rows, err := e.store.DB().QueryContext(ctx, `SELECT c.id FROM courses c WHERE `+idleCourse+`

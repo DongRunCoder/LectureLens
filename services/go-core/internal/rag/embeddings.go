@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -95,6 +96,9 @@ func precomputedSpace(model string) string {
 
 func detectEmbedProvider(baseURL string) (string, string) {
 	low := strings.ToLower(baseURL)
+	if u, err := url.Parse(low); err == nil && u.Hostname() != "" {
+		low = u.Hostname()
+	}
 	switch {
 	case strings.Contains(low, "siliconflow"):
 		return "siliconflow", "硅基流动"
@@ -114,12 +118,46 @@ func maxEmbeddingRunesForModel(model string) int {
 	return 1200
 }
 
-func (c *EmbeddingClient) EmbedTexts(ctx context.Context, apiKey, baseURL, model, courseID string, inputs []string) (EmbedResult, error) {
-	if strings.TrimSpace(apiKey) == "" {
-		return EmbedResult{}, fmt.Errorf("missing embedding api key")
+func embeddingBatchLimit(provider, baseURL string) int {
+	detected, _ := detectEmbedProvider(embeddingEndpoint(baseURL))
+	switch {
+	case detected == "qwen" || provider == "qwen" || provider == "bailian" || provider == "dashscope":
+		return 10
+	case detected == "siliconflow" || provider == "siliconflow":
+		return 32
+	default:
+		return 12
 	}
+}
+
+// Direct callers such as cross-course clustering do not have checkpoints.
+// Publish vectors only after every subrequest has returned the same space.
+func (c *EmbeddingClient) EmbedTexts(ctx context.Context, apiKey, baseURL, model, courseID string, inputs []string) (EmbedResult, error) {
 	if len(inputs) == 0 {
 		return EmbedResult{Model: model}, nil
+	}
+	var out EmbedResult
+	for batch := range slices.Chunk(inputs, embeddingBatchLimit("", baseURL)) {
+		if err := ctx.Err(); err != nil {
+			return EmbedResult{PromptTokens: out.PromptTokens}, err
+		}
+		part, err := c.embedBatch(ctx, apiKey, baseURL, model, courseID, batch)
+		out.PromptTokens += part.PromptTokens
+		if err != nil {
+			return EmbedResult{PromptTokens: out.PromptTokens, Model: part.Model}, err
+		}
+		if len(out.Vectors) != 0 && (out.Model != part.Model || len(out.Vectors[0]) != len(part.Vectors[0])) {
+			return EmbedResult{PromptTokens: out.PromptTokens}, errEmbeddingDimensionChange
+		}
+		out.Model = part.Model
+		out.Vectors = append(out.Vectors, part.Vectors...)
+	}
+	return out, nil
+}
+
+func (c *EmbeddingClient) embedBatch(ctx context.Context, apiKey, baseURL, model, courseID string, inputs []string) (EmbedResult, error) {
+	if strings.TrimSpace(apiKey) == "" {
+		return EmbedResult{}, fmt.Errorf("missing embedding api key")
 	}
 	endpoint := embeddingEndpoint(baseURL)
 	if strings.TrimSpace(model) == "" {
@@ -642,7 +680,9 @@ type sourceEmbeddings struct {
 }
 
 func (e *Engine) embedCandidates(ctx context.Context, run embeddingRun, pending []indexCandidate, target EmbeddingRouteTarget, dimensions, limit int, guard embeddingGuard) ([]sourceEmbeddings, int64, int, error) {
-	const batchSize = 12
+	// Preserve compatible checkpoint boundaries. loadEmbeddingBatch checks
+	// both the input digest and item count when the former size was 12.
+	batchSize := min(12, embeddingBatchLimit(target.Provider, target.BaseURL))
 	groups := make([]sourceEmbeddings, len(pending))
 	texts := make([]string, 0, len(pending))
 	for i, source := range pending {

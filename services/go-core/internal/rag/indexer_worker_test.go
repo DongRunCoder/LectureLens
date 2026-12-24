@@ -2,6 +2,7 @@ package rag
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"testing"
 )
@@ -51,5 +52,32 @@ func TestAutoIndexRespectsRecordingAndWatermarks(t *testing.T) {
 	run(3)
 	if countEmbeddings(t, e, cid) != 3 {
 		t.Fatal("cached documents lost")
+	}
+}
+
+func TestIndexerUsesTenItemCheckpointsAndResumesAfterKeyRotation(t *testing.T) {
+	e, r, id := embeddingTestCourse(t)
+	addEmbeddingPages(t, r, id, "queued", 21)
+	sizes := make(chan int, 10)
+	srv := embeddingTestServer(t, func(x []string) [][]float32 { sizes <- len(x); return repeatEmbedding(len(x), []float32{1, 0}) })
+	key := "first"
+	e.SetEmbeddingChainResolver(func() []EmbeddingRouteTarget {
+		return []EmbeddingRouteTarget{{Provider: "qwen", APIKey: key, BaseURL: srv.URL, Model: "fixture"}}
+	})
+	e.embedder.breaker.Begin(embeddingRoute(srv.URL, "fixture"), key)(400)
+	if err := e.indexPending(t.Context(), nil); err != nil || len(sizes) > 0 {
+		t.Fatal("ignored cooldown", err)
+	}
+	key = "replacement"
+	if err := e.indexPending(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	close(sizes)
+	var got []int
+	for size := range sizes {
+		got = append(got, size)
+	}
+	if !slices.Equal(got, []int{10, 10, 1}) || countEmbeddings(t, e, id) != 21 {
+		t.Fatal(got)
 	}
 }
