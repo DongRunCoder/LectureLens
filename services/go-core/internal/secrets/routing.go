@@ -302,3 +302,13 @@ func (v *Vault) GuardChat(rev uint64, commit func() error) error {
 	}
 	return commit()
 }
+
+// SetDeepSeekBaseURL binds the Core's existing deployment endpoint before
+// resolving credentials, so health and transport see the same model names.
+func (v *Vault) SetDeepSeekBaseURL(base string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	previous := v.credentialStateLocked()
+	v.deepSeekBaseURL = strings.TrimRight(base, "/")
+	v.trackCredentialChangesLocked(previous)
+}

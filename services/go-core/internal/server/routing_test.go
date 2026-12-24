@@ -93,3 +93,45 @@ func TestLocalFallbackUsesNativeContext(t *testing.T) {
 		t.Fatalf("%+v %v", out, err)
 	}
 }
+
+func TestRoutingStatusSeparatesDefaultsAndExplicitModels(t *testing.T) {
+	h, v := newTestHandler(t)
+	syncTestSecrets(t, h, `{"deepseek":"fixture-secret-private","deepseek_chat_model":"deepseek-chat","custom_llm_api_key":"other-fixture","custom_llm_base_url":"https://model.example/v1","custom_llm_model":"custom-1","deepseek_ocr_model":"legacy","system_proxies":{"private.fixture":"http://private.example:8000"},"local_llm_enabled":false}`)
+	for _, override := range []bool{true, false} {
+		if !override {
+			syncTestSecrets(t, h, `{"deepseek_chat_model":""}`)
+		}
+		req := httptest.NewRequest("GET", "/api/v1/system/status", nil)
+		req.Header.Set("Authorization", "Bearer test-secret-session-token-123456")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		var status struct {
+			Settings  map[string]any                                         `json:"routing_settings"`
+			Models    []struct{ Provider, Capability, Model, Source string } `json:"effective_models"`
+			Providers map[string]any
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.Providers["custom_llm"] != true || status.Settings["deepseek_ocr_model"] != "legacy" || status.Settings["local_llm_enabled"] != false || status.Settings["rerank_enabled"] != true {
+			t.Fatal("missing settings")
+		}
+		for _, secret := range []string{"fixture-secret-private", "other-fixture", "private.example", "private.fixture", "Authorization"} {
+			if strings.Contains(w.Body.String(), secret) {
+				t.Fatal("secret in status")
+			}
+		}
+		found := false
+		for _, route := range status.Models {
+			if route.Provider == "deepseek" && route.Capability == "chat" {
+				found = true
+				if route.Model != v.ResolveChatChain("deepseek-chat")[0].Model || override != (route.Source == "override") {
+					t.Fatal(route)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("missing resolved model")
+		}
+	}
+}

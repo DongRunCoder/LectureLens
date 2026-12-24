@@ -42,3 +42,22 @@ func TestCustomRouteDoesNotForwardPreviousHostKey(t *testing.T) {
 		t.Fatal("stale custom key transferred to a new destination")
 	}
 }
+
+func TestRoutingDefaultModelSelection(t *testing.T) {
+	v := NewVault()
+	v.Set(ProviderDeepSeek, "fixture")
+	for role, want := range map[string]string{"deepseek-chat": "deepseek-flash", "deepseek-reasoner": "deepseek-v4-pro"} {
+		if v.ResolveChatChain(role)[0].Model != want {
+			t.Fatal(role)
+		}
+	}
+	chat, reasoner, clear := "deepseek-chat", "deepseek-reasoner", ""
+	v.Apply(Patch{DeepSeekChatModel: &chat, DeepSeekReasonerModel: &reasoner})
+	if v.ResolveChatChain(chat)[0].Model != chat || v.ResolveChatChain(reasoner)[0].Model != reasoner {
+		t.Fatal("renamed explicit model")
+	}
+	v.Apply(Patch{DeepSeekChatModel: &clear})
+	if v.ResolveChatChain(chat)[0].Model != "deepseek-flash" || v.ResolveChatChain(reasoner)[0].Model != reasoner {
+		t.Fatal("patch lost explicit value")
+	}
+}

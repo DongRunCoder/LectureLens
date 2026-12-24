@@ -41,6 +41,8 @@ const (
 )
 
 const (
+	DefaultDeepSeekChatModel         = "deepseek-flash"
+	DefaultDeepSeekReasonerModel     = "deepseek-v4-pro"
 	DefaultDeepSeekBaseURL           = "https://api.deepseek.com"
 	DefaultSiliconFlowBaseURL        = "https://api.siliconflow.cn/v1"
 	DefaultSiliconFlowChatModel      = "deepseek-ai/DeepSeek-V4.1-Flash"
@@ -65,6 +67,7 @@ type RouteTarget struct {
 }
 
 type Status struct {
+	CustomLLM               bool     `json:"custom_llm"`
 	BailianASRReusingVision bool     `json:"bailian_asr_reusing_vision"`
 	DeepSeek                bool     `json:"deepseek"`
 	SiliconFlow             bool     `json:"siliconflow"`
@@ -88,6 +91,7 @@ type Status struct {
 // Vault keeps API keys strictly in memory for the current Go Core session.
 // Keys are never persisted to SQLite, logs, or echoed back over HTTP.
 type Vault struct {
+	deepSeekBaseURL                       string
 	sfReuseDisabled, bailianReuseDisabled bool
 	rankDone                              chan struct{}
 	systemProxies                         map[string]string
@@ -146,7 +150,7 @@ type Patch struct {
 }
 
 func NewVault() *Vault {
-	return &Vault{rankDone: make(chan struct{}), settings: Settings{RerankEnabled: true, LocalLLMEnabled: true, LocalLLMNumCtx: 8192, ProxyMode: "follow_system"}, asrDone: make(chan struct{}),
+	return &Vault{deepSeekBaseURL: DefaultDeepSeekBaseURL, rankDone: make(chan struct{}), settings: Settings{RerankEnabled: true, LocalLLMEnabled: true, LocalLLMNumCtx: 8192, ProxyMode: "follow_system"}, asrDone: make(chan struct{}),
 		keys:             make(map[Provider]string),
 		bailianASRDone:   make(chan struct{}),
 		bailianASRRegion: DefaultBailianASRRegion,
@@ -371,6 +375,16 @@ func (v *Vault) chatChainLocked(requestedModel string) []RouteTarget {
 	isReasoner := strings.Contains(lower, "reasoner") || strings.Contains(lower, "r1")
 
 	cfg := v.settings
+	// Logical roles select defaults only for the official service. An
+	// explicitly saved model (even one equal to a role name) wins below.
+	if v.deepSeekBaseURL == DefaultDeepSeekBaseURL {
+		switch reqModel {
+		case "deepseek-chat":
+			reqModel = DefaultDeepSeekChatModel
+		case "deepseek-reasoner":
+			reqModel = DefaultDeepSeekReasonerModel
+		}
+	}
 	if isReasoner {
 		reqModel = cmp.Or(cfg.DeepSeekReasonerModel, reqModel)
 	} else {
@@ -381,7 +395,7 @@ func (v *Vault) chatChainLocked(requestedModel string) []RouteTarget {
 		chain = append(chain, RouteTarget{
 			Provider: "deepseek",
 			Label:    "DeepSeek 官方",
-			BaseURL:  DefaultDeepSeekBaseURL,
+			BaseURL:  v.deepSeekBaseURL,
 			APIKey:   k,
 			Model:    reqModel,
 		})
@@ -759,6 +773,7 @@ func (v *Vault) statusLocked() Status {
 
 	bailian := v.bailianASRCredentialsLocked()
 	return Status{
+		CustomLLM:               v.keys[ProviderCustom] != "",
 		BailianASRReusingVision: bailian.ReusingVision,
 		DeepSeek:                hasDS,
 		SiliconFlow:             hasSF,

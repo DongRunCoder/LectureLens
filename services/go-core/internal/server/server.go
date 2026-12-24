@@ -103,18 +103,14 @@ func New(deps Dependencies) *Server {
 		transport := deps.Vault.Transport()
 		deps.DeepSeek.SetTransport(transport)
 		deps.ASR.SetTransport(transport)
-		baseDS := deps.DeepSeek.BaseURL()
 		vault := deps.Vault
+		vault.SetDeepSeekBaseURL(deps.DeepSeek.BaseURL())
 		deps.DeepSeek.SetChainResolver(func(reqModel string) []llm.ChatRouteTarget {
 			raw := vault.ResolveChatChain(reqModel)
 			out := make([]llm.ChatRouteTarget, 0, len(raw))
 			for _, t := range raw {
-				u := t.BaseURL
-				if t.Provider == "deepseek" && baseDS != "" {
-					u = baseDS
-				}
 				out = append(out, llm.ChatRouteTarget{
-					Provider: t.Provider, Label: t.Label, BaseURL: u, APIKey: t.APIKey, Model: t.Model, Thinking: t.Thinking, NumCtx: t.NumCtx,
+					Provider: t.Provider, Label: t.Label, BaseURL: t.BaseURL, APIKey: t.APIKey, Model: t.Model, Thinking: t.Thinking, NumCtx: t.NumCtx,
 				})
 			}
 			return out
@@ -313,6 +309,8 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	s.refreshLocal(ctx, false)
 	courses, err := s.deps.Repo.ListCourses(ctx)
 	providers := s.deps.Vault.Status()
+	health := s.routeHealth()
+	cfg := s.deps.Vault.Settings()
 	var workerStatus worker.Status
 	if s.deps.Worker != nil {
 		workerStatus = s.deps.Worker.Status()
@@ -320,16 +318,19 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		workerStatus = worker.Status{State: "disabled"}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":            Version,
-		"db":                 dbHealth,
-		"worker":             workerStatus,
-		"providers":          providers,
-		"features":           features,
-		"routes_health":      s.routeHealth(),
-		"local_llm":          s.deps.Vault.LocalInfo(),
-		"onboarding_needed":  err == nil && len(courses) == 0 && len(providers.ChatChain) == 0 && !providers.CloudASR && !providers.BailianASRConfigured,
-		"recovered_lectures": s.deps.RecoveredLectures,
-		"checked_at":         time.Now().UTC().Format(time.RFC3339),
+		"version":               Version,
+		"db":                    dbHealth,
+		"worker":                workerStatus,
+		"providers":             providers,
+		"features":              features,
+		"routes_health":         health,
+		"routing_settings":      cfg,
+		"effective_models":      effectiveModels(cfg, health),
+		"deepseek_ocr_disabled": cfg.DeepSeekOCRModel != "",
+		"local_llm":             s.deps.Vault.LocalInfo(),
+		"onboarding_needed":     err == nil && len(courses) == 0 && len(providers.ChatChain) == 0 && !providers.CloudASR && !providers.BailianASRConfigured,
+		"recovered_lectures":    s.deps.RecoveredLectures,
+		"checked_at":            time.Now().UTC().Format(time.RFC3339),
 	})
 }
 

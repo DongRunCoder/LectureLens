@@ -22,7 +22,7 @@ import (
 	"github.com/dongruncoder/lecture-lens/go-core/internal/trace"
 )
 
-const DefaultDeepSeekBaseURL = "https://api.deepseek.com"
+const DefaultDeepSeekBaseURL = secrets.DefaultDeepSeekBaseURL
 
 type ProviderError struct {
 	Code    string
@@ -412,15 +412,7 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 		"stream":   false,
 	}
 	if target.Provider == "deepseek" && target.BaseURL == DefaultDeepSeekBaseURL {
-		// Preserve legacy route names for v19 callers and translate only on the official wire.
-		switch model {
-		case "deepseek-chat":
-			model = "deepseek-flash"
-		case "deepseek-reasoner":
-			model = "deepseek-v4-pro"
-		}
-		payload["model"] = model
-		if model == "deepseek-flash" || model == "deepseek-v4-pro" {
+		if model == secrets.DefaultDeepSeekChatModel || model == secrets.DefaultDeepSeekReasonerModel {
 			isReasoner = requestedModel == "deepseek-reasoner"
 			mode := "disabled"
 			if isReasoner {

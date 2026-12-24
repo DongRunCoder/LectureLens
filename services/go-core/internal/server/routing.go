@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"os"
 	"slices"
 	"time"
 
@@ -79,4 +80,55 @@ func (s *Server) refreshLocal(ctx context.Context, force bool) {
 		s.deps.Vault.SetLocal(cfg, info)
 		s.lastProbe = time.Now()
 	}
+}
+
+type effectiveModel struct {
+	Provider   string `json:"provider"`
+	Capability string `json:"capability"`
+	Model      string `json:"model"`
+	Source     string `json:"source"`
+}
+
+func effectiveModels(cfg secrets.Settings, health []llm.RouteHealth) []effectiveModel {
+	models := make([]effectiveModel, 0, len(health))
+	for _, route := range health {
+		if route.Model == "" {
+			continue
+		}
+		source := "default"
+		var configured, envName string
+		switch route.Provider {
+		case "deepseek":
+			configured = cfg.DeepSeekChatModel
+			if route.Capability == "reasoning" {
+				configured = cfg.DeepSeekReasonerModel
+			}
+		case "siliconflow":
+			configured = cfg.SiliconFlowChatModel
+			if route.Capability == "ocr" {
+				configured, envName = cfg.SiliconFlowOCRModel, "LECTURE_LENS_SILICONFLOW_OCR_MODEL"
+			}
+		case "qwen":
+			configured = cfg.DashScopeChatModel
+			if route.Capability == "ocr" {
+				configured, envName = cfg.DashScopeOCRModel, "LECTURE_LENS_VISION_MODEL"
+			}
+		case "custom":
+			configured = cfg.CustomLLMModel
+		case "ollama", "lmstudio":
+			configured = cfg.LocalLLMModel
+			source = "detected"
+		}
+		if route.Capability == "embedding" || route.Capability == "rerank" {
+			source = "resolved"
+			configured = ""
+		}
+		if configured == route.Model {
+			source = "override"
+		} else if envName != "" && os.Getenv(envName) == route.Model {
+			source = "environment"
+		}
+		models = append(models, effectiveModel{route.Provider, route.Capability, route.Model, source})
+	}
+	return models
 }

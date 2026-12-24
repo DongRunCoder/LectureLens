@@ -32,12 +32,38 @@ export interface SystemFeatures {
   model_manager?: boolean;
 }
 
+export interface RoutingSettings {
+  deepseek_chat_model: string;
+  deepseek_reasoner_model: string;
+  deepseek_ocr_model: string;
+  siliconflow_chat_model: string;
+  siliconflow_ocr_model: string;
+  dashscope_chat_model: string;
+  dashscope_ocr_model: string;
+  custom_llm_base_url: string;
+  custom_llm_model: string;
+  local_llm_base_url: string;
+  local_llm_model: string;
+  proxy_mode: string;
+  proxy_url: string;
+  local_llm_enabled: boolean;
+  local_llm_num_ctx: number;
+  rerank_enabled: boolean;
+}
+
 export interface SystemStatus {
+  routing_settings?: RoutingSettings;
+  effective_models?: Array<{
+    provider: string; capability: string; model: string;
+    source: 'override' | 'environment' | 'default' | 'detected' | 'resolved';
+  }>;
+  deepseek_ocr_disabled?: boolean;
   version: string;
   db: { ok: boolean; journal_mode: string; fts5_enabled: boolean; schema_version: number };
   worker: { state: string; port?: number; pid?: number; capabilities?: Record<string, boolean>; last_error?: string };
   providers: {
     deepseek: boolean;
+    custom_llm?: boolean;
     siliconflow?: boolean;
     vision: boolean;
     cloud_asr: boolean;

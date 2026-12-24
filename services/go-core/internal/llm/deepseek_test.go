@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -109,5 +111,25 @@ func TestDeepSeekChatCompletionLogsUsageAndCacheHit(t *testing.T) {
 	summary, err := r.GetUsageSummary(context.Background(), "course-ml")
 	if err != nil || summary.Today.Requests != 1 || summary.Today.CacheHitTokens != 1600 {
 		t.Fatalf("usage was not recorded cleanly: %+v err=%v", summary, err)
+	}
+}
+
+type wireCapture func(*http.Request) (*http.Response, error)
+
+func (f wireCapture) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestExplicitModelIsNeverRenamed(t *testing.T) {
+	for _, model := range []string{"deepseek-chat", "deepseek-reasoner", "custom-model"} {
+		c := NewDeepSeekClient("", nil)
+		c.httpClient.Transport = wireCapture(func(r *http.Request) (*http.Response, error) {
+			var body struct{ Model string }
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body.Model != model {
+				t.Errorf("requested %s got %s", model, body.Model)
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"ok"}}]}`))}, nil
+		})
+		if _, err := c.ChatComplete(t.Context(), "fixture", ChatRequest{Model: model}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
