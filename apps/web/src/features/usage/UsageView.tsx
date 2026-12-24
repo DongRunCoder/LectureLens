@@ -260,9 +260,19 @@ export function UsageView({
         unpriced_requests: qw?.unpriced_requests ?? 0,
       });
     }
-    // Include any additional providers seen in ledger
+    // Include any additional providers seen in ledger (align aliases with Core's usageServices map)
+    const providerAlias: Record<string, string> = {
+      dashscope: 'qwen',
+      bailian: 'bailian_asr',
+      deepgram: 'cloud_asr',
+      ollama: 'local_llm',
+      lmstudio: 'local_llm',
+      local_vad: 'local_asr',
+      local_whisper: 'local_asr',
+    };
     for (const row of summary?.by_provider ?? []) {
-      const normalized = row.key === 'dashscope' && map.has('qwen') ? 'qwen' : row.key;
+      const mapped = providerAlias[row.key];
+      const normalized = mapped && map.has(mapped) ? mapped : row.key;
       if (!map.has(normalized)) {
         map.set(normalized, {
           key: normalized,
