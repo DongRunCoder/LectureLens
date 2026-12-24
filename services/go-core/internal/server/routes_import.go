@@ -125,6 +125,10 @@ func (s *Server) handleImportTranscript(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async") {
+		s.handleImportMedia(w, r)
+		return
+	}
 	lec, err := s.deps.Repo.GetLecture(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeRepoError(w, err)
@@ -135,7 +139,7 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_multipart", "音频导入表单无效或超出 100MB 限制。")
 		return
 	}
-	file, _, err := r.FormFile("audio")
+	file, info, err := r.FormFile("audio")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "missing_audio", "请选择音频文件。")
 		return
@@ -163,8 +167,53 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if durationMS > 30000 && s.documentWorker() != nil {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			writeRepoError(w, err)
+			return
+		}
+		src, err := stageMedia(s.mediaDir(lec.ID), file, info.Filename)
+		if err != nil {
+			writeAudioStorageError(w, err)
+			return
+		}
+		request := r.FormValue("request_id")
+		if request == "" {
+			request = src.hash
+		}
+		j, err := s.scheduleMedia(r.Context(), lec, src, request, repo.MediaOptions{Translate: r.FormValue("translate") != "false", Local: r.FormValue("audio_local_only") == "true"})
+		if err != nil || j.InputRevision != src.id {
+			_ = os.Remove(src.path)
+		}
+		if err != nil {
+			writeRepoError(w, err)
+			return
+		}
+		s.processMedia(r.Context(), j.ID)
+		j, err = s.deps.Repo.GetJob(r.Context(), j.ID)
+		if err != nil {
+			writeRepoError(w, err)
+			return
+		}
+		if j.State != "done" {
+			status := 503
+			if j.ErrorCode == "invalid_media" {
+				status = 400
+			}
+			writeJSON(w, status, map[string]any{"job_id": j.ID, "error": map[string]string{"code": j.ErrorCode, "message": "原件已保留，请检查分片任务。"}})
+			return
+		}
+		original, err := s.deps.Repo.MediaOriginal(r.Context(), lec.ID, j.InputRevision)
+		if err != nil {
+			writeRepoError(w, err)
+			return
+		}
+		writeJSON(w, 201, map[string]any{"chunk": original, "asr_mode": "queued", "segments": []repo.TranscriptSegment{}, "job_id": j.ID})
+		return
+	}
 	chunk, err := s.persistAudioChunk(r.Context(), repo.AudioChunk{
-		LectureID: lec.ID, SeqIndex: -1, EndMS: durationMS,
+		AudioLocalOnly: r.FormValue("audio_local_only") == "true",
+		LectureID:      lec.ID, SeqIndex: -1, EndMS: durationMS,
 		TranslationPending: r.FormValue("translate") != "false",
 	}, ext, rawBytes)
 	if err != nil {
@@ -228,6 +277,9 @@ func (s *Server) handleStreamAudioChunk(w http.ResponseWriter, r *http.Request) 
 	lecID := r.PathValue("id")
 	chunkID := r.PathValue("chunkId")
 	chunk, err := s.deps.Repo.GetAudioChunk(r.Context(), lecID, chunkID)
+	if errors.Is(err, repo.ErrNotFound) {
+		chunk, err = s.deps.Repo.MediaOriginal(r.Context(), lecID, chunkID)
+	}
 	if err != nil {
 		writeRepoError(w, err)
 		return

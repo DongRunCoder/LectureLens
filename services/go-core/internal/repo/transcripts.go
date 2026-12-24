@@ -116,7 +116,7 @@ func (r *Repository) RecoverInterruptedLectures(ctx context.Context) (int64, err
 		// Startup runs under the exclusive workspace lock. Keep paused and
 		// cancelled work untouched and invalidate leases from the old Core.
 		for _, statement := range []string{
-			`UPDATE jobs SET state='queued',generation=generation+1,lease_until_ms=0,retry_at_ms=0 WHERE state='running' AND dedupe_key IS NOT NULL AND job_type IN ('snapshot_ocr','mock_exam','rag_index')`,
+			`UPDATE jobs SET state='queued',generation=generation+1,lease_until_ms=0,retry_at_ms=0 WHERE state='running' AND dedupe_key IS NOT NULL AND job_type IN ('snapshot_ocr','mock_exam','rag_index','subtitle_translation','media_split')`,
 			`UPDATE lecture_captures SET state=CASE WHEN state='paused' THEN 'paused_interrupted' ELSE 'interrupted' END WHERE state IN ('paused','active')`,
 			`UPDATE snapshots SET processing_status='queued' WHERE processing_status='running' AND job_id IN(SELECT id FROM jobs WHERE state='queued')`,
 			`UPDATE document_page_tasks SET state='queued',lease_token='',lease_until_ms=0 WHERE state='running'`,

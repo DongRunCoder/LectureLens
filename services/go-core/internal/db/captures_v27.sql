@@ -24,3 +24,7 @@ CREATE TABLE IF NOT EXISTS media_slices(
  chunk_id TEXT NOT NULL REFERENCES audio_chunks(id) ON DELETE CASCADE,
  PRIMARY KEY(import_id,seq_index),UNIQUE(chunk_id)
 );
+
+CREATE TRIGGER IF NOT EXISTS media_original_deletion AFTER DELETE ON media_imports BEGIN
+ INSERT OR IGNORE INTO pending_file_deletions VALUES(OLD.original_path,'audio',OLD.lecture_id);
+END;

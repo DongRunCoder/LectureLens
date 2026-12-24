@@ -213,3 +213,16 @@ export interface LocalASRStatus extends ASRPreference {
 export const getLocalASR = (ep: CoreEndpoint) => liveJson<LocalASRStatus>(ep, '/api/v1/models/asr', { method: 'GET' });
 export const setLocalASR = (ep: CoreEndpoint, preference: ASRPreference) =>
   liveJson<LocalASRStatus>(ep, '/api/v1/models/asr', { method: 'PUT', body: JSON.stringify(preference) });
+
+export const importMedia = (ep: CoreEndpoint, lectureId: string, file: File,
+  options: { request_id?: string; translate?: boolean; audio_local_only?: boolean } = {}) => {
+  const form = new FormData();
+  form.append('audio', file, file.name);
+  if (options.request_id) form.append('request_id', options.request_id);
+  form.append('translate', String(options.translate !== false));
+  form.append('audio_local_only', String(options.audio_local_only === true));
+  return liveJson<{ job_id: string; import_id: string }>(
+    ep, `/api/v1/lectures/${lectureId}/import-media`,
+    { method: 'POST', headers: { Prefer: 'respond-async' }, body: form },
+  );
+};

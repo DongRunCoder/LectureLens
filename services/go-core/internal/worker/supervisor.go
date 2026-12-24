@@ -405,6 +405,9 @@ func (s *Supervisor) PostJSONWithHeaders(ctx context.Context, path string, paylo
 	}
 
 	timeout := 90 * time.Second
+	if path == "/v1/asr/split" {
+		timeout = 10 * time.Minute
+	}
 	if path == "/v1/documents/parse" {
 		timeout = 180 * time.Second
 	}

@@ -15,7 +15,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from pydantic import BaseModel, Field
 
-from app.asr import ASREngineNotInstalledError, WhisperEngine, audio_duration_ms
+from app.asr import ASREngineNotInstalledError, WhisperEngine, audio_duration_ms, split_media
 from app.documents import DocumentValidationError, parse_document
 from app.sandbox import run_sandboxed_python
 from app.vision import VisionEnhancer
@@ -35,6 +35,10 @@ class VadPayload(TranscribePayload):
 
 class AudioProbePayload(BaseModel):
     audio_path: str = Field(min_length=1, max_length=4096)
+
+
+class SplitMediaPayload(AudioProbePayload):
+    generation: int = Field(ge=1)
 
 
 class ParseDocumentPayload(BaseModel):
@@ -127,6 +131,17 @@ def create_app(
     @app.get("/healthz", dependencies=[Depends(verify_bearer)])
     async def healthz() -> dict[str, object]:
         return {"status": "ok", "version": app.version, "capabilities": capabilities}
+
+    @app.post("/v1/asr/split", dependencies=[Depends(verify_bearer)])
+    def split_audio(payload: SplitMediaPayload):
+        try:
+            return split_media(payload.audio_path, payload.generation)
+        except OSError as exc:
+            if exc.errno == 28 or str(exc) == "storage reserve":
+                raise HTTPException(status_code=507, detail={"code": "insufficient_storage"}) from None
+            raise HTTPException(status_code=400, detail={"code": "invalid_media"}) from None
+        except Exception:
+            raise HTTPException(status_code=400, detail={"code": "invalid_media"}) from None
 
     @app.post("/v1/asr/duration", dependencies=[Depends(verify_bearer)])
     def probe_audio(payload: AudioProbePayload) -> dict[str, int]:

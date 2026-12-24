@@ -56,6 +56,80 @@ def audio_duration_ms(audio_path: str) -> int:
         return max(1, round((end - start) * stream.time_base * 1000))
 
 
+def split_media(audio_path: str, generation: int) -> dict:
+    """Decode only the selected audio track, retaining a single bounded PCM window."""
+    import re
+    import shutil
+    import wave
+    import av
+
+    base = os.environ.get("LECTURE_LENS_DATA_DIR")
+    source = Path(audio_path)
+    formats = {".mp4": "mov", ".mov": "mov", ".m4a": "mov", ".webm": "matroska", ".mkv": "matroska",
+               ".wav": "wav", ".flac": "flac", ".mp3": "mp3", ".ogg": "ogg"}
+    if (not base or source.is_symlink() or generation < 1 or
+            source.resolve().parent.parent != (Path(base) / "media").resolve() or
+            not re.fullmatch(r"source-[a-zA-Z0-9-]{1,64}", source.stem) or
+            source.suffix not in formats or not 0 < source.stat().st_size <= 2 * 1024**3):
+        raise ValueError("invalid media")
+    rate = 16000
+    maximum = 30 * rate
+    pending = bytearray()
+    written = 0
+    parts = []
+    created = []
+
+    def emit(n):
+        nonlocal written
+        if shutil.disk_usage(source.parent).free < 512 * 1024**2 + n * 2:
+            raise OSError("storage reserve")
+        target = source.with_name(f"{source.stem}-{generation}-{len(parts)}.wav")
+        with target.open("xb") as file:
+            created.append(target)
+            with wave.open(file, "wb") as wav:
+                wav.setparams((1, 2, rate, n, "NONE", "NONE"))
+                wav.writeframes(pending[:n * 2])
+            file.flush()
+            os.fsync(file.fileno())
+        del pending[:n * 2]
+        parts.append({"start_sample": written, "end_sample": written + n})
+        written += n
+
+    def consume(frame):
+        pending.extend(frame.to_ndarray().astype("<i2", copy=False).tobytes())
+        if written + len(pending) // 2 > 6 * 3600 * rate:
+            raise ValueError("decoded duration limit")
+        while len(pending) >= 2 * (maximum + rate):
+            # Last quiet 200 ms boundary in the last five seconds, otherwise the hard limit.
+            block = np.frombuffer(pending, "<i2", rate * 5, (maximum - rate * 5) * 2).astype("float32")
+            energy = np.mean(block.reshape(-1, rate // 5) ** 2, axis=1)
+            quiet = np.flatnonzero(energy < 180 ** 2)
+            emit(maximum - (24 - int(quiet[-1])) * (rate // 5) if quiet.size else maximum)
+
+    try:
+        with source.open("rb") as file, av.open(file, mode="r", format=formats[source.suffix]) as container:
+            if not container.streams.audio:
+                raise ValueError("no audio stream")
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=rate)
+            for frame in container.decode(audio=0):
+                frame.pts = None
+                for decoded in resampler.resample(frame):
+                    consume(decoded)
+            for decoded in resampler.resample(None):
+                consume(decoded)
+        if len(pending) // 2 > maximum:
+            emit(maximum - rate)
+        if pending:
+            emit(len(pending) // 2)
+        if written < 16:
+            raise ValueError("empty audio stream")
+        return {"sample_rate": rate, "sample_count": written, "slices": parts}
+    except Exception:
+        for file in created:
+            file.unlink(missing_ok=True)
+        raise
+
+
 class ASREngineNotInstalledError(RuntimeError):
     """Raised when optional faster-whisper dependency is not installed."""
 

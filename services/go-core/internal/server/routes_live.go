@@ -31,6 +31,7 @@ func (s *Server) registerLiveRoutes() {
 	s.mux.HandleFunc("POST /api/v1/lectures/{id}/reprocess-offline", s.requireAuth(s.handleReprocessOffline))
 
 	s.mux.HandleFunc("POST /api/v1/lectures/{id}/import-transcript", s.requireAuth(s.handleImportTranscript))
+	s.mux.HandleFunc("POST /api/v1/lectures/{id}/import-media", s.requireAuth(s.handleImportMedia))
 	s.mux.HandleFunc("POST /api/v1/lectures/{id}/import-audio", s.requireAuth(s.handleImportAudio))
 	s.mux.HandleFunc("GET /api/v1/lectures/{id}/audio/{chunkId}", s.requireAuth(s.handleStreamAudioChunk))
 	s.mux.HandleFunc("GET /api/v1/courses/{courseId}/glossary", s.requireAuth(s.handleListGlossary))

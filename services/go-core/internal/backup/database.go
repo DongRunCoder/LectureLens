@@ -49,6 +49,7 @@ type fileColumn struct {
 
 var storedFileColumns = []fileColumn{
 	{table: "documents", key: "id", column: "file_path", root: "docs"},
+	{table: "media_imports", key: "id", column: "original_path", root: "media"},
 	{table: "audio_chunks", key: "id", column: "file_path", root: "media"},
 	{table: "snapshots", key: "id", column: "image_path", root: "snapshots"},
 	{table: "pending_file_deletions", key: "file_path", column: "file_path", optional: true},
@@ -117,7 +118,7 @@ func inspectDatabase(ctx context.Context, filename, originalRoot, targetRoot, fi
 		if err != nil {
 			return 0, 0, err
 		}
-		if count == 0 && (column.optional || version == 0 && !restore) {
+		if count == 0 && (column.table == "media_imports" && version < 27 || column.optional || version == 0 && !restore) {
 			continue
 		}
 		if err := inspectPaths(ctx, tx, column, originalRoot, targetRoot, filesRoot, restore, missing); err != nil {

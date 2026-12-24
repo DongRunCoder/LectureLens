@@ -47,3 +47,6 @@ func checkUpgradeSpace(ctx context.Context, dir string, free func(string) (uint6
 	}
 	return nil
 }
+
+// AvailableBytes reports free space for the current user on a workspace volume.
+func AvailableBytes(dir string) (uint64, error) { return diskAvailable(dir) }

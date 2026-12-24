@@ -5,14 +5,17 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/db"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
@@ -217,4 +220,122 @@ func TestImportedAudioAppendsDecodedDurationAndResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = stop.Body.Close()
+}
+
+type splitFixture struct{ calls int }
+
+func (w *splitFixture) PostJSONWithHeaders(_ context.Context, path string, payload any, _ map[string]string, out any) error {
+	if path != "/v1/asr/split" {
+		return fmt.Errorf("wrong path")
+	}
+	w.calls++
+	req := payload.(map[string]any)
+	file := req["audio_path"].(string)
+	base := strings.TrimSuffix(file, filepath.Ext(file))
+	for i, ms := range []int{30000, 500} {
+		if err := os.WriteFile(fmt.Sprintf("%s-%v-%d.wav", base, req["generation"], i), importWAV(ms), 0600); err != nil {
+			return err
+		}
+	}
+	return json.Unmarshal([]byte(`{"sample_rate":16000,"sample_count":488000,"slices":[{"start_sample":0,"end_sample":480000},{"start_sample":480000,"end_sample":488000}]}`), out)
+}
+
+func TestMediaJobReplayAndSampleManifest(t *testing.T) {
+	api, r, l := isolatedRecording(t)
+	worker := &splitFixture{}
+	api.deps.DocWorker = worker
+	ctx := t.Context()
+	if err := r.UpdateLectureState(ctx, l.ID, "recorded", 1234); err != nil {
+		t.Fatal(err)
+	}
+	source := importWAV(30500)
+	upload := func() map[string]any {
+		buf := new(bytes.Buffer)
+		f := multipart.NewWriter(buf)
+		writer, _ := f.CreateFormFile("audio", "sample.wav")
+		_, _ = writer.Write(source)
+		_ = f.WriteField("request_id", "same")
+		_ = f.WriteField("audio_local_only", "true")
+		_ = f.Close()
+		req := httptest.NewRequest("POST", "/api/v1/lectures/"+l.ID+"/import-media", buf)
+		req.Header.Set("Authorization", "Bearer fixture")
+		req.Header.Set("Content-Type", f.FormDataContentType())
+		res := httptest.NewRecorder()
+		api.Handler().ServeHTTP(res, req)
+		if res.Code != 202 {
+			t.Fatalf("%d %s", res.Code, res.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(res.Body.Bytes(), &out)
+		return out
+	}
+	out := upload()
+	id := out["job_id"].(string)
+	if _, err := r.ClaimJob(ctx, id, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.RecoverInterruptedLectures(ctx); err != nil {
+		t.Fatal(err)
+	}
+	api.processMedia(ctx, id)
+	if got := upload(); got["job_id"] != id {
+		t.Fatal(got)
+	}
+	api.processMedia(ctx, id)
+	j, err := r.GetJob(ctx, id)
+	if err != nil || j.State != "done" || worker.calls != 1 {
+		t.Fatal(j, err)
+	}
+	chunks, err := r.ListAudioChunks(ctx, l.ID)
+	if err != nil || len(chunks) != 2 || chunks[0].StartMS != 1234 || chunks[0].EndMS != 31234 || chunks[1].EndMS != 31734 || chunks[1].StartMS != chunks[0].EndMS || !chunks[1].AudioLocalOnly {
+		t.Fatal(chunks, err)
+	}
+	req := httptest.NewRequest("GET", "/api/v1/lectures/"+l.ID+"/audio/"+j.ResultRef, nil)
+	req.Header.Set("Authorization", "Bearer fixture")
+	req.Header.Set("Range", "bytes=0-97")
+	res := httptest.NewRecorder()
+	api.Handler().ServeHTTP(res, req)
+	if res.Code != 206 || !bytes.Equal(res.Body.Bytes(), source[:98]) || res.Header().Get("X-Audio-Start-Ms") != "1234" {
+		t.Fatal(res.Code, res.Header())
+	}
+}
+
+func TestLegacyLongImportReturnsOriginalAndSplits(t *testing.T) {
+	api, r, l := isolatedRecording(t)
+	api.deps.DocWorker = &splitFixture{}
+	buf := new(bytes.Buffer)
+	form := multipart.NewWriter(buf)
+	file, _ := form.CreateFormFile("audio", "sample.wav")
+	_, _ = file.Write(importWAV(30500))
+	_ = form.Close()
+	req := httptest.NewRequest("POST", "/api/v1/lectures/"+l.ID+"/import-audio", buf)
+	req.Header.Set("Authorization", "Bearer fixture")
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	w := httptest.NewRecorder()
+	api.Handler().ServeHTTP(w, req)
+	var out struct{ Chunk repo.AudioChunk }
+	if json.Unmarshal(w.Body.Bytes(), &out) != nil || w.Code != 201 || out.Chunk.EndMS != 30500 || out.Chunk.ID == "" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if parts, err := r.ListAudioChunks(t.Context(), l.ID); err != nil || len(parts) != 2 {
+		t.Fatal(parts, err)
+	}
+}
+
+func TestMediaIngressLimits(t *testing.T) {
+	api, _, l := isolatedRecording(t)
+	for _, item := range []struct {
+		path string
+		size int64
+	}{{"import-audio", 101 << 20}, {"import-media", 3 << 30}} {
+		req := httptest.NewRequest("POST", "/api/v1/lectures/"+l.ID+"/"+item.path, nil)
+		req.Header.Set("Authorization", "Bearer fixture")
+		req.Header.Set("Prefer", "respond-async")
+		req.ContentLength = item.size
+		res := httptest.NewRecorder()
+		api.Handler().ServeHTTP(res, req)
+		if res.Code != 413 {
+			t.Fatal(item.path, res.Code)
+		}
+	}
 }

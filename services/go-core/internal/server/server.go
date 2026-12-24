@@ -59,6 +59,8 @@ type Dependencies struct {
 }
 
 type Server struct {
+	mediaUploadMu                 sync.Mutex
+	mediaSplitMu                  sync.Mutex
 	batchCancels                  sync.Map
 	mockAvailable, indexAvailable chan struct{}
 	quota                         *llm.Quota

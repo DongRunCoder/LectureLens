@@ -192,7 +192,8 @@ func (r *Repository) ControlJob(ctx context.Context, id, action string) (Job, er
 			}
 			budget := j.PauseReason == ErrMonthlyLimit.Error() || j.PauseReason == ErrUnknownRate.Error() || j.PauseReason == ErrBudgetUnavailable.Error()
 			translation := j.JobType == SubtitleJob && (j.PauseReason == "missing_credentials" || j.PauseReason == "translation_unavailable")
-			if j.State != "paused" || j.PauseReason != "" && j.PauseReason != "user" && !budget && !translation {
+			media := j.JobType == MediaJob && j.PauseReason == "insufficient_storage"
+			if j.State != "paused" || j.PauseReason != "" && j.PauseReason != "user" && !budget && !translation && !media {
 				return ErrJobConflict
 			}
 			state = "queued"
