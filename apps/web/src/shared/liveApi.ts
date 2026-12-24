@@ -27,6 +27,7 @@ export interface TranscriptSegment {
   zh_translation: string;
   repair_zh_translation?: string;
   slide_page_id?: string;
+  off_slide?: boolean;
   repair_confidence: number;
   repair_revision?: number;
   is_user_verified: boolean;

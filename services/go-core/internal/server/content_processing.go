@@ -17,7 +17,8 @@ func (s *Server) RunContentProcessing(ctx context.Context) {
 	workers.Add(3)
 	go func() { defer workers.Done(); s.RunSnapshotProcessing(ctx) }()
 	if s.deps.Repo != nil {
-		workers.Add(4)
+		workers.Add(5)
+		go func() { defer workers.Done(); s.runQueue(ctx, repo.RepairJob, nil, s.processRepair) }()
 		go func() { defer workers.Done(); s.runQueue(ctx, repo.MediaJob, nil, s.processMedia) }()
 		go func() { defer workers.Done(); s.runQueue(ctx, repo.SubtitleJob, nil, s.translateSubtitles) }()
 		go func() { defer workers.Done(); s.runQueue(ctx, repo.MockJob, s.mockAvailable, s.processBatch) }()

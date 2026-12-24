@@ -232,7 +232,7 @@ func (r *Repository) listTranscriptSegments(ctx context.Context, clause string, 
 	rows, err := r.store.DB().QueryContext(ctx, `
 		SELECT id, lecture_id, COALESCE(chunk_id, ''), seq_index, start_ms, end_ms,
 		       raw_text, repaired_text, zh_translation, COALESCE(slide_page_id, ''),
-		       repair_diff_json, repair_confidence, is_user_verified, repair_revision, repair_zh_translation, created_at,import_id
+		       repair_diff_json, repair_confidence, is_user_verified, repair_revision, repair_zh_translation, created_at,import_id,off_slide
 		FROM transcript_segments `+clause, values...)
 	if err != nil {
 		return nil, err
@@ -245,7 +245,7 @@ func (r *Repository) listTranscriptSegments(ctx context.Context, clause string, 
 		if err := rows.Scan(
 			&s.ID, &s.LectureID, &s.ChunkID, &s.SeqIndex, &s.StartMS, &s.EndMS,
 			&s.RawText, &s.RepairedText, &s.ZhTranslation, &s.SlidePageID,
-			&s.RepairDiffJSON, &s.RepairConfidence, &verified, &s.RepairRevision, &s.RepairZhTranslation, &s.CreatedAt, &s.ImportID,
+			&s.RepairDiffJSON, &s.RepairConfidence, &verified, &s.RepairRevision, &s.RepairZhTranslation, &s.CreatedAt, &s.ImportID, &s.OffSlide,
 		); err != nil {
 			return nil, err
 		}
@@ -262,7 +262,7 @@ func (r *Repository) ListRecentSegments(ctx context.Context, lectureID string, l
 	rows, err := r.store.DB().QueryContext(ctx, `
 		SELECT id, lecture_id, COALESCE(chunk_id, ''), seq_index, start_ms, end_ms,
 		       raw_text, repaired_text, zh_translation, COALESCE(slide_page_id, ''),
-		       repair_diff_json, repair_confidence, is_user_verified, repair_revision, repair_zh_translation, created_at,import_id
+		       repair_diff_json, repair_confidence, is_user_verified, repair_revision, repair_zh_translation, created_at,import_id,off_slide
 		FROM (
 			SELECT * FROM transcript_segments WHERE lecture_id = ? ORDER BY seq_index DESC LIMIT ?
 		) ORDER BY seq_index ASC`, lectureID, limit)
@@ -277,7 +277,7 @@ func (r *Repository) ListRecentSegments(ctx context.Context, lectureID string, l
 		if err := rows.Scan(
 			&s.ID, &s.LectureID, &s.ChunkID, &s.SeqIndex, &s.StartMS, &s.EndMS,
 			&s.RawText, &s.RepairedText, &s.ZhTranslation, &s.SlidePageID,
-			&s.RepairDiffJSON, &s.RepairConfidence, &verified, &s.RepairRevision, &s.RepairZhTranslation, &s.CreatedAt, &s.ImportID,
+			&s.RepairDiffJSON, &s.RepairConfidence, &verified, &s.RepairRevision, &s.RepairZhTranslation, &s.CreatedAt, &s.ImportID, &s.OffSlide,
 		); err != nil {
 			return nil, err
 		}

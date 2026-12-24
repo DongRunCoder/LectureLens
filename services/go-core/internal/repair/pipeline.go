@@ -25,6 +25,9 @@ func NewPipeline(r *repo.Repository, ds *llm.DeepSeekClient) *Pipeline {
 }
 
 type repairCheckpoint struct {
+	Failed         map[int]string   `json:"failed_pages"`
+	Range          Options          `json:"range"`
+	Revision       string           `json:"revision"`
 	CompletedPages map[int][]string `json:"completed_pages"`
 	OralInsights   map[int]string   `json:"oral_insights"`
 }
@@ -49,31 +52,20 @@ Given a JSON object containing the current slide text, adjacent slide context, a
 5. Return one repair for every input segment, including unchanged segments. Return strict JSON:
 {"repairs":[{"id":"seg_id","repaired_text":"...","zh":"...","confidence":0.92,"diffs":[{"from":"...","to":"...","reason":"..."}]}],"beyond_slides":"..."}`
 
-func (p *Pipeline) RunLectureRepair(ctx context.Context, lectureID, documentID, deepseekKey string) (RunResult, error) {
-	lec, err := p.repo.GetLecture(ctx, lectureID)
-	if err != nil {
-		return RunResult{}, err
-	}
-	doc, err := p.repo.GetDocument(ctx, documentID)
-	if err != nil {
-		return RunResult{}, err
-	}
-	if doc.CourseID != lec.CourseID || doc.DocType != "slides" || (doc.LectureID != "" && doc.LectureID != lec.ID) {
-		return RunResult{}, fmt.Errorf("%w: slides do not belong to the lecture", repo.ErrInvalidInput)
-	}
-	pages, err := p.repo.ListDocumentPages(ctx, doc.ID)
-	if err != nil {
-		return RunResult{}, err
-	}
-	segments, err := p.repo.ListTranscriptSegments(ctx, lec.ID)
-	if err != nil {
-		return RunResult{}, err
-	}
+func (p *Pipeline) run(ctx context.Context, in repairInputs, job repo.Job, deepseekKey string, opts Options, publish func(repo.Job)) (RunResult, error) {
+	lec, doc, pages, segments := in.lecture, in.doc, in.pages, in.segments
+	var err error
 	bookmarks, _ := p.repo.ListBookmarks(ctx, lec.ID)
-
 	alignment := AlignSegmentsToPages(segments, pages)
-	if len(alignment) > 0 && lec.Status != "recording" {
-		if err := p.repo.AlignTranscriptSegments(ctx, alignment); err != nil {
+	if lec.Status != "recording" {
+		changed := map[string]string{}
+		for _, seg := range segments {
+			pid := alignment[seg.ID]
+			if seg.SlidePageID != pid || seg.OffSlide != (pid == "") {
+				changed[seg.ID] = pid
+			}
+		}
+		if err = p.repo.AlignTranscriptSegments(ctx, changed); err != nil {
 			return RunResult{}, err
 		}
 	}
@@ -94,23 +86,10 @@ func (p *Pipeline) RunLectureRepair(ctx context.Context, lectureID, documentID, 
 		}
 	}
 
-	targetKey := lec.ID + ":" + doc.ID
-	job, found, err := p.repo.FindLatestJob(ctx, "ppt_repair", targetKey)
-	if err != nil {
-		return RunResult{}, err
-	}
-	cp := repairCheckpoint{CompletedPages: map[int][]string{}, OralInsights: map[int]string{}}
+	cp := repairCheckpoint{CompletedPages: map[int][]string{}, OralInsights: map[int]string{}, Failed: map[int]string{}, Range: opts, Revision: in.revision}
 	var previous repairCheckpoint
-	if found && (job.State == "running" || job.State == "paused" || job.State == "queued") {
-		// Legacy checkpoints recorded booleans without segment coverage. Reprocess those pages.
-		if json.Unmarshal([]byte(job.CheckpointJSON), &previous) != nil {
-			previous = repairCheckpoint{}
-		}
-	} else {
-		job, err = p.repo.CreateLectureRepairJob(ctx, lec.ID, doc.ID, len(pages))
-		if err != nil {
-			return RunResult{}, err
-		}
+	if json.Unmarshal([]byte(job.CheckpointJSON), &previous) != nil || previous.Revision != in.revision {
+		previous = repairCheckpoint{}
 	}
 	pending := make([]int, 0, len(pages))
 	for idx, page := range pages {
@@ -130,7 +109,7 @@ func (p *Pipeline) RunLectureRepair(ctx context.Context, lectureID, documentID, 
 			pending = append(pending, idx)
 		}
 	}
-	if err := p.repo.UpdateJob(ctx, job.ID, "running", len(cp.CompletedPages), len(pages), mustJSON(cp), ""); err != nil {
+	if err := p.repo.SaveRepairPage(ctx, job, nil, len(cp.CompletedPages), mustJSON(cp)); err != nil {
 		return RunResult{}, err
 	}
 
@@ -151,6 +130,8 @@ func (p *Pipeline) RunLectureRepair(ctx context.Context, lectureID, documentID, 
 		firstErrCode = "repair_no_pages"
 	case len(segments) == 0:
 		firstErrCode = "repair_no_transcript"
+	case len(alignment) == 0:
+		firstErrCode = "repair_no_alignment"
 	case len(pending) > 0 && (strings.TrimSpace(deepseekKey) == "" || p.deepseek == nil):
 		firstErrCode = "repair_missing_api_key"
 	}
@@ -192,18 +173,13 @@ func (p *Pipeline) RunLectureRepair(ctx context.Context, lectureID, documentID, 
 					localNotes[page.PageNo] = strings.Join(result.insights, "\n")
 					mu.Unlock()
 				}
+				mu.Lock()
+				cp.Failed[page.PageNo] = code
+				mu.Unlock()
 				recordFailure(code)
 				return
 			}
 
-			if err := p.repo.ApplySegmentRepairs(ctx, result.repairs); err != nil {
-				if errors.Is(err, repo.ErrRepairRevisionConflict) {
-					recordFailure("repair_inputs_changed")
-				} else {
-					recordFailure("repair_storage_error")
-				}
-				return
-			}
 			ids := make([]string, 0, len(pageSegs))
 			for _, seg := range pageSegs {
 				ids = append(ids, seg.ID)
@@ -216,8 +192,20 @@ func (p *Pipeline) RunLectureRepair(ctx context.Context, lectureID, documentID, 
 			if len(result.insights) > 0 {
 				cp.OralInsights[page.PageNo] = strings.Join(result.insights, " ")
 			}
-			if err := p.repo.UpdateJob(ctx, job.ID, "running", len(cp.CompletedPages), len(pages), mustJSON(cp), ""); err != nil {
+			if err := p.repo.SaveRepairPage(ctx, job, result.repairs, len(cp.CompletedPages), mustJSON(cp)); err != nil {
+				delete(cp.CompletedPages, page.PageNo)
+				delete(cp.OralInsights, page.PageNo)
+				repairedCount -= result.repairedCount
+				reviewCount -= result.reviewCount
 				firstErrCode = "repair_storage_error"
+				if errors.Is(err, repo.ErrRepairRevisionConflict) {
+					firstErrCode = "repair_inputs_changed"
+				}
+				cp.Failed[page.PageNo] = firstErrCode
+			} else {
+				progress := job
+				progress.ProgressCurrent = len(cp.CompletedPages)
+				publish(progress)
 			}
 			mu.Unlock()
 		}(idx, pg, segs)
@@ -231,38 +219,34 @@ func (p *Pipeline) RunLectureRepair(ctx context.Context, lectureID, documentID, 
 	finalState := "paused"
 	checkpoint := mustJSON(cp)
 	summary := buildLectureSummary(lec, doc, pages, cp.OralInsights, bookmarks)
-	var latestSegments []repo.TranscriptSegment
 	if firstErrCode == "" && len(cp.CompletedPages) == len(pages) {
-		latestSegments, err = p.repo.ListTranscriptSegments(ctx, lec.ID)
-		switch {
-		case err != nil:
-			firstErrCode = "repair_storage_error"
-		case !slices.EqualFunc(segments, latestSegments, func(a, b repo.TranscriptSegment) bool {
-			return a.ID == b.ID && a.ChunkID == b.ChunkID && a.RawText == b.RawText &&
-				a.StartMS == b.StartMS && a.EndMS == b.EndMS && alignment[b.ID] == b.SlidePageID
-		}):
+		latest, e := p.inputs(ctx, lec.ID, doc.ID, opts)
+		if e != nil || latest.revision != in.revision {
 			firstErrCode = "repair_inputs_changed"
-		default:
-			if err := p.repo.CompleteLectureRepair(ctx, lec.ID, job.ID, len(pages), summary, checkpoint); err != nil {
-				firstErrCode = "repair_storage_error"
-			} else {
-				finalState = "done"
-			}
+		} else if err = p.repo.CompleteLectureRepair(ctx, lec.ID, job.ID, len(pages), summary, checkpoint, latest.lectureVersion, latest.docVersion); err != nil {
+			firstErrCode = "repair_storage_error"
+		} else {
+			finalState = "done"
 		}
 	}
 	if finalState == "paused" {
-		// Persist the last committed checkpoint even if the request was interrupted.
 		finalCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if err := p.repo.UpdateJob(finalCtx, job.ID, finalState, len(cp.CompletedPages), len(pages), checkpoint, firstErrCode); err != nil {
-			return RunResult{}, err
+		next, e := p.repo.CommitJobStep(finalCtx, job, repo.JobStep{State: "paused", Progress: len(cp.CompletedPages), Checkpoint: checkpoint, Reason: firstErrCode}, nil)
+		if e != nil {
+			return RunResult{}, e
 		}
+		job = next
+	} else {
+		job.LeaseUntilMS = 0
+		job.ResultRef = lec.ID
 	}
 	job.State = finalState
 	job.ProgressCurrent = len(cp.CompletedPages)
 	job.ProgressTotal = len(pages)
 	job.CheckpointJSON = checkpoint
 	job.ErrorCode = firstErrCode
+	publish(job)
 
 	notice := ""
 	if len(localNotes) > 0 {
@@ -285,7 +269,31 @@ type preparedPageRepairs struct {
 	reviewCount   int
 }
 
-func (p *Pipeline) preparePageRepairs(
+func (p *Pipeline) preparePageRepairs(ctx context.Context, lec repo.Lecture, pages []repo.DocumentPage, idx int, segs []repo.TranscriptSegment, key string) (preparedPageRepairs, string) {
+	var result preparedPageRepairs
+	for start := 0; start < len(segs); {
+		end, n := start+1, len(segs[start].RawText)
+		for end < len(segs) && end-start < 8 && n+len(segs[end].RawText) <= 2400 {
+			n += len(segs[end].RawText)
+			end++
+		}
+		part, code := p.prepareBatch(ctx, lec, pages, idx, segs[start:end], key)
+		if code == "repair_invalid_response" && ctx.Err() == nil {
+			part, code = p.prepareBatch(ctx, lec, pages, idx, segs[start:end], key)
+		}
+		if code != "" {
+			return part, code
+		}
+		result.repairs = append(result.repairs, part.repairs...)
+		result.reviewCount += part.reviewCount
+		result.repairedCount += part.repairedCount
+		result.insights = append(result.insights, part.insights...)
+		start = end
+	}
+	return result, ""
+}
+
+func (p *Pipeline) prepareBatch(
 	ctx context.Context, lecture repo.Lecture, pages []repo.DocumentPage, pageIdx int,
 	segments []repo.TranscriptSegment, deepseekKey string,
 ) (preparedPageRepairs, string) {
@@ -302,13 +310,8 @@ func (p *Pipeline) preparePageRepairs(
 	}
 	result := preparedPageRepairs{repairs: make([]repo.SegmentRepair, 0, len(segments))}
 
-	// Bound both the segment count and the text sent per request. Commit only after all batches validate.
-	for start := 0; start < len(segments); {
-		end, inputBytes := start+1, len(segments[start].RawText)
-		for end < len(segments) && end-start < 8 && inputBytes+len(segments[end].RawText) <= 2400 {
-			inputBytes += len(segments[end].RawText)
-			end++
-		}
+	{
+		end, start := len(segments), 0
 		items := make([]map[string]string, 0, end-start)
 		byID := make(map[string]repo.TranscriptSegment, end-start)
 		for _, segment := range segments[start:end] {
@@ -382,7 +385,6 @@ func (p *Pipeline) preparePageRepairs(
 		if insight := strings.TrimSpace(out.BeyondSlides); insight != "" && !slices.Contains(result.insights, insight) {
 			result.insights = append(result.insights, insight)
 		}
-		start = end
 	}
 	return result, ""
 }

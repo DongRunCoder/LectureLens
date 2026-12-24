@@ -99,8 +99,11 @@ func applySegmentRepair(ctx context.Context, tx *sql.Tx, repair SegmentRepair) e
 
 func (r *Repository) AlignTranscriptSegments(ctx context.Context, alignment map[string]string) error {
 	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if err := CheckBatch(ctx, tx); err != nil {
+			return err
+		}
 		for segmentID, pageID := range alignment {
-			result, err := tx.ExecContext(ctx, `UPDATE transcript_segments SET slide_page_id = ? WHERE id = ?`, pageID, segmentID)
+			result, err := tx.ExecContext(ctx, `UPDATE transcript_segments SET slide_page_id=NULLIF(?,''),off_slide=? WHERE id=?`, pageID, pageID == "", segmentID)
 			if err != nil {
 				return err
 			}
@@ -161,12 +164,24 @@ func (r *Repository) UpdateLectureSummary(ctx context.Context, lectureID, summar
 	})
 }
 
-func (r *Repository) CompleteLectureRepair(ctx context.Context, lectureID, jobID string, pageCount int, summary, checkpoint string) error {
+func (r *Repository) CompleteLectureRepair(ctx context.Context, lectureID, jobID string, pageCount int, summary, checkpoint string, versions ...int64) error {
 	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if err := CheckBatch(ctx, tx); err != nil {
+			return err
+		}
+		if len(versions) == 2 {
+			var valid bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM documents d JOIN lectures l ON d.course_id=l.course_id JOIN jobs j ON j.target_id=l.id||':'||d.id WHERE j.id=? AND l.index_revision=? AND d.index_revision=?)`, jobID, versions[0], versions[1]).Scan(&valid); err != nil {
+				return err
+			}
+			if !valid {
+				return ErrRepairRevisionConflict
+			}
+		}
 		now := nowRFC3339()
 		lecture, err := tx.ExecContext(ctx, `
-			UPDATE lectures SET status = 'repaired', summary_markdown = ?, updated_at = ?
-			WHERE id = ? AND status != 'recording'`, summary, now, lectureID)
+			UPDATE lectures SET status = 'repaired', summary_markdown = ?, summary_structured='{}',summary_job_id=?,summary_revision=summary_revision+1,updated_at = ?
+			WHERE id = ? AND status != 'recording'`, summary, jobID, now, lectureID)
 		if err != nil {
 			return err
 		}
@@ -174,8 +189,8 @@ func (r *Repository) CompleteLectureRepair(ctx context.Context, lectureID, jobID
 			return ErrNotFound
 		}
 		job, err := tx.ExecContext(ctx, `
-			UPDATE jobs SET state = 'done', progress_current = ?, progress_total = ?, checkpoint_json = ?, error_code = '', updated_at = ?
-			WHERE id = ?`, pageCount, pageCount, checkpoint, now, jobID)
+			UPDATE jobs SET state = 'done', lease_until_ms=0, result_ref=?, progress_current = ?, progress_total = ?, checkpoint_json = ?, error_code = '', updated_at = ?
+			WHERE id = ?`, lectureID, pageCount, pageCount, checkpoint, now, jobID)
 		if err != nil {
 			return err
 		}

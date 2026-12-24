@@ -17,6 +17,9 @@ import (
 	"modernc.org/sqlite"
 )
 
+//go:embed alignment_v28.sql
+var alignmentSchema string
+
 //go:embed captures_v27.sql
 var capturesSchema string
 
@@ -89,7 +92,7 @@ var ragAccentSchema string
 //go:embed context_v21.sql
 var contextSchema string
 
-const currentSchemaVersion = 27
+const currentSchemaVersion = 28
 
 // CurrentSchemaVersion is the newest schema this build can open and migrate.
 const CurrentSchemaVersion = currentSchemaVersion
@@ -183,6 +186,10 @@ func applyAdditiveMigrations(ctx context.Context, conn *sql.Conn) error {
 		column string
 		ddl    string
 	}{
+		{"transcript_segments", "off_slide", `ALTER TABLE transcript_segments ADD COLUMN off_slide INTEGER NOT NULL DEFAULT 0`},
+		{"lectures", "summary_structured", `ALTER TABLE lectures ADD COLUMN summary_structured TEXT NOT NULL DEFAULT '{}'`},
+		{"lectures", "summary_job_id", `ALTER TABLE lectures ADD COLUMN summary_job_id TEXT NOT NULL DEFAULT ''`},
+		{"lectures", "summary_revision", `ALTER TABLE lectures ADD COLUMN summary_revision INTEGER NOT NULL DEFAULT 0`},
 		{"audio_chunks", "capture_id", `ALTER TABLE audio_chunks ADD COLUMN capture_id TEXT NOT NULL DEFAULT ''`},
 		{"audio_chunks", "audio_local_only", `ALTER TABLE audio_chunks ADD COLUMN audio_local_only INTEGER NOT NULL DEFAULT 0`},
 		{"transcript_segments", "import_id", `ALTER TABLE transcript_segments ADD COLUMN import_id TEXT NOT NULL DEFAULT ''`},

@@ -124,10 +124,15 @@ export const fetchLectureReview = (ep: CoreEndpoint, lectureId: string, document
     `/api/v1/lectures/${lectureId}/review${documentId ? `?document_id=${encodeURIComponent(documentId)}` : ''}`,
   );
 
-export const runLectureRepair = (ep: CoreEndpoint, lectureId: string, documentId: string) =>
+export interface RepairRange { page_from?: number; page_to?: number }
+export const queueLectureRepair = (ep: CoreEndpoint, lectureId: string, documentId: string, range: RepairRange = {}) =>
+  revRequest<{ job_id: string; job: JobRecord }>(ep, `/api/v1/lectures/${lectureId}/repair`, {
+    method: 'POST', headers: { Prefer: 'respond-async' }, body: JSON.stringify({ document_id: documentId, ...range }),
+  });
+export const runLectureRepair = (ep: CoreEndpoint, lectureId: string, documentId: string, range: RepairRange = {}) =>
   revRequest<RepairRunResult>(ep, `/api/v1/lectures/${lectureId}/repair`, {
     method: 'POST',
-    body: JSON.stringify({ document_id: documentId }),
+    body: JSON.stringify({ document_id: documentId, ...range }),
   });
 
 export const editSegment = (ep: CoreEndpoint, segmentId: string, revision: number, text: string) =>

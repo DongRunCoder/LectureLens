@@ -30,6 +30,7 @@ var ErrAudioChunkConflict = errors.New("audio chunk sequence already contains di
 const audioChunkColumns = `id, lecture_id, seq_index, start_ms, end_ms, file_path, asr_status, sha256, created_at, translation_pending != 0, asr_attempts, asr_retry_at_ms,capture_id,audio_local_only`
 
 type TranscriptSegment struct {
+	OffSlide            bool    `json:"off_slide"`
 	ImportID            string  `json:"import_id,omitempty"`
 	ID                  string  `json:"id"`
 	LectureID           string  `json:"lecture_id"`
@@ -128,7 +129,7 @@ func (r *Repository) RecoverInterruptedLectures(ctx context.Context) (int64, err
 		// No repair goroutine survives a restart. Retain its page checkpoint
 		// for a resume and release the course for background indexing.
 		_, err = tx.ExecContext(ctx, `UPDATE jobs SET state='paused', error_code='repair_interrupted', updated_at=?
-			WHERE job_type='ppt_repair' AND state IN ('queued','running')`, now)
+			WHERE job_type='ppt_repair' AND (state='running' OR state='queued' AND dedupe_key IS NULL)`, now)
 		return err
 	})
 	return recovered, err

@@ -378,15 +378,26 @@ func (s *Server) handleRunLectureRepair(w http.ResponseWriter, r *http.Request) 
 	lecID := r.PathValue("id")
 	r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
 	var body struct {
+		repair.Options
 		DocumentID string `json:"document_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.DocumentID) == "" {
 		writeError(w, http.StatusBadRequest, "missing_document_id", "请先上传并选择要对齐的课件 PPT/PDF。")
 		return
 	}
-	dsKey, _ := s.resolveChatKey()
+	async := strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async")
 	pipe := repair.NewPipeline(s.deps.Repo, s.deps.DeepSeek)
-	res, err := pipe.RunLectureRepair(r.Context(), lecID, strings.TrimSpace(body.DocumentID), dsKey)
+	job, err := pipe.Schedule(r.Context(), lecID, strings.TrimSpace(body.DocumentID), body.Options, !async)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if async {
+		s.publishJob(job)
+		writeJSON(w, 202, map[string]any{"job_id": job.ID, "job": job})
+		return
+	}
+	res, err := s.executeRepair(r.Context(), pipe, job)
 	if err != nil {
 		writeRepoError(w, err)
 		return
@@ -460,4 +471,21 @@ func (s *Server) handleRepairDecision(w http.ResponseWriter, r *http.Request, de
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{result: true})
+}
+
+func (s *Server) processRepair(ctx context.Context, id string) {
+	p := repair.NewPipeline(s.deps.Repo, s.deps.DeepSeek)
+	j, err := p.Claim(ctx, id)
+	if err == nil {
+		_, _ = s.executeRepair(ctx, p, j)
+	}
+}
+func (s *Server) executeRepair(parent context.Context, p *repair.Pipeline, j repo.Job) (repair.RunResult, error) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	k := batchKey{j.ID, j.Generation}
+	s.batchCancels.Store(k, cancel)
+	defer s.batchCancels.Delete(k)
+	key, _ := s.resolveChatKey()
+	return p.Execute(ctx, j, key, s.publishJob)
 }

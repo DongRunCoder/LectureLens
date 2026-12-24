@@ -375,3 +375,36 @@ func TestManualSegmentCASClearsTranslationsAndReplacesExamples(t *testing.T) {
 		t.Fatal(n, e)
 	}
 }
+
+func TestAsyncRangeRepairSkipsOffSlideAndClearsOldPage(t *testing.T) {
+	api, r, l := isolatedRecording(t)
+	ctx := t.Context()
+	doc, pages, err := r.CreateDocumentWithPages(ctx, repo.Document{CourseID: l.CourseID, LectureID: l.ID, DocType: "slides", Title: "slides", SHA256: "abc"}, []repo.DocumentPage{{PageNo: 1, RawText: "AI"}, {PageNo: 2, RawText: "Other"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	segs, e := r.InsertTranscriptSegments(ctx, l.ID, []repo.TranscriptSegment{{RawText: "AI", EndMS: 1000}, {RawText: "Other", StartMS: 1000, EndMS: 2200}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	_ = r.AlignTranscriptSegments(ctx, map[string]string{segs[1].ID: pages[1].ID})
+	body, _ := json.Marshal(map[string]any{"document_id": doc.ID, "page_from": 1, "page_to": 1})
+	req := httptest.NewRequest("POST", "/api/v1/lectures/"+l.ID+"/repair", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer fixture")
+	req.Header.Set("Prefer", "respond-async")
+	w := httptest.NewRecorder()
+	api.Handler().ServeHTTP(w, req)
+	if w.Code != 202 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var out struct {
+		ID string `json:"job_id"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	api.processRepair(ctx, out.ID)
+	j, err := r.GetJob(ctx, out.ID)
+	segs, _ = r.ListTranscriptSegments(ctx, l.ID)
+	if err != nil || j.ProgressTotal != 1 || j.State != "paused" || segs[0].SlidePageID != pages[0].ID || !segs[1].OffSlide || segs[1].SlidePageID != "" {
+		t.Fatal(j, err, segs)
+	}
+}

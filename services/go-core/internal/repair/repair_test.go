@@ -3,6 +3,7 @@ package repair
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -296,7 +297,7 @@ func TestRepairPausesWithAudioIntactAndResumesOnlyIncompletePages(t *testing.T) 
 	if err != nil || completed.Job.State != "done" || completed.Job.ProgressCurrent != 2 || completed.AudioCleaned != 0 {
 		t.Fatalf("retry should finish with unprocessed audio preserved: %+v, %v", completed, err)
 	}
-	if completed.Job.ID != offline.Job.ID || firstPageCalls.Load() != 2 || secondPageCalls.Load() != 3 {
+	if completed.Job.ID != offline.Job.ID || firstPageCalls.Load() != 2 || secondPageCalls.Load() != 5 {
 		t.Fatalf("expected one resumed job and only incomplete page retried: first=%d second=%d, job=%+v", firstPageCalls.Load(), secondPageCalls.Load(), completed.Job)
 	}
 	assertAudioIntact()
@@ -320,5 +321,27 @@ func TestGuardCriticalChangesInLongAndShortStatements(t *testing.T) {
 		if out := EvaluateRepair(pair[0], pair[1], .97, nil); out.NeedsReview {
 			t.Errorf("equivalent %v: %+v", pair, out)
 		}
+	}
+}
+
+func TestBoundedAlignmentBacktrackAndOffSlide(t *testing.T) {
+	var pages []repo.DocumentPage
+	var segs []repo.TranscriptSegment
+	for i := 1; i <= 50; i++ {
+		term := fmt.Sprintf("term%d", i)
+		pages = append(pages, repo.DocumentPage{ID: term, PageNo: i, RawText: "topic " + term})
+		if i <= 20 {
+			segs = append(segs, repo.TranscriptSegment{ID: term, RawText: term})
+		}
+	}
+	pages[2].RawText += " AI"
+	segs = append(segs, repo.TranscriptSegment{ID: "repeat", RawText: "AI term3"})
+	for i := range 180 {
+		segs = append(segs, repo.TranscriptSegment{ID: fmt.Sprint(i), RawText: "Personal stories and campus activities", StartMS: int64(i) * 5000})
+	}
+	segs = append(segs, repo.TranscriptSegment{ID: "last", RawText: "term21"})
+	got := AlignSegmentsToPages(segs, pages[:20])
+	if len(got) != 21 || got["repeat"] != "term3" || got["term20"] != "term20" || got["last"] != "" {
+		t.Fatal(got)
 	}
 }
