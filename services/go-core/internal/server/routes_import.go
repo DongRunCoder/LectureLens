@@ -83,6 +83,9 @@ func (s *Server) handleImportTranscript(w http.ResponseWriter, r *http.Request) 
 	r.Body = http.MaxBytesReader(w, r.Body, 4*1024*1024)
 	var body struct {
 		Content   string `json:"content"`
+		Mode      string `json:"mode"`
+		Replace   string `json:"replace_import_id"`
+		RequestID string `json:"request_id"`
 		Translate bool   `json:"translate"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -100,28 +103,25 @@ func (s *Server) handleImportTranscript(w http.ResponseWriter, r *http.Request) 
 			StartMS: u.StartMS, EndMS: u.EndMS, RawText: u.Text,
 		})
 	}
-	inserted, err := s.deps.Repo.InsertTranscriptSegments(r.Context(), lec.ID, toInsert)
+	s.audioSessionMu.Lock()
+	out, err := s.deps.Repo.ImportSubtitles(r.Context(), lec.ID, body.RequestID, body.Mode, body.Replace, body.Translate, toInsert)
+	s.audioSessionMu.Unlock()
+	if errors.Is(err, repo.ErrRecordingActive) {
+		writeError(w, 409, "recording_active", "请先保存并结束录音再导入字幕。")
+		return
+	}
 	if err != nil {
 		writeRepoError(w, err)
 		return
 	}
-	if body.Translate && len(inserted) > 0 {
-		glossary, _ := s.deps.Repo.ListCourseGlossary(r.Context(), lec.CourseID)
-		// Translate in compact batches of 15 segments so prompts stay fast & bounded.
-		for start := 0; start < len(inserted); start += 15 {
-			end := min(len(inserted), start+15)
-			var prev []repo.TranscriptSegment
-			if start > 0 {
-				prev = inserted[max(0, start-3):start]
-			}
-			s.translateAndBroadcast(r.Context(), lec, glossary, prev, inserted[start:end])
-		}
+	if j, e := s.deps.Repo.GetJob(r.Context(), out.JobID); e == nil {
+		s.publishJob(j)
 	}
-	_ = s.deps.Repo.UpdateLectureState(r.Context(), lec.ID, "recorded", lec.DurationMS)
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"imported_count": len(inserted),
-		"segments":       inserted,
-	})
+	code := http.StatusCreated
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async") {
+		code = http.StatusAccepted
+	}
+	writeJSON(w, code, out)
 }
 
 func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {

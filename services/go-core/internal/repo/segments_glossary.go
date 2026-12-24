@@ -100,6 +100,7 @@ func insertTranscriptSegments(ctx context.Context, tx *sql.Tx, lectureID string,
 			}
 		}
 		seg := TranscriptSegment{
+			ImportID:         in.ImportID,
 			ID:               id,
 			LectureID:        lectureID,
 			ChunkID:          in.ChunkID,
@@ -122,9 +123,9 @@ func insertTranscriptSegments(ctx context.Context, tx *sql.Tx, lectureID string,
 		}
 		if _, err := tx.ExecContext(ctx, `
 				INSERT INTO transcript_segments
-				(id, lecture_id, chunk_id, seq_index, start_ms, end_ms, raw_text, repaired_text, zh_translation, repair_diff_json, repair_confidence, is_user_verified, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 1.0, 0, ?)`,
-			seg.ID, seg.LectureID, chunkArg, seg.SeqIndex, seg.StartMS, seg.EndMS, seg.RawText, seg.RepairedText, seg.ZhTranslation, seg.CreatedAt); err != nil {
+				(id, lecture_id, chunk_id, seq_index, start_ms, end_ms, raw_text, repaired_text, zh_translation, repair_diff_json, repair_confidence, is_user_verified, created_at,import_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 1.0, 0, ?,?)`,
+			seg.ID, seg.LectureID, chunkArg, seg.SeqIndex, seg.StartMS, seg.EndMS, seg.RawText, seg.RepairedText, seg.ZhTranslation, seg.CreatedAt, seg.ImportID); err != nil {
 			return nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -231,7 +232,7 @@ func (r *Repository) listTranscriptSegments(ctx context.Context, clause string, 
 	rows, err := r.store.DB().QueryContext(ctx, `
 		SELECT id, lecture_id, COALESCE(chunk_id, ''), seq_index, start_ms, end_ms,
 		       raw_text, repaired_text, zh_translation, COALESCE(slide_page_id, ''),
-		       repair_diff_json, repair_confidence, is_user_verified, repair_revision, repair_zh_translation, created_at
+		       repair_diff_json, repair_confidence, is_user_verified, repair_revision, repair_zh_translation, created_at,import_id
 		FROM transcript_segments `+clause, values...)
 	if err != nil {
 		return nil, err
@@ -244,7 +245,7 @@ func (r *Repository) listTranscriptSegments(ctx context.Context, clause string, 
 		if err := rows.Scan(
 			&s.ID, &s.LectureID, &s.ChunkID, &s.SeqIndex, &s.StartMS, &s.EndMS,
 			&s.RawText, &s.RepairedText, &s.ZhTranslation, &s.SlidePageID,
-			&s.RepairDiffJSON, &s.RepairConfidence, &verified, &s.RepairRevision, &s.RepairZhTranslation, &s.CreatedAt,
+			&s.RepairDiffJSON, &s.RepairConfidence, &verified, &s.RepairRevision, &s.RepairZhTranslation, &s.CreatedAt, &s.ImportID,
 		); err != nil {
 			return nil, err
 		}
@@ -261,7 +262,7 @@ func (r *Repository) ListRecentSegments(ctx context.Context, lectureID string, l
 	rows, err := r.store.DB().QueryContext(ctx, `
 		SELECT id, lecture_id, COALESCE(chunk_id, ''), seq_index, start_ms, end_ms,
 		       raw_text, repaired_text, zh_translation, COALESCE(slide_page_id, ''),
-		       repair_diff_json, repair_confidence, is_user_verified, repair_revision, repair_zh_translation, created_at
+		       repair_diff_json, repair_confidence, is_user_verified, repair_revision, repair_zh_translation, created_at,import_id
 		FROM (
 			SELECT * FROM transcript_segments WHERE lecture_id = ? ORDER BY seq_index DESC LIMIT ?
 		) ORDER BY seq_index ASC`, lectureID, limit)
@@ -276,7 +277,7 @@ func (r *Repository) ListRecentSegments(ctx context.Context, lectureID string, l
 		if err := rows.Scan(
 			&s.ID, &s.LectureID, &s.ChunkID, &s.SeqIndex, &s.StartMS, &s.EndMS,
 			&s.RawText, &s.RepairedText, &s.ZhTranslation, &s.SlidePageID,
-			&s.RepairDiffJSON, &s.RepairConfidence, &verified, &s.RepairRevision, &s.RepairZhTranslation, &s.CreatedAt,
+			&s.RepairDiffJSON, &s.RepairConfidence, &verified, &s.RepairRevision, &s.RepairZhTranslation, &s.CreatedAt, &s.ImportID,
 		); err != nil {
 			return nil, err
 		}

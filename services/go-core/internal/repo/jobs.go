@@ -191,7 +191,8 @@ func (r *Repository) ControlJob(ctx context.Context, id, action string) (Job, er
 				return nil
 			}
 			budget := j.PauseReason == ErrMonthlyLimit.Error() || j.PauseReason == ErrUnknownRate.Error() || j.PauseReason == ErrBudgetUnavailable.Error()
-			if j.State != "paused" || j.PauseReason != "" && j.PauseReason != "user" && !budget {
+			translation := j.JobType == SubtitleJob && (j.PauseReason == "missing_credentials" || j.PauseReason == "translation_unavailable")
+			if j.State != "paused" || j.PauseReason != "" && j.PauseReason != "user" && !budget && !translation {
 				return ErrJobConflict
 			}
 			state = "queued"

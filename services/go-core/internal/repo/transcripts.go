@@ -30,6 +30,7 @@ var ErrAudioChunkConflict = errors.New("audio chunk sequence already contains di
 const audioChunkColumns = `id, lecture_id, seq_index, start_ms, end_ms, file_path, asr_status, sha256, created_at, translation_pending != 0, asr_attempts, asr_retry_at_ms,capture_id,audio_local_only`
 
 type TranscriptSegment struct {
+	ImportID            string  `json:"import_id,omitempty"`
 	ID                  string  `json:"id"`
 	LectureID           string  `json:"lecture_id"`
 	ChunkID             string  `json:"chunk_id,omitempty"`

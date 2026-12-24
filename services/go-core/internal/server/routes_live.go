@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,12 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/asr"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/fsatomic"
-	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 )
 
@@ -349,32 +346,6 @@ func writeAudioStorageError(w http.ResponseWriter, err error) {
 }
 
 var errRecordingPending = errors.New("staged recording chunks have not been acknowledged")
-
-func (s *Server) translateAndBroadcast(ctx context.Context, lec repo.Lecture, glossary []repo.GlossaryTerm, prevSegs []repo.TranscriptSegment, segments []repo.TranscriptSegment) {
-	dsKey, ok := s.resolveChatKey()
-	if !ok || strings.TrimSpace(dsKey) == "" {
-		return
-	}
-	prevCtx := make([]string, 0, len(prevSegs))
-	for _, p := range prevSegs {
-		prevCtx = append(prevCtx, p.RawText)
-	}
-	items := make([]llm.TranslationItem, 0, len(segments))
-	for _, seg := range segments {
-		items = append(items, llm.TranslationItem{ID: seg.ID, Text: seg.RawText})
-	}
-	translated, err := s.deps.DeepSeek.TranslateSegments(ctx, dsKey, "", lec.Title, lec.CourseID, lec.ID, glossary, prevCtx, items)
-	if err != nil || len(translated) == 0 {
-		return
-	}
-	_ = s.deps.Repo.UpdateSegmentTranslations(ctx, translated)
-	for i := range segments {
-		if zh, ok := translated[segments[i].ID]; ok {
-			segments[i].ZhTranslation = zh
-			s.deps.Hub.Publish("segment", segments[i])
-		}
-	}
-}
 
 func writeAtomicAudioFile(dir, fileName string, data []byte) (string, string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {

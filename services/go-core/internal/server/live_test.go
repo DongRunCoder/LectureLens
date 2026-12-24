@@ -225,6 +225,16 @@ func TestLiveAudioChunkASRTranslationRangeAndVTTImport(t *testing.T) {
 		"content":   "WEBVTT\n\n00:00:10.000 --> 00:00:14.000\nDeterminant equals product of eigenvalues.\n",
 		"translate": false,
 	})
+	blocked := doReq(http.MethodPost, "/api/v1/lectures/"+lec.ID+"/import-transcript", vttPayload, "application/json")
+	blocked.Body.Close()
+	if blocked.StatusCode != 409 {
+		t.Fatalf("expected recording conflict: %d", blocked.StatusCode)
+	}
+	stop := doReq(http.MethodPost, "/api/v1/lectures/"+lec.ID+"/live/stop", nil, "")
+	stop.Body.Close()
+	if stop.StatusCode != 200 {
+		t.Fatal(stop.StatusCode)
+	}
 	vttResp := doReq(http.MethodPost, "/api/v1/lectures/"+lec.ID+"/import-transcript", vttPayload, "application/json")
 	vttResp.Body.Close()
 	if vttResp.StatusCode != http.StatusCreated {

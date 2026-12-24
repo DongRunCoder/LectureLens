@@ -15,6 +15,7 @@ export interface AudioChunk {
 }
 
 export interface TranscriptSegment {
+  import_id?: string;
   id: string;
   lecture_id: string;
   chunk_id?: string;
@@ -150,11 +151,15 @@ export const reprocessOfflineChunks = (ep: CoreEndpoint, lectureId: string) =>
     { method: 'POST' },
   );
 
-export const importTranscriptContent = (ep: CoreEndpoint, lectureId: string, content: string, translate = true) =>
-  liveJson<{ imported_count: number; segments: TranscriptSegment[] }>(
+export type SubtitleOptions = { request_id?: string; async?: boolean } & (
+  { mode?: 'append' } | { mode: 'replace'; replace_import_id: string }
+);
+export const importTranscriptContent = (ep: CoreEndpoint, lectureId: string, content: string, translate = true, options: SubtitleOptions = {}) =>
+  liveJson<{ imported_count: number; segments: TranscriptSegment[]; import_id?: string; job_id?: string; duplicate?: boolean }>(
     ep,
     `/api/v1/lectures/${lectureId}/import-transcript`,
-    { method: 'POST', body: JSON.stringify({ content, translate }) },
+    { method: 'POST', headers: options.async ? { Prefer: 'respond-async' } : undefined,
+      body: JSON.stringify({ content, translate, ...options, async: undefined }) },
   );
 
 export const importAudioFile = (ep: CoreEndpoint, lectureId: string, file: File, translate = true) => {
