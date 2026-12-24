@@ -25,18 +25,21 @@ type liveASRRegistry struct {
 }
 
 type liveASRTake struct {
-	translator    *asr.RealtimeTranslator
-	translations  map[string]cachedTranslation
-	id, lectureID string
-	provider      string
-	done          <-chan struct{}
-	start, stable int64
-	bytesSent     int64
-	lastActive    time.Time
-	active        bool
-	guard         func(func() error) error
-	finals        []repo.TranscriptSegment
-	audioLevels   []liveASRAudioLevel
+	translator       *asr.RealtimeTranslator
+	translations     map[string]cachedTranslation
+	id, lectureID    string
+	provider         string
+	done             <-chan struct{}
+	start, stable    int64
+	bytesSent        int64
+	lastActive       time.Time
+	active           bool
+	guard            func(func() error) error
+	finals           []repo.TranscriptSegment
+	lastFinal        repo.TranscriptSegment
+	fallbackThrough  int64
+	translationOrder []string
+	audioLevels      []liveASRAudioLevel
 }
 
 type liveASRAudioLevel struct {
@@ -46,6 +49,7 @@ type liveASRAudioLevel struct {
 }
 
 type liveASRChunkPlan struct {
+	take     *liveASRTake
 	done     <-chan struct{}
 	provider string
 	wait     bool
@@ -152,18 +156,30 @@ func (a *liveASRRegistry) addFinal(take *liveASRTake, revision uint64, seg repo.
 	if seg.StartMS < take.start || seg.EndMS <= seg.StartMS || seg.EndMS > take.start+take.bytesSent/livePCMBytesPerMS+500 {
 		return false, errors.New("invalid live ASR final audio range")
 	}
-	if last := len(take.finals) - 1; last >= 0 {
-		if take.finals[last].ID == seg.ID && take.finals[last].StartMS == seg.StartMS && take.finals[last].EndMS == seg.EndMS && take.finals[last].RawText == seg.RawText {
+	if last := take.lastFinal; last.ID != "" {
+		if last.ID == seg.ID && last.StartMS == seg.StartMS && last.EndMS == seg.EndMS && last.RawText == seg.RawText {
 			return false, nil
 		}
-		if take.finals[last].ID == seg.ID || take.finals[last].EndMS > seg.EndMS || take.finals[last].StartMS > seg.StartMS {
+		if last.ID == seg.ID || last.EndMS > seg.EndMS || last.StartMS > seg.StartMS {
 			return false, errors.New("unexpected ordering of live ASR sentence finals")
 		}
 	}
-	if len(take.finals) == 4096 {
-		return false, errors.New("live ASR task reached its sentence capacity")
+	take.lastFinal = seg
+	// A stalled spool cannot pin a complete lecture in memory. Any audio
+	// whose finals have expired must use durable ASR, never an empty plan.
+	const window = 2048
+	if len(take.finals) >= window {
+		take.fallbackThrough = max(take.fallbackThrough, take.finals[0].EndMS)
+		take.finals[0] = repo.TranscriptSegment{}
+		take.finals = take.finals[1:]
 	}
 	if take.translator != nil {
+		if len(take.translationOrder) >= window {
+			delete(take.translations, take.translationOrder[0])
+			take.translationOrder[0] = ""
+			take.translationOrder = take.translationOrder[1:]
+		}
+		take.translationOrder = append(take.translationOrder, seg.ID)
 		take.translations[seg.ID] = cachedTranslation{revision: revision, pending: true}
 	}
 	take.finals = append(take.finals, seg)
@@ -186,7 +202,7 @@ func (a *liveASRRegistry) plan(chunk repo.AudioChunk, previousThrough int64) liv
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, take := range a.takes {
-		if take.lectureID != chunk.LectureID || take.start > chunk.StartMS+2 ||
+		if take.lectureID != chunk.LectureID || take.start > chunk.StartMS+2 || take.fallbackThrough > chunk.StartMS ||
 			(!take.active && time.Since(take.lastActive) > 2*time.Minute) {
 			continue
 		}
@@ -199,7 +215,7 @@ func (a *liveASRRegistry) plan(chunk repo.AudioChunk, previousThrough int64) liv
 			}
 			continue
 		}
-		plan := liveASRChunkPlan{ready: true, guard: take.guard, provider: take.provider, done: take.done}
+		plan := liveASRChunkPlan{take: take, ready: true, guard: take.guard, provider: take.provider, done: take.done}
 		for _, seg := range take.finals {
 			if seg.EndMS <= chunk.StartMS || seg.EndMS <= previousThrough {
 				continue
@@ -275,6 +291,7 @@ func (s *Server) completeLiveASRChunk(ctx context.Context, chunk repo.AudioChunk
 	if err != nil {
 		return asr.TranscribeResult{}, nil, true, err
 	}
+	s.liveASR.committed(plan, chunk, through)
 	for _, seg := range inserted {
 		s.deps.Hub.Publish("segment", seg)
 	}
@@ -314,4 +331,39 @@ func fileAfterLiveSentence(chunk repo.AudioChunk, through int64) (string, error)
 		return "", err
 	}
 	return f.Name(), nil
+}
+
+// Only prune committed ranges. Retain a sentence crossing the WAV boundary
+// until the next file has acknowledged its tail. An earlier missing chunk
+// cannot be inferred from the arrival of a later file.
+func (a *liveASRRegistry) committed(plan liveASRChunkPlan, chunk repo.AudioChunk, through int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	t := plan.take
+	if t == nil {
+		return
+	}
+	for _, seg := range plan.segments {
+		if seg.ZhTranslation != "" || !chunk.TranslationPending {
+			delete(t.translations, seg.ID)
+		}
+	}
+	t.finals = slices.DeleteFunc(t.finals, func(seg repo.TranscriptSegment) bool {
+		if seg.StartMS < chunk.StartMS {
+			return seg.EndMS > chunk.StartMS && seg.EndMS <= through
+		}
+		return seg.EndMS <= chunk.EndMS
+	})
+}
+
+func (a *liveASRRegistry) forgetTranslations(updated map[string]bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, take := range a.takes {
+		for id, ok := range updated {
+			if ok {
+				delete(take.translations, id)
+			}
+		}
+	}
 }

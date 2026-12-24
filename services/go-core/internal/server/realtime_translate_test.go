@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dongruncoder/lecture-lens/go-core/internal/asr"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
@@ -104,6 +105,7 @@ func TestTranslationBeforeWAVAndRevisionBoundMerge(t *testing.T) {
 							Data struct {
 								ID      string `json:"sentence_id"`
 								Latency *int64 `json:"latency_ms"`
+								Start   *int64 `json:"start_ms"`
 								Text    string
 								Delta   string
 							}
@@ -122,7 +124,7 @@ func TestTranslationBeforeWAVAndRevisionBoundMerge(t *testing.T) {
 						if ev.Type != kind {
 							continue
 						}
-						if ev.Data.ID != id || id == "" || ev.Data.Latency == nil {
+						if ev.Data.ID != id || id == "" || ev.Data.Latency == nil || ev.Data.Start == nil {
 							t.Fatal(string(raw))
 						}
 						if wavFirst && kind == "asr_final_preview" {
@@ -166,5 +168,74 @@ func TestTranslationBeforeWAVAndRevisionBoundMerge(t *testing.T) {
 				t.Fatalf("%+v %v calls %d", got, err, calls.Load())
 			}
 		})
+	}
+}
+
+func TestRollingFinalWindowReleasesDurableSentences(t *testing.T) {
+	var a liveASRRegistry
+	take := &liveASRTake{active: true, lectureID: "lesson", bytesSent: 6000000 * livePCMBytesPerMS, translations: map[string]cachedTranslation{}}
+	a.add(take)
+	for i := range 5200 {
+		start := int64(i * 1000)
+		seg := repo.TranscriptSegment{ID: fmt.Sprint(i), StartMS: start, EndMS: start + 1000, RawText: "word"}
+		added, err := a.addFinal(take, 1, seg)
+		if !added || err != nil {
+			t.Fatal(i, err)
+		}
+		chunk := repo.AudioChunk{ID: seg.ID, LectureID: "lesson", StartMS: start, EndMS: start + 1000}
+		plan := a.plan(chunk, start)
+		if !plan.ready || len(plan.segments) != 1 || plan.segments[0].ID != seg.ID {
+			t.Fatal(i, plan)
+		}
+		a.committed(plan, chunk, start)
+		if added, err := a.addFinal(take, 1, seg); added || err != nil {
+			t.Fatal("duplicate", i, err)
+		}
+		if len(take.finals) > 2 {
+			t.Fatal("unbounded finals")
+		}
+	}
+}
+func TestRollingFinalWindowWhenSpoolLags(t *testing.T) {
+	var a liveASRRegistry
+	take := &liveASRTake{translator: asr.NewRealtimeTranslator(), active: true, lectureID: "lesson", bytesSent: 6000000 * livePCMBytesPerMS, translations: map[string]cachedTranslation{}}
+	a.add(take)
+	for i := range 5000 {
+		seg := repo.TranscriptSegment{ID: fmt.Sprint(i), StartMS: int64(i * 1000), EndMS: int64(i*1000 + 1000), RawText: "word"}
+		if _, err := a.addFinal(take, 1, seg); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	if len(take.finals) > 2048 || len(take.translations) > 2048 {
+		t.Fatal("unbounded stalled take")
+	}
+	if a.plan(repo.AudioChunk{LectureID: "lesson", StartMS: 0, EndMS: 1000}, 0).ready {
+		t.Fatal("lost audio was treated as silent")
+	}
+}
+
+func TestRollingFinalRetainsCrossChunkTailAndPendingTranslation(t *testing.T) {
+	var registry liveASRRegistry
+	take := &liveASRTake{active: true, lectureID: "lesson", bytesSent: 3000 * livePCMBytesPerMS, translator: asr.NewRealtimeTranslator(), translations: map[string]cachedTranslation{}}
+	registry.add(take)
+	for i, seg := range []repo.TranscriptSegment{{ID: "cross", StartMS: 400, EndMS: 1500}, {ID: "later", StartMS: 1600, EndMS: 2000}} {
+		if _, err := registry.addFinal(take, 1, seg); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	first := repo.AudioChunk{LectureID: "lesson", StartMS: 0, EndMS: 1000, TranslationPending: true}
+	registry.committed(registry.plan(first, 0), first, 0)
+	if len(take.finals) != 2 || !registry.translation("cross", 1).pending {
+		t.Fatal("lost tail")
+	}
+	next := repo.AudioChunk{LectureID: "lesson", StartMS: 1000, EndMS: 2000}
+	plan := registry.plan(next, 1500)
+	if len(plan.segments) != 1 || plan.segments[0].ID != "later" {
+		t.Fatal("repeated tail")
+	}
+	registry.committed(plan, next, 1500)
+	registry.forgetTranslations(map[string]bool{"cross": true})
+	if len(take.finals) != 0 || len(take.translations) != 0 {
+		t.Fatal("failed to release durable items")
 	}
 }

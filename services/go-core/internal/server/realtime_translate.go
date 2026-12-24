@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -60,27 +59,16 @@ func (s *Server) translateFinals(ctx context.Context, take *liveASRTake, state L
 		items = append(items, llm.TranslationItem{ID: item.ID, Text: item.Text})
 	}
 	// The translator owns the shared timeout for the complete provider chain.
-	var raw strings.Builder
-	shown := make(map[string]string)
+	var stream llm.TranslationStream
+	shown := make(map[string]bool)
 	ctx = llm.WithStream(ctx, "live_translate", func(d llm.Delta) error {
-		if d.Content == "" {
-			return nil
-		}
-		raw.WriteString(d.Content)
+		changes := stream.Push(d.Content)
 		for _, item := range batch {
-			// Require the echoed ID before attributing a partial JSON field to a sentence.
-			_, tail, found := strings.Cut(raw.String(), `"`+item.ID+`"`)
-			if !found {
-				continue
-			}
-			tail, _, _ = strings.Cut(tail, "}")
-			zh := llm.StringField(tail, "zh")
-			if strings.HasPrefix(zh, shown[item.ID]) && len(zh) > len(shown[item.ID]) {
-				delta := zh[len(shown[item.ID]):]
+			if delta := changes[item.ID]; delta != "" {
 				if err := s.publishTranslation(take, item, delta, false); err != nil {
 					return err
 				}
-				shown[item.ID] = zh
+				shown[item.ID] = true
 			}
 		}
 		return nil
@@ -94,7 +82,7 @@ func (s *Server) translateFinals(ctx context.Context, take *liveASRTake, state L
 		if zh == "" || utf8.RuneCountInString(zh) > 4000 {
 			continue
 		}
-		if shown[item.ID] == "" {
+		if !shown[item.ID] {
 			_ = s.publishTranslation(take, item, zh, false)
 		}
 		_ = s.publishTranslation(take, item, zh, true)
@@ -104,12 +92,14 @@ func (s *Server) translateFinals(ctx context.Context, take *liveASRTake, state L
 func (s *Server) publishTranslation(take *liveASRTake, item asr.Sentence, text string, final bool) error {
 	return s.deps.Vault.GuardLive(take.done, &item.Revision, func() error {
 		event := "asr_translation_delta"
-		data := map[string]any{"lecture_id": take.lectureID, "sentence_id": item.ID, "latency_ms": time.Since(item.Received).Milliseconds(), "text": text}
+		data := map[string]any{"lecture_id": take.lectureID, "sentence_id": item.ID, "start_ms": item.StartMS, "end_ms": item.EndMS, "latency_ms": time.Since(item.Received).Milliseconds(), "text": text}
 		if final {
 			event = "asr_translation_final"
 			data["zh_translation"] = text
 			s.liveASR.mu.Lock()
-			take.translations[item.ID] = cachedTranslation{revision: item.Revision, text: text}
+			if entry, ok := take.translations[item.ID]; ok && entry.revision == item.Revision {
+				take.translations[item.ID] = cachedTranslation{revision: item.Revision, text: text}
+			}
 			s.liveASR.mu.Unlock()
 		} else {
 			data["delta"] = text

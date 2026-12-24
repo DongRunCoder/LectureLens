@@ -358,6 +358,7 @@ func (s *Server) translateAudioChunk(ctx context.Context, chunk repo.AudioChunk)
 	if err != nil {
 		return false
 	}
+	s.liveASR.forgetTranslations(updated)
 	if len(updated) == 0 {
 		return !pending || waiting || !ok
 	}

@@ -1,5 +1,16 @@
 import type { CoreEndpoint } from './desktop';
 
+export interface LiveTranslationEvent {
+  lecture_id: string;
+  sentence_id: string;
+  start_ms?: number;
+  end_ms?: number;
+  latency_ms: number;
+  text: string;
+  delta?: string;
+  zh_translation?: string;
+}
+
 export interface JobProgress {
   job_id: string;
   job_type: string;
