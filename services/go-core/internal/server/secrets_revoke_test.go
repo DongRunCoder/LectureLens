@@ -54,7 +54,7 @@ func TestSecretRevocationClearsFallbackAliasesImmediately(t *testing.T) {
 		t.Fatalf("duplicate fixture setup failed: %+v", configured)
 	}
 	cleared = syncTestSecrets(t, handler, `{"deepseek":""}`)
-	if cleared.DeepSeek || !cleared.Vision || !cleared.EmbeddingViaQwen || len(cleared.ChatChain) != 1 || cleared.ChatChain[0] != "qwen" {
+	if cleared.DeepSeek || !cleared.Vision || cleared.EmbeddingViaQwen || !cleared.Embedding || len(cleared.ChatChain) != 1 || cleared.ChatChain[0] != "qwen" {
 		t.Fatalf("specific revocation affected an independent fallback: %+v", cleared)
 	}
 }

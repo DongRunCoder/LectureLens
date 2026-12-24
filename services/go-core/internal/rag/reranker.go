@@ -18,21 +18,20 @@ type RetrievalMeta struct {
 	Candidates int    `json:"candidates"`
 }
 type rankRoute struct {
-	route llm.Route
-	key   string
+	revoked <-chan struct{}
+	route   llm.Route
+	key     string
 }
 
 func (e *Engine) SetReranker(v *secrets.Vault) {
 	e.rankRoutes = func() []rankRoute {
-		if !v.Settings().RerankEnabled {
-			return nil
-		}
+		sf, vision, revoked := v.CaptureRerankerKeys()
 		var routes []rankRoute
-		if k, ok := v.Get(secrets.ProviderSiliconFlow); ok {
-			routes = append(routes, rankRoute{llm.Route{Capability: "rerank", Provider: "siliconflow", BaseURL: secrets.DefaultSiliconFlowBaseURL + "/rerank", Model: "BAAI/bge-reranker-v2-m3"}, k})
+		if k := sf; k != "" {
+			routes = append(routes, rankRoute{revoked, llm.Route{Capability: "rerank", Provider: "siliconflow", BaseURL: secrets.DefaultSiliconFlowBaseURL + "/rerank", Model: "BAAI/bge-reranker-v2-m3"}, k})
 		}
-		if k, ok := v.Get(secrets.ProviderVision); ok {
-			routes = append(routes, rankRoute{llm.Route{Capability: "rerank", Provider: "qwen", BaseURL: "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank", Model: "gte-rerank-v2"}, k})
+		if k := vision; k != "" {
+			routes = append(routes, rankRoute{revoked, llm.Route{Capability: "rerank", Provider: "qwen", BaseURL: "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank", Model: "gte-rerank-v2"}, k})
 		}
 		return routes
 	}
@@ -78,6 +77,20 @@ func (e *Engine) rerank(ctx context.Context, query string, hits []HybridHit, opt
 func (e *Engine) callRank(ctx context.Context, t rankRoute, data []byte, n int, hits []HybridHit) []HybridHit {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
+	if t.revoked != nil {
+		select {
+		case <-t.revoked:
+			return nil
+		default:
+		}
+		go func() {
+			select {
+			case <-t.revoked:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
 	req, err := http.NewRequestWithContext(ctx, "POST", t.route.BaseURL, bytes.NewReader(data))
 	if err != nil {
 		return nil
@@ -116,6 +129,11 @@ func (e *Engine) callRank(ctx context.Context, t rankRoute, data []byte, n int, 
 		seen[*r.Index] = true
 		h.RerankScore = r.Score
 		out = append(out, h)
+	}
+	select {
+	case <-t.revoked:
+		return nil
+	default:
 	}
 	return out
 }

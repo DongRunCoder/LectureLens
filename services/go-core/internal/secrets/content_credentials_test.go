@@ -103,3 +103,35 @@ func TestBailianASRCredentialRevocationCancelsCurrentStream(t *testing.T) {
 		t.Fatal("independent Deepgram credential was removed")
 	}
 }
+
+func TestBailianInheritedCredentialsRespectSourceAndRevocation(t *testing.T) {
+	v := NewVault()
+	shared, empty, other := "fixture-shared", "", "fixture-new"
+	v.Apply(Patch{Vision: &shared})
+	inherited, guard := v.CaptureBailianASRCredentials()
+	if !v.Status().BailianASRReusingVision || v.Status().BailianASRWorkspace != "default" || !inherited.Configured() || inherited.Workspace != "default" || inherited.Region != "cn-beijing" || inherited.APIKey != shared {
+		t.Fatal("no inherited route")
+	}
+	v.Apply(Patch{Vision: &other})
+	select {
+	case <-inherited.Done:
+	default:
+		t.Fatal("stale route not canceled")
+	}
+	if guard(func() error { return nil }) == nil {
+		t.Fatal("stale result")
+	}
+	ws := "explicit"
+	v.Apply(Patch{BailianASR: &other, BailianASRWorkspace: &ws})
+	explicit, _ := v.CaptureBailianASRCredentials()
+	v.Apply(Patch{Vision: &empty})
+	current, _ := v.CaptureBailianASRCredentials()
+	if current != explicit || !current.Configured() {
+		t.Fatal("explicit key linked by value")
+	}
+	v.Apply(Patch{Vision: &shared})
+	v.Apply(Patch{BailianASR: &empty})
+	if v.Status().BailianASRConfigured || !v.Status().Vision {
+		t.Fatal("revocation fell through")
+	}
+}

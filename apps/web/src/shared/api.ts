@@ -42,6 +42,7 @@ export interface SystemStatus {
     vision: boolean;
     cloud_asr: boolean;
     bailian_asr_configured?: boolean;
+    bailian_asr_reusing_vision?: boolean;
     bailian_asr_workspace?: string;
     bailian_asr_region?: string;
     embedding?: boolean;

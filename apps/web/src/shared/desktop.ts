@@ -9,6 +9,8 @@ export interface SecretPayload {
   vision?: string;
   cloud_asr?: string;
   bailian_asr?: string;
+  bailian_asr_reuse_disabled?: boolean;
+  siliconflow_reuse_disabled?: boolean;
   bailian_asr_workspace?: string;
   bailian_asr_region?: string;
   embedding?: string;

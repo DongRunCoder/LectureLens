@@ -58,7 +58,7 @@ function cleanNonSecretField(key: (typeof settingFields)[number], value: string 
 }
 
 function applyOptions(dst: SecretPayload, src: SecretPayload) {
-  for (const name of ['local_llm_enabled', 'rerank_enabled'] as const) {
+  for (const name of ['local_llm_enabled', 'rerank_enabled', 'siliconflow_reuse_disabled', 'bailian_asr_reuse_disabled'] as const) {
     if (typeof src[name] === 'boolean') dst[name] = src[name];
   }
   const n = src.local_llm_num_ctx;
@@ -133,16 +133,6 @@ export class SecretStore {
     const current = this.read();
     const merged = { ...current };
     applyOptions(merged, patch);
-    const revoked = new Set<string>();
-    for (const key of keyFields) {
-      if (typeof patch[key] === 'string' && patch[key].trim() === '' && current[key]) revoked.add(current[key]);
-    }
-    if (typeof patch.siliconflow === 'string' && patch.siliconflow.trim() === '' && current.embedding && /siliconflow/i.test(current.embedding_base_url ?? '')) {
-      revoked.add(current.embedding);
-    }
-    if (typeof patch.vision === 'string' && patch.vision.trim() === '' && current.embedding && /dashscope/i.test(current.embedding_base_url ?? '')) {
-      revoked.add(current.embedding);
-    }
     for (const key of keyFields) {
       const value = patch[key];
       if (typeof value !== 'string') continue;
@@ -161,15 +151,22 @@ export class SecretStore {
       if (cleaned) merged[key] = cleaned;
       else if (key === 'custom_llm_base_url' || key === 'embedding_base_url') throw new Error('自定义模型地址必须是有效的公网 HTTPS 地址。');
     }
-    for (const key of keyFields) {
-      if (merged[key] && revoked.has(merged[key])) delete merged[key];
-    }
-
     if (merged.embedding_base_url !== current.embedding_base_url && patch.embedding === undefined) delete merged.embedding;
     if (merged.custom_llm_base_url !== current.custom_llm_base_url && patch.custom_llm_api_key === undefined) {
       delete merged.custom_llm_api_key;
     }
 
+    // A user can revoke an inherited capability without deleting the source key.
+    // Never infer ownership from equal plaintext values.
+    const canReuseSF = merged.embedding && /^https:\/\/api\.siliconflow\.cn\/v1(?:\/embeddings)?\/?$/i.test(merged.embedding_base_url ?? '');
+    for (const [key, source, allowed, disabled] of [
+      ['siliconflow', 'embedding', canReuseSF, 'siliconflow_reuse_disabled'],
+      ['bailian_asr', 'vision', merged.vision, 'bailian_asr_reuse_disabled'],
+    ] as const) {
+      if (!allowed || merged[key] || merged[source] !== current[source]) delete merged[disabled];
+      if (allowed && patch[key]?.trim() === '' && patch[source] === undefined) merged[disabled] = true;
+      if (allowed && typeof patch[disabled] === 'boolean') merged[disabled] = patch[disabled];
+    }
     return this.persist(merged, current, patch);
   }
 
@@ -199,6 +196,8 @@ export class SecretStore {
       .map(key => [key, merged[key] ?? ''])) as SecretPayload;
     if (backup) Object.assign(syncPayload, { local_llm_enabled: false, local_llm_num_ctx: 8192, rerank_enabled: false });
     applyOptions(syncPayload, merged);
+    syncPayload.siliconflow_reuse_disabled = !!merged.siliconflow_reuse_disabled;
+    syncPayload.bailian_asr_reuse_disabled = !!merged.bailian_asr_reuse_disabled;
     return { encryptedWithOS, syncPayload };
   }
 }

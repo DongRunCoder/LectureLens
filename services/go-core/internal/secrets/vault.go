@@ -65,6 +65,7 @@ type RouteTarget struct {
 }
 
 type Status struct {
+	BailianASRReusingVision bool     `json:"bailian_asr_reusing_vision"`
 	DeepSeek                bool     `json:"deepseek"`
 	SiliconFlow             bool     `json:"siliconflow"`
 	Vision                  bool     `json:"vision"`
@@ -87,61 +88,65 @@ type Status struct {
 // Vault keeps API keys strictly in memory for the current Go Core session.
 // Keys are never persisted to SQLite, logs, or echoed back over HTTP.
 type Vault struct {
-	systemProxies       map[string]string
-	settings            Settings
-	local               LocalInfo
-	asrDone             chan struct{}
-	mu                  sync.RWMutex
-	keys                map[Provider]string
-	chatRevision        uint64
-	embeddingRevision   uint64
-	ocrRevision         uint64
-	asrRevision         uint64
-	bailianASRRevision  uint64
-	bailianASRDone      chan struct{}
-	bailianASRWorkspace string
-	bailianASRRegion    string
-	embeddingBaseURL    string
-	embeddingModel      string
-	canvasBaseURL       string
+	sfReuseDisabled, bailianReuseDisabled bool
+	rankDone                              chan struct{}
+	systemProxies                         map[string]string
+	settings                              Settings
+	local                                 LocalInfo
+	asrDone                               chan struct{}
+	mu                                    sync.RWMutex
+	keys                                  map[Provider]string
+	chatRevision                          uint64
+	embeddingRevision                     uint64
+	ocrRevision                           uint64
+	asrRevision                           uint64
+	bailianASRRevision                    uint64
+	bailianASRDone                        chan struct{}
+	bailianASRWorkspace                   string
+	bailianASRRegion                      string
+	embeddingBaseURL                      string
+	embeddingModel                        string
+	canvasBaseURL                         string
 }
 
 // Patch distinguishes omitted fields from explicit deletion by an empty value.
 type Patch struct {
-	SystemProxies         map[string]string `json:"system_proxies"`
-	CustomLLMAPIKey       *string           `json:"custom_llm_api_key"`
-	DeepSeekChatModel     *string           `json:"deepseek_chat_model"`
-	DeepSeekReasonerModel *string           `json:"deepseek_reasoner_model"`
-	DeepSeekOCRModel      *string           `json:"deepseek_ocr_model"`
-	SiliconFlowChatModel  *string           `json:"siliconflow_chat_model"`
-	SiliconFlowOCRModel   *string           `json:"siliconflow_ocr_model"`
-	DashScopeChatModel    *string           `json:"dashscope_chat_model"`
-	DashScopeOCRModel     *string           `json:"dashscope_ocr_model"`
-	CustomLLMBaseURL      *string           `json:"custom_llm_base_url"`
-	CustomLLMModel        *string           `json:"custom_llm_model"`
-	LocalLLMBaseURL       *string           `json:"local_llm_base_url"`
-	LocalLLMModel         *string           `json:"local_llm_model"`
-	ProxyMode             *string           `json:"proxy_mode"`
-	ProxyURL              *string           `json:"proxy_url"`
-	LocalLLMEnabled       *bool             `json:"local_llm_enabled"`
-	LocalLLMNumCtx        *int              `json:"local_llm_num_ctx"`
-	RerankEnabled         *bool             `json:"rerank_enabled"`
-	DeepSeek              *string           `json:"deepseek"`
-	SiliconFlow           *string           `json:"siliconflow"`
-	Vision                *string           `json:"vision"`
-	CloudASR              *string           `json:"cloud_asr"`
-	BailianASR            *string           `json:"bailian_asr"`
-	BailianASRWorkspace   *string           `json:"bailian_asr_workspace"`
-	BailianASRRegion      *string           `json:"bailian_asr_region"`
-	Embedding             *string           `json:"embedding"`
-	EmbeddingBaseURL      *string           `json:"embedding_base_url"`
-	EmbeddingModel        *string           `json:"embedding_model"`
-	CanvasToken           *string           `json:"canvas_token"`
-	CanvasBaseURL         *string           `json:"canvas_base_url"`
+	SiliconFlowReuseDisabled *bool             `json:"siliconflow_reuse_disabled"`
+	BailianASRReuseDisabled  *bool             `json:"bailian_asr_reuse_disabled"`
+	SystemProxies            map[string]string `json:"system_proxies"`
+	CustomLLMAPIKey          *string           `json:"custom_llm_api_key"`
+	DeepSeekChatModel        *string           `json:"deepseek_chat_model"`
+	DeepSeekReasonerModel    *string           `json:"deepseek_reasoner_model"`
+	DeepSeekOCRModel         *string           `json:"deepseek_ocr_model"`
+	SiliconFlowChatModel     *string           `json:"siliconflow_chat_model"`
+	SiliconFlowOCRModel      *string           `json:"siliconflow_ocr_model"`
+	DashScopeChatModel       *string           `json:"dashscope_chat_model"`
+	DashScopeOCRModel        *string           `json:"dashscope_ocr_model"`
+	CustomLLMBaseURL         *string           `json:"custom_llm_base_url"`
+	CustomLLMModel           *string           `json:"custom_llm_model"`
+	LocalLLMBaseURL          *string           `json:"local_llm_base_url"`
+	LocalLLMModel            *string           `json:"local_llm_model"`
+	ProxyMode                *string           `json:"proxy_mode"`
+	ProxyURL                 *string           `json:"proxy_url"`
+	LocalLLMEnabled          *bool             `json:"local_llm_enabled"`
+	LocalLLMNumCtx           *int              `json:"local_llm_num_ctx"`
+	RerankEnabled            *bool             `json:"rerank_enabled"`
+	DeepSeek                 *string           `json:"deepseek"`
+	SiliconFlow              *string           `json:"siliconflow"`
+	Vision                   *string           `json:"vision"`
+	CloudASR                 *string           `json:"cloud_asr"`
+	BailianASR               *string           `json:"bailian_asr"`
+	BailianASRWorkspace      *string           `json:"bailian_asr_workspace"`
+	BailianASRRegion         *string           `json:"bailian_asr_region"`
+	Embedding                *string           `json:"embedding"`
+	EmbeddingBaseURL         *string           `json:"embedding_base_url"`
+	EmbeddingModel           *string           `json:"embedding_model"`
+	CanvasToken              *string           `json:"canvas_token"`
+	CanvasBaseURL            *string           `json:"canvas_base_url"`
 }
 
 func NewVault() *Vault {
-	return &Vault{settings: Settings{RerankEnabled: true, LocalLLMEnabled: true, LocalLLMNumCtx: 8192, ProxyMode: "follow_system"}, asrDone: make(chan struct{}),
+	return &Vault{rankDone: make(chan struct{}), settings: Settings{RerankEnabled: true, LocalLLMEnabled: true, LocalLLMNumCtx: 8192, ProxyMode: "follow_system"}, asrDone: make(chan struct{}),
 		keys:             make(map[Provider]string),
 		bailianASRDone:   make(chan struct{}),
 		bailianASRRegion: DefaultBailianASRRegion,
@@ -155,6 +160,7 @@ func (v *Vault) Set(provider Provider, value string) {
 	defer v.mu.Unlock()
 	previous := v.credentialStateLocked()
 	v.setLocked(provider, value)
+	v.updateReuseLocked(provider, value)
 	v.trackCredentialChangesLocked(previous)
 }
 
@@ -167,8 +173,21 @@ func (v *Vault) setLocked(provider Provider, value string) {
 	v.keys[provider] = trimmed
 }
 
-// Apply updates keys and their associated endpoints together. Removing a key
-// clears duplicate copies that would otherwise reactivate it through failover.
+func (v *Vault) updateReuseLocked(provider Provider, value string) {
+	switch provider {
+	case ProviderSiliconFlow:
+		v.sfReuseDisabled = strings.TrimSpace(value) == ""
+	case ProviderBailianASR:
+		v.bailianReuseDisabled = strings.TrimSpace(value) == ""
+	case ProviderVision:
+		v.bailianReuseDisabled = false
+	case ProviderEmbedding:
+		v.sfReuseDisabled = false
+	}
+}
+
+// Apply updates keys and their associated endpoints together. Identical
+// strings supplied for independent capabilities have independent lifetimes.
 func (v *Vault) Apply(patch Patch) (status Status, cloudASRChanged bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -190,41 +209,30 @@ func (v *Vault) Apply(patch Patch) (status Status, cloudASRChanged bool) {
 		{ProviderBailianASR, patch.BailianASR}, {ProviderCustom, patch.CustomLLMAPIKey},
 		{ProviderEmbedding, patch.Embedding}, {ProviderCanvasToken, patch.CanvasToken},
 	}
-	complete := patch.EmbeddingBaseURL != nil && patch.EmbeddingModel != nil && patch.CanvasBaseURL != nil
-	for _, item := range updates {
-		// v19 desktop snapshots predate the optional custom provider.
-		if item.provider == ProviderCustom && item.value == nil && v.keys[ProviderCustom] == "" {
-			continue
-		}
-		complete = complete && item.value != nil
-	}
-	revoked := make(map[string]bool)
-	if !complete {
-		// Partial callers can remove a provider without knowing all the persisted
-		// aliases. A full desktop snapshot already resolves copies against disk.
-		for _, item := range updates {
-			if item.value != nil && strings.TrimSpace(*item.value) == "" && v.keys[item.provider] != "" {
-				revoked[v.keys[item.provider]] = true
-			}
-		}
-		if fallback := v.keys[ProviderEmbedding]; fallback != "" && patch.Embedding == nil {
-			switch provider, _ := detectEmbeddingProvider(v.embeddingBaseURL); provider {
-			case "siliconflow":
-				revoked[fallback] = revoked[fallback] || patch.SiliconFlow != nil && strings.TrimSpace(*patch.SiliconFlow) == ""
-			case "qwen":
-				revoked[fallback] = revoked[fallback] || patch.Vision != nil && strings.TrimSpace(*patch.Vision) == ""
-			}
-		}
-	}
+	// Legacy complete snapshots include empty override fields for all providers.
+	// Partial requests can revoke an alias without destroying its source.
 	for _, item := range updates {
 		if item.value != nil {
 			v.setLocked(item.provider, *item.value)
 		}
 	}
-	for provider, key := range v.keys {
-		if revoked[key] {
-			delete(v.keys, provider)
-		}
+	if patch.Vision != nil {
+		v.bailianReuseDisabled = false
+	}
+	if patch.Embedding != nil {
+		v.sfReuseDisabled = false
+	}
+	if patch.BailianASR != nil && patch.Vision == nil {
+		v.updateReuseLocked(ProviderBailianASR, *patch.BailianASR)
+	}
+	if patch.SiliconFlow != nil && patch.Embedding == nil {
+		v.updateReuseLocked(ProviderSiliconFlow, *patch.SiliconFlow)
+	}
+	if patch.BailianASRReuseDisabled != nil {
+		v.bailianReuseDisabled = *patch.BailianASRReuseDisabled
+	}
+	if patch.SiliconFlowReuseDisabled != nil {
+		v.sfReuseDisabled = *patch.SiliconFlowReuseDisabled
 	}
 	if patch.EmbeddingBaseURL != nil && !LooksLikeSecret(*patch.EmbeddingBaseURL) {
 		next := strings.TrimRight(strings.TrimSpace(*patch.EmbeddingBaseURL), "/")
@@ -323,12 +331,21 @@ func (v *Vault) siliconFlowKeyLocked() string {
 		return k
 	}
 	// Seamless compatibility: if user placed their SiliconFlow key into the dedicated embedding field.
-	if isVendorBase(v.embeddingBaseURL, DefaultSiliconFlowBaseURL) {
+	if !v.sfReuseDisabled && isVendorBase(v.embeddingBaseURL, DefaultSiliconFlowBaseURL) {
 		if k := v.keys[ProviderEmbedding]; k != "" {
 			return k
 		}
 	}
 	return ""
+}
+
+func (v *Vault) CaptureRerankerKeys() (string, string, <-chan struct{}) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if !v.settings.RerankEnabled {
+		return "", "", v.rankDone
+	}
+	return v.siliconFlowKeyLocked(), v.keys[ProviderVision], v.rankDone
 }
 
 func (v *Vault) ResolveSiliconFlowKey() (string, bool) {
@@ -430,9 +447,10 @@ func (v *Vault) ocrCredentialsLocked() OCRCredentials {
 }
 
 type BailianASRCredentials struct {
-	APIKey    string `json:"-"`
-	Workspace string
-	Region    string
+	ReusingVision bool
+	APIKey        string `json:"-"`
+	Workspace     string
+	Region        string
 	// Done closes as soon as the snapshot is superseded by a key or endpoint change.
 	Done <-chan struct{} `json:"-"`
 }
@@ -442,13 +460,20 @@ func (c BailianASRCredentials) Configured() bool {
 }
 
 func (v *Vault) bailianASRCredentialsLocked() BailianASRCredentials {
+	key, workspace := v.keys[ProviderBailianASR], v.bailianASRWorkspace
+	inherited := key == "" && !v.bailianReuseDisabled && v.keys[ProviderVision] != ""
+	if inherited {
+		key = v.keys[ProviderVision]
+		workspace = cmp.Or(workspace, "default")
+	}
 	return BailianASRCredentials{
-		APIKey: v.keys[ProviderBailianASR], Workspace: v.bailianASRWorkspace,
+		ReusingVision: inherited, APIKey: key, Workspace: workspace,
 		Region: v.bailianASRRegion, Done: v.bailianASRDone,
 	}
 }
 
 type credentialState struct {
+	rerank                     bool
 	chat, reasoning, embedding []RouteTarget
 	ocr                        OCRCredentials
 	asr                        string
@@ -456,7 +481,7 @@ type credentialState struct {
 }
 
 func (v *Vault) credentialStateLocked() credentialState {
-	return credentialState{
+	return credentialState{rerank: v.settings.RerankEnabled,
 		chat: v.chatChainLocked("deepseek-chat"), reasoning: v.chatChainLocked("deepseek-reasoner"), embedding: v.embeddingChainLocked(),
 		ocr: v.ocrCredentialsLocked(), asr: v.keys[ProviderCloudASR],
 		bailianASR: v.bailianASRCredentialsLocked(),
@@ -470,7 +495,12 @@ func (v *Vault) trackCredentialChangesLocked(previous credentialState) {
 	if !slices.Equal(previous.embedding, v.embeddingChainLocked()) {
 		v.embeddingRevision++
 	}
-	if previous.ocr != v.ocrCredentialsLocked() {
+	ocr := v.ocrCredentialsLocked()
+	if previous.rerank != v.settings.RerankEnabled || previous.ocr.SiliconFlow != ocr.SiliconFlow || previous.ocr.Vision != ocr.Vision {
+		close(v.rankDone)
+		v.rankDone = make(chan struct{})
+	}
+	if previous.ocr != ocr {
 		v.ocrRevision++
 	}
 	if previous.asr != v.keys[ProviderCloudASR] {
@@ -727,13 +757,15 @@ func (v *Vault) statusLocked() Status {
 	viaSF := !hasDedEmbed && len(embTargets) > 0 && embTargets[0].Provider == "siliconflow"
 	viaQwen := !hasDedEmbed && len(embTargets) > 0 && embTargets[0].Provider == "qwen"
 
+	bailian := v.bailianASRCredentialsLocked()
 	return Status{
+		BailianASRReusingVision: bailian.ReusingVision,
 		DeepSeek:                hasDS,
 		SiliconFlow:             hasSF,
 		Vision:                  hasQwen,
 		CloudASR:                hasASR,
-		BailianASRConfigured:    v.bailianASRCredentialsLocked().Configured(),
-		BailianASRWorkspace:     v.bailianASRWorkspace,
+		BailianASRConfigured:    bailian.Configured(),
+		BailianASRWorkspace:     bailian.Workspace,
 		BailianASRRegion:        v.bailianASRRegion,
 		Embedding:               len(embTargets) > 0,
 		EmbeddingViaQwen:        viaQwen,

@@ -53,10 +53,11 @@ test('revocation persists across desktop sessions and emits explicit Go Core del
     const result = store.save({ siliconflow: '', embedding_base_url: '', embedding_model: '' });
     assert.equal(result.encryptedWithOS, true);
     assert.deepEqual(result.syncPayload, {
-      deepseek: '', siliconflow: '', vision: retained, cloud_asr: '', bailian_asr: '', embedding: '', canvas_token: '',
+      bailian_asr_reuse_disabled: false, siliconflow_reuse_disabled: false,
+      deepseek: key, siliconflow: '', vision: retained, cloud_asr: '', bailian_asr: '', embedding: '', canvas_token: '',
       embedding_base_url: '', embedding_model: '', canvas_base_url: '', bailian_asr_workspace: '', bailian_asr_region: '',
     });
-    assert.deepEqual(new SecretStore(dir).load(), { vision: retained });
+    assert.deepEqual(new SecretStore(dir).load(), { deepseek: key, vision: retained });
     assert.doesNotMatch(readFileSync(join(dir, 'secrets.enc'), 'utf8'), /sk-fixture/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -127,4 +128,20 @@ test('a session without OS storage never writes plaintext', t => {
   assert.equal(store.status().state, 'memory');
   assert.equal(store.load().deepseek, 'memory-only');
   assert.deepEqual(readdirSync(dir), []);
+});
+
+test('revoking inherited capabilities preserves independent keys after restart', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lecture-lens-sources-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const s = new SecretStore(dir);
+  s.save({ vision: 'same', embedding: 'same', embedding_base_url: 'https://api.siliconflow.cn/v1' });
+  s.save({ siliconflow: '', bailian_asr: '' });
+  const disk = new SecretStore(dir).load();
+  assert.equal(disk.vision, 'same');
+  assert.equal(disk.embedding, 'same');
+  assert.equal(disk.siliconflow_reuse_disabled, true);
+  assert.equal(disk.bailian_asr_reuse_disabled, true);
+  const saved = s.save({ vision: 'new', embedding: 'new' });
+  assert.equal(saved.syncPayload.siliconflow_reuse_disabled, false);
+  assert.equal(saved.syncPayload.bailian_asr_reuse_disabled, false);
 });
