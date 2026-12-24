@@ -3,6 +3,8 @@ import type { CoreEndpoint } from './desktop';
 import type { TranscriptSegment } from './liveApi';
 
 export interface DocumentItem {
+  extraction_revision?: number;
+  extraction_source?: 'saved' | 'model' | 'local' | 'local_fallback';
   revision?: number;
   is_active?: boolean;
   replace_document_id?: string;

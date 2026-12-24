@@ -7,6 +7,9 @@ import tempfile
 assert importlib.util.find_spec("torch") is None, "PyTorch must not be bundled"
 import httpx
 import socksio
+import pillow_heif
+
+assert pillow_heif.libheif_info()["decoders"], "HEIC decoder missing"
 
 assert importlib.util.find_spec("pytest") is None, "Development packages must not be bundled"
 with httpx.Client(trust_env=False, proxy="socks5://127.0.0.1:1080"):

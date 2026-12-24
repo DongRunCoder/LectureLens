@@ -148,6 +148,9 @@ func (r *Repository) ReplaceDocumentExamItems(ctx context.Context, courseID, doc
 			return ErrNotFound
 		}
 		saved, err = replaceDocumentExamItems(ctx, tx, courseID, documentID, items)
+		if err == nil {
+			_, err = tx.ExecContext(ctx, `UPDATE documents SET extraction_revision=revision,extraction_source='saved' WHERE id=?`, documentID)
+		}
 		return err
 	})
 	return saved, err
@@ -359,4 +362,55 @@ func (r *Repository) ListCourseSegments(ctx context.Context, courseID string, li
 		out = append(out, s)
 	}
 	return out, rows.Err()
+}
+
+// Reuse an existing extraction even when a caller still has an old copy of
+// the same document. Never hold a database transaction during a model call.
+func (r *Repository) ExtractDocumentOnce(ctx context.Context, d Document, build func() ([]ExamItem, string)) ([]ExamItem, error) {
+	for {
+		done := make(chan struct{})
+		prior, loaded := r.extractionClaims.LoadOrStore(d.ID, done)
+		if !loaded {
+			defer func() { r.extractionClaims.Delete(d.ID); close(done) }()
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-prior.(chan struct{}):
+		}
+	}
+	current, err := r.GetDocument(ctx, d.ID)
+	if err != nil {
+		return nil, err
+	}
+	if d.Revision != current.Revision || current.CourseID != d.CourseID || current.ParseStatus != "ready" || !current.IsActive {
+		return nil, ErrJobConflict
+	}
+	saved := []ExamItem{}
+	items, err := r.ListCourseExamItems(ctx, d.CourseID)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range items {
+		if item.DocumentID == d.ID {
+			saved = append(saved, item)
+		}
+	}
+	if len(saved) > 0 || current.ExtractionRevision == current.Revision {
+		return saved, nil
+	}
+	candidates, source := build()
+	err = r.store.WriteDurableTx(ctx, func(tx *sql.Tx) error {
+		result, e := tx.ExecContext(ctx, `UPDATE documents SET extraction_revision=revision,extraction_source=? WHERE id=? AND course_id=? AND revision=? AND is_active=1 AND parse_status='ready' AND extraction_revision!=revision AND NOT EXISTS(SELECT 1 FROM exam_items WHERE document_id=documents.id)`, source, d.ID, d.CourseID, d.Revision)
+		if e != nil {
+			return e
+		}
+		if n, _ := result.RowsAffected(); n != 1 {
+			return ErrJobConflict
+		}
+		saved, e = replaceDocumentExamItems(ctx, tx, d.CourseID, d.ID, candidates)
+		return e
+	})
+	return saved, err
 }

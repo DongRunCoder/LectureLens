@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -60,8 +61,9 @@ type Bookmark struct {
 }
 
 type Repository struct {
-	usageFailures atomic.Uint64
-	store         *db.Store
+	usageFailures    atomic.Uint64
+	extractionClaims sync.Map
+	store            *db.Store
 }
 
 func New(store *db.Store) *Repository {
@@ -202,6 +204,9 @@ func (r *Repository) DeleteCourse(ctx context.Context, id string) error {
 		if err := ensureNotRecording(ctx, tx, `SELECT EXISTS(SELECT 1 FROM lectures WHERE status = 'recording' AND course_id = ?)`, id); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE job_type='snapshot_ocr' AND target_id IN(SELECT s.id FROM snapshots s JOIN lectures l ON l.id=s.lecture_id WHERE l.course_id=?)`, id); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM courses WHERE id = ?`, id)
 		if err != nil {
 			return err
@@ -286,6 +291,9 @@ func (r *Repository) DeleteLecture(ctx context.Context, id string) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM documents WHERE lecture_id = ? AND course_id = (SELECT course_id FROM lectures WHERE id = ?)`, id, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE job_type='snapshot_ocr' AND target_id IN(SELECT id FROM snapshots WHERE lecture_id=?)`, id); err != nil {
 			return err
 		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM lectures WHERE id = ?`, id)

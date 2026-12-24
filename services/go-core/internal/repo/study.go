@@ -3,20 +3,27 @@ package repo
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 )
 
+const SnapshotJob = "snapshot_ocr"
+
 type Snapshot struct {
-	ID          string `json:"id"`
-	LectureID   string `json:"lecture_id"`
-	TimestampMS int64  `json:"timestamp_ms"`
-	ImagePath   string `json:"image_path"`
-	OCRMarkdown string `json:"ocr_markdown"`
-	ParseSource string `json:"parse_source"`
-	CreatedAt   string `json:"created_at"`
+	ProcessingStatus string `json:"processing_status"`
+	Revision         int    `json:"revision"`
+	JobID            string `json:"job_id,omitempty"`
+	ErrorCode        string `json:"error_code,omitempty"`
+	ID               string `json:"id"`
+	LectureID        string `json:"lecture_id"`
+	TimestampMS      int64  `json:"timestamp_ms"`
+	ImagePath        string `json:"image_path"`
+	OCRMarkdown      string `json:"ocr_markdown"`
+	ParseSource      string `json:"parse_source"`
+	CreatedAt        string `json:"created_at"`
 }
 
 type KnowledgeHit struct {
@@ -63,11 +70,15 @@ func (r *Repository) CreateSnapshot(ctx context.Context, s Snapshot) (Snapshot, 
 		return Snapshot{}, err
 	}
 	s.ID = id
+	s.Revision = 1
+	if s.ProcessingStatus == "" {
+		s.ProcessingStatus = "saved"
+	}
 	if s.ParseSource == "" {
 		s.ParseSource = "pending"
 	}
 	s.CreatedAt = nowRFC3339()
-	err = r.store.WriteTx(ctx, func(tx *sql.Tx) error {
+	err = r.store.WriteDurableTx(ctx, func(tx *sql.Tx) error {
 		var exists int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM lectures WHERE id = ?`, s.LectureID).Scan(&exists); err != nil {
 			return err
@@ -75,10 +86,18 @@ func (r *Repository) CreateSnapshot(ctx context.Context, s Snapshot) (Snapshot, 
 		if exists == 0 {
 			return ErrNotFound
 		}
+		if s.ProcessingStatus == "queued" {
+			params, _ := json.Marshal(s.LectureID)
+			j, e := enqueueJob(ctx, tx, JobSpec{Type: SnapshotJob, Target: s.ID, Revision: "1", Parameters: string(params), Total: 1})
+			if e != nil {
+				return e
+			}
+			s.JobID = j.ID
+		}
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO snapshots (id, lecture_id, timestamp_ms, image_path, ocr_markdown, parse_source, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			s.ID, s.LectureID, s.TimestampMS, s.ImagePath, s.OCRMarkdown, s.ParseSource, s.CreatedAt)
+			INSERT INTO snapshots (id, lecture_id, timestamp_ms, image_path, ocr_markdown, parse_source, created_at,processing_status,job_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?,?,?)`,
+			s.ID, s.LectureID, s.TimestampMS, s.ImagePath, s.OCRMarkdown, s.ParseSource, s.CreatedAt, s.ProcessingStatus, s.JobID)
 		return err
 	})
 	return s, err
@@ -86,7 +105,7 @@ func (r *Repository) CreateSnapshot(ctx context.Context, s Snapshot) (Snapshot, 
 
 func (r *Repository) ListSnapshots(ctx context.Context, lectureID string) ([]Snapshot, error) {
 	rows, err := r.store.DB().QueryContext(ctx, `
-		SELECT id, lecture_id, timestamp_ms, image_path, ocr_markdown, parse_source, created_at
+		SELECT id, lecture_id, timestamp_ms, image_path, ocr_markdown, parse_source, created_at,processing_status,revision,job_id,error_code
 		FROM snapshots WHERE lecture_id = ? ORDER BY timestamp_ms ASC, created_at ASC`, lectureID)
 	if err != nil {
 		return nil, err
@@ -95,7 +114,7 @@ func (r *Repository) ListSnapshots(ctx context.Context, lectureID string) ([]Sna
 	out := make([]Snapshot, 0)
 	for rows.Next() {
 		var s Snapshot
-		if err := rows.Scan(&s.ID, &s.LectureID, &s.TimestampMS, &s.ImagePath, &s.OCRMarkdown, &s.ParseSource, &s.CreatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.LectureID, &s.TimestampMS, &s.ImagePath, &s.OCRMarkdown, &s.ParseSource, &s.CreatedAt, &s.ProcessingStatus, &s.Revision, &s.JobID, &s.ErrorCode); err != nil {
 			return nil, err
 		}
 		out = append(out, s)
@@ -106,9 +125,9 @@ func (r *Repository) ListSnapshots(ctx context.Context, lectureID string) ([]Sna
 func (r *Repository) GetSnapshot(ctx context.Context, lectureID, snapID string) (Snapshot, error) {
 	var s Snapshot
 	err := r.store.DB().QueryRowContext(ctx, `
-		SELECT id, lecture_id, timestamp_ms, image_path, ocr_markdown, parse_source, created_at
+		SELECT id, lecture_id, timestamp_ms, image_path, ocr_markdown, parse_source, created_at,processing_status,revision,job_id,error_code
 		FROM snapshots WHERE lecture_id = ? AND id = ?`, lectureID, snapID).Scan(
-		&s.ID, &s.LectureID, &s.TimestampMS, &s.ImagePath, &s.OCRMarkdown, &s.ParseSource, &s.CreatedAt,
+		&s.ID, &s.LectureID, &s.TimestampMS, &s.ImagePath, &s.OCRMarkdown, &s.ParseSource, &s.CreatedAt, &s.ProcessingStatus, &s.Revision, &s.JobID, &s.ErrorCode,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Snapshot{}, ErrNotFound
@@ -277,4 +296,21 @@ func documentPageLabel(docType, title string, page int) string {
 		prefix = "Syllabus"
 	}
 	return fmt.Sprintf("%s %d · %s", prefix, page, title)
+}
+
+func (r *Repository) FinishSnapshot(ctx context.Context, j Job, snap Snapshot, step JobStep) (Job, error) {
+	return r.CommitJobStep(ctx, j, step, func(tx *sql.Tx) error {
+		status := step.State
+		if status == "done" {
+			status = "ready"
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE snapshots SET processing_status=?,error_code=?,parse_source=?,ocr_markdown=? WHERE id=? AND lecture_id=? AND revision=? AND job_id=?`, status, step.Reason, snap.ParseSource, snap.OCRMarkdown, j.TargetID, snap.LectureID, j.InputRevision, j.ID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return ErrJobConflict
+		}
+		return nil
+	})
 }

@@ -189,3 +189,16 @@ export const patchTopicMastery = (
   method: 'PATCH',
   body: JSON.stringify({ topic, action }),
 });
+
+export interface ExamExtraction {
+  extracted_count: number;
+  items: ExamItem[];
+  heatmap: HeatmapReport;
+  extraction_source?: DocumentItem['extraction_source'];
+  degraded?: boolean;
+  degraded_reason?: string;
+}
+
+export const extractDocumentExamItems = (ep: CoreEndpoint, courseId: string, documentId: string) =>
+  examReq<ExamExtraction>(ep, '/api/v1/courses/' + encodeURIComponent(courseId) +
+    '/exam/extract/' + encodeURIComponent(documentId), { method: 'POST' });

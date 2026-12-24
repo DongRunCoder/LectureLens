@@ -68,6 +68,7 @@ type Server struct {
 	storageFilesMu       sync.Mutex
 	documentUploadMu     sync.Mutex
 	documentAvailable    chan struct{}
+	snapshotAvailable    chan struct{}
 	documentClaims       sync.Map
 	audioSessionMu       sync.Mutex
 	audioClaimsMu        sync.Mutex
@@ -209,7 +210,7 @@ func New(deps Dependencies) *Server {
 		deps: deps, mux: http.NewServeMux(),
 		audioClaims:    make(map[string]bool),
 		audioAvailable: make(chan struct{}, 1), audioRecover: make(chan struct{}, 1), translationAvailable: make(chan struct{}, 1),
-		documentAvailable: make(chan struct{}, 1),
+		documentAvailable: make(chan struct{}, 1), snapshotAvailable: make(chan struct{}, 1),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v1/system/status", s.requireAuth(s.handleSystemStatus))

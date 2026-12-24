@@ -10,9 +10,11 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/db"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
@@ -169,5 +171,108 @@ func TestPhase3SnapshotsPreclassFTS5QAEmailAndExports(t *testing.T) {
 	csv := string(csvBytes)
 	if !strings.Contains(csv, "Due fixture topic") || !strings.Contains(csv, "exam_due") || strings.Contains(csv, "Fresh fixture topic") {
 		t.Fatalf("anki did not distinguish due and fresh mastery: %s", csv)
+	}
+}
+
+func TestSnapshotPersistsBeforeOCRAndSurvivesDisconnect(t *testing.T) {
+	dir := t.TempDir()
+	st, err := db.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	r := repo.New(st)
+	course, _ := r.CreateCourse(t.Context(), "L", "Lesson", "")
+	lec, _ := r.CreateLecture(t.Context(), course.ID, "Live", "live")
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	slow := documentWorkerFunc(func(ctx context.Context, path string, payload any, h map[string]string, out any) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+		}
+		return json.Unmarshal([]byte(`{"ocr_markdown":"read","parse_source":"local_ocr"}`), out)
+	})
+	api := New(Dependencies{Store: st, Repo: r, DataDir: dir, Vault: secrets.NewVault(), Token: "tok", DocWorker: slow})
+	upload := func(ctx context.Context, async bool, key string) *httptest.ResponseRecorder {
+		var b bytes.Buffer
+		mw := multipart.NewWriter(&b)
+		_ = mw.WriteField("request_id", key)
+		f, _ := mw.CreateFormFile("image", "board.png")
+		_ = png.Encode(f, image.NewRGBA(image.Rect(0, 0, 16, 16)))
+		_ = mw.Close()
+		req := httptest.NewRequestWithContext(ctx, "POST", "/api/v1/lectures/"+lec.ID+"/snapshots", &b)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer tok")
+		if async {
+			req.Header.Set("Prefer", "respond-async")
+		}
+		rec := httptest.NewRecorder()
+		api.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- upload(ctx, false, "first") }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing call")
+	}
+	saved, err := r.ListSnapshots(t.Context(), lec.ID)
+	cancel()
+	<-done
+	if err != nil || len(saved) != 1 {
+		t.Fatal("missing original during OCR", saved, err)
+	}
+	if _, err := os.Stat(saved[0].ImagePath); err != nil {
+		t.Fatal(err)
+	}
+	restored, _ := r.ListSnapshots(t.Context(), lec.ID)
+	if len(restored) != 1 || restored[0].ID != saved[0].ID {
+		t.Fatal("snapshot was lost")
+	}
+	close(release)
+	if same := upload(t.Context(), true, "first"); same.Code != 202 || !strings.Contains(same.Body.String(), saved[0].ID) {
+		t.Fatal("duplicate", same.Code, same.Body)
+	}
+	async := upload(t.Context(), true, "second")
+	if async.Code != 202 || !strings.Contains(async.Body.String(), "job_id") {
+		t.Fatal(async.Code, async.Body)
+	}
+	work, stop := context.WithCancel(t.Context())
+	finished := make(chan struct{})
+	go func() { defer close(finished); api.RunSnapshotProcessing(work) }()
+	defer func() { stop(); <-finished }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		saved, err = r.ListSnapshots(t.Context(), lec.ID)
+		if err == nil && len(saved) == 2 && saved[0].OCRMarkdown == "read" && saved[1].OCRMarkdown == "read" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err, saved)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	stop()
+	<-finished
+	if res := upload(t.Context(), true, "third"); res.Code != 202 {
+		t.Fatal(res.Code)
+	}
+	jobs, err := r.DueJobs(t.Context(), "snapshot_ocr", 10)
+	if err != nil || len(jobs) != 1 {
+		t.Fatal(jobs, err)
+	}
+	if err = r.DeleteLecture(t.Context(), lec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if jobs, _ := r.DueJobs(t.Context(), "snapshot_ocr", 10); len(jobs) > 0 {
+		t.Fatal("orphan", jobs)
 	}
 }

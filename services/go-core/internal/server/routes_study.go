@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/rag"
@@ -49,6 +52,12 @@ func detectImageExt(raw []byte) (string, bool) {
 		return ".jpg", true
 	case bytes.HasPrefix(raw, []byte("RIFF")) && bytes.Equal(raw[8:12], []byte("WEBP")):
 		return ".webp", true
+	case string(raw[4:8]) == "ftyp":
+		switch string(raw[8:12]) {
+		case "heic", "heix", "mif1", "hevc", "hevx":
+			return ".heic", true
+		}
+		return "", false
 	default:
 		return "", false
 	}
@@ -83,77 +92,93 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	ext, ok := detectImageExt(rawBytes)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "unsupported_image", "仅支持 PNG / JPEG / WebP 格式图片。")
+		writeError(w, http.StatusBadRequest, "unsupported_image", "仅支持 PNG / JPEG / WebP / HEIC 格式图片。")
 		return
 	}
 
-	ocrMarkdown := ""
-	parseSource := "saved_only"
-	fallback := llm.Fallback{Degraded: true, DegradedReason: "worker_unavailable"}
-	workerCaller := s.deps.DocWorker
-	if workerCaller == nil && s.deps.Worker != nil {
-		workerCaller = s.deps.Worker
+	snap, err := s.saveBoard(context.WithoutCancel(r.Context()), lec.ID, tsMS, ext, rawBytes, strings.TrimSpace(r.FormValue("request_id")))
+	if err != nil {
+		writeRepoError(w, err)
+		return
 	}
-	if workerCaller != nil {
-		staged, err := os.CreateTemp("", "lecture-lens-snapshot-*"+ext)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "snapshot_write_failed", "保存黑板截图失败。")
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async") {
+		notifyAudioWorker(s.snapshotAvailable)
+		writeJSON(w, http.StatusAccepted, snap)
+		return
+	}
+	// Legacy callers receive the same synchronous response. The original and
+	// its recovery job already exist if the page goes away during recognition.
+	s.recognizeSnapshot(r.Context(), snap.JobID)
+	for {
+		current, e := s.deps.Repo.GetSnapshot(context.WithoutCancel(r.Context()), lec.ID, snap.ID)
+		if e != nil {
+			writeRepoError(w, e)
 			return
 		}
-		defer os.Remove(staged.Name())
-		_, writeErr := staged.Write(rawBytes)
-		closeErr := staged.Close()
-		if writeErr != nil || closeErr != nil {
-			writeError(w, http.StatusInternalServerError, "snapshot_write_failed", "保存黑板截图失败。")
+		snap = current
+		if snap.ProcessingStatus != "running" || r.Context().Err() != nil {
+			break
+		}
+		j, e := s.deps.Repo.GetJob(r.Context(), snap.JobID)
+		if e != nil || j.LeaseUntilMS <= time.Now().UnixMilli() {
+			break
+		}
+		select {
+		case <-r.Context().Done():
 			return
-		}
-		ocr := s.captureOCRRequest()
-		ocrOut, ocrErr := s.runOCR(r.Context(), ocr, "/v1/ocr/image", map[string]any{
-			"image_path": staged.Name(), "vision_base_url": os.Getenv("LECTURE_LENS_VISION_BASE_URL"),
-		}, repo.Document{CourseID: lec.CourseID, LectureID: lec.ID}, "")
-		fallback = llm.Failed(ocrErr)
-		if len(ocr.headers) == 0 && ocrErr == nil {
-			fallback = llm.LocalResult(true)
-		}
-		if ocrErr == nil {
-			ocrMarkdown = strings.TrimSpace(ocrOut.OCRMarkdown)
-			if ocrMarkdown != "" {
-				fallback = llm.Fallback{}
-			}
-			if ocrOut.ParseSource != "" {
-				parseSource = ocrOut.ParseSource
-			}
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	s.storageFilesMu.Lock()
-	defer s.storageFilesMu.Unlock()
-	if _, err := s.deps.Repo.GetLecture(r.Context(), lec.ID); err != nil {
-		writeRepoError(w, err)
-		return
-	}
-	existing, err := s.deps.Repo.ListSnapshots(r.Context(), lec.ID)
-	if err != nil {
-		writeRepoError(w, err)
-		return
-	}
-	filePath, _, err := writeAtomicAudioFile(s.snapshotsDir(lec.ID), fmt.Sprintf("snap-%04d%s", len(existing)+1, ext), rawBytes)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "snapshot_write_failed", "保存黑板截图失败。")
-		return
-	}
-	snap, err := s.deps.Repo.CreateSnapshot(r.Context(), repo.Snapshot{
-		LectureID: lec.ID, TimestampMS: tsMS, ImagePath: filePath,
-		OCRMarkdown: ocrMarkdown, ParseSource: parseSource,
-	})
-	if err != nil {
-		s.discardUnreferencedUpload(r.Context(), filePath)
-		writeRepoError(w, err)
-		return
-	}
+	fallback := llm.Fallback{Degraded: snap.ErrorCode != "", DegradedReason: snap.ErrorCode}
 	writeJSON(w, http.StatusCreated, struct {
 		repo.Snapshot
 		llm.Fallback
 	}{snap, fallback})
+}
+
+func (s *Server) saveBoard(ctx context.Context, id string, tsMS int64, ext string, raw []byte, key string) (repo.Snapshot, error) {
+	s.storageFilesMu.Lock()
+	defer s.storageFilesMu.Unlock()
+	if _, err := s.deps.Repo.GetLecture(ctx, id); err != nil {
+		return repo.Snapshot{}, err
+	}
+	existing, err := s.deps.Repo.ListSnapshots(ctx, id)
+	if err != nil {
+		return repo.Snapshot{}, err
+	}
+	name := fmt.Sprintf("snap-%04d%s", len(existing)+1, ext)
+	if key != "" {
+		if len(key) > 128 {
+			return repo.Snapshot{}, repo.ErrInvalidInput
+		}
+		prefix := fmt.Sprintf("snap-%x.", sha256.Sum256([]byte(id+"\x00"+key)))
+		for _, item := range existing {
+			if !strings.HasPrefix(filepath.Base(item.ImagePath), prefix) {
+				continue
+			}
+			expected := filepath.Join(s.snapshotsDir(id), prefix+strings.TrimPrefix(ext, "."))
+			if item.ImagePath != expected || item.TimestampMS != tsMS {
+				return repo.Snapshot{}, repo.ErrJobConflict
+			}
+			bytesOnDisk, e := os.ReadFile(expected)
+			if e != nil || !bytes.Equal(bytesOnDisk, raw) {
+				return repo.Snapshot{}, repo.ErrJobConflict
+			}
+			return item, nil
+		}
+		name = prefix + strings.TrimPrefix(ext, ".")
+	}
+	path, _, err := writeAtomicAudioFile(s.snapshotsDir(id), name, raw)
+	if err != nil {
+		return repo.Snapshot{}, err
+	}
+	snap, err := s.deps.Repo.CreateSnapshot(ctx, repo.Snapshot{
+		LectureID: id, TimestampMS: tsMS, ImagePath: path, ParseSource: "saved_only", ProcessingStatus: "queued",
+	})
+	if err != nil {
+		s.discardUnreferencedUpload(ctx, path)
+	}
+	return snap, err
 }
 
 func (s *Server) handleListSnapshots(w http.ResponseWriter, r *http.Request) {

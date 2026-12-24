@@ -99,7 +99,12 @@ func (s *Server) handleExtractExamDoc(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	report, _ := s.examEngine().ComputeHeatmap(r.Context(), courseID)
-	writeJSON(w, http.StatusOK, map[string]any{"extracted_count": len(items), "items": items, "heatmap": report})
+	current, _ := s.deps.Repo.GetDocument(r.Context(), doc.ID)
+	data := map[string]any{"extracted_count": len(items), "items": items, "heatmap": report, "extraction_source": current.ExtractionSource, "degraded": current.ExtractionSource == "local_fallback"}
+	if current.ExtractionSource == "local_fallback" {
+		data["degraded_reason"] = "model_unavailable"
+	}
+	writeJSON(w, http.StatusOK, data)
 }
 
 func (s *Server) handleAnalyzeExam(w http.ResponseWriter, r *http.Request) {

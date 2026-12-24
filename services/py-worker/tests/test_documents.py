@@ -393,3 +393,28 @@ def test_page_rescan_uses_larger_bounded_raster(tmp_path):
                           json={"file_path":str(path),"page_numbers":[1],"high_resolution":high})
         assert res.status_code == 200
     assert 0 < sizes[0] < sizes[1] <= 2048
+
+
+def test_heic_decoded_locally_before_ocr(tmp_path, monkeypatch):
+    import pillow_heif
+    from PIL import Image
+    from io import BytesIO
+    pillow_heif.register_heif_opener()
+    path = tmp_path / "capture.heic"
+    Image.new("RGB", (2560, 1440), "green").save(path, "HEIF")
+    calls = []
+    class Check(_StubVision):
+        def enhance_image(self, image_bytes, mime_type, **kw):
+            with Image.open(BytesIO(image_bytes)) as im:
+                assert mime_type == "image/png" and max(im.size) <= 2048
+            calls.append(True)
+            return "decoded", "vision_api", None
+    client = TestClient(create_app("test", vision_enhancer=Check()))
+    def send():
+        return client.post("/v1/ocr/image", headers={"Authorization":"Bearer test"},
+                           json={"image_path":str(path)})
+    res = send()
+    assert res.status_code == 200 and calls == [True]
+    monkeypatch.setattr("app.main.decode_heic", lambda *_: (_ for _ in ()).throw(ImportError()))
+    assert send().json()["detail"]["code"] == "heic_decoder_unavailable"
+    assert calls == [True]

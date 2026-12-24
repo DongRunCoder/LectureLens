@@ -168,7 +168,7 @@ func (s *Server) processDocumentJob(ctx context.Context, queued repo.Job) bool {
 			s.recordDocumentFailure(ctx, *job, err)
 			return false
 		}
-		s.extractFinishedDocumentLocally(ctx, doc.ID)
+		s.extractFinishedDocument(ctx, doc.ID)
 		return true
 	}
 	if doc.ParseStatus == "partial" {
@@ -177,7 +177,7 @@ func (s *Server) processDocumentJob(ctx context.Context, queued repo.Job) bool {
 			s.recordDocumentFailure(ctx, *job, err)
 		}
 		if err == nil && advanced {
-			s.extractFinishedDocumentLocally(ctx, doc.ID)
+			s.extractFinishedDocument(ctx, doc.ID)
 			return true
 		}
 	}
@@ -408,14 +408,14 @@ func (s *Server) extractProcessedDocumentItems(ctx context.Context, doc repo.Doc
 	return len(items)
 }
 
-func (s *Server) extractFinishedDocumentLocally(ctx context.Context, id string) {
+func (s *Server) extractFinishedDocument(ctx context.Context, id string) {
 	doc, err := s.deps.Repo.GetDocument(context.WithoutCancel(ctx), id)
 	if err != nil || doc.ParseStatus != "ready" || !documentHasExamItems(doc) {
 		return
 	}
 	pages, err := s.deps.Repo.ListDocumentPages(context.WithoutCancel(ctx), doc.ID)
 	if err == nil {
-		_, _ = s.examEngine().ExtractDocumentItems(ctx, doc.CourseID, doc, pages, "")
+		s.extractProcessedDocumentItems(ctx, doc, pages)
 	}
 }
 

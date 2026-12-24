@@ -275,6 +275,11 @@ func (s *Server) writeUploadedDocument(w http.ResponseWriter, r *http.Request, d
 	extractedCount := 0
 	if !duplicate && doc.ParseStatus == "ready" {
 		extractedCount = s.extractProcessedDocumentItems(r.Context(), doc, savedPages)
+		if documentHasExamItems(doc) {
+			if current, e := s.deps.Repo.GetDocument(r.Context(), doc.ID); e == nil {
+				doc = current
+			}
+		}
 	}
 	job, _ := s.documentProcessingJob(r.Context(), doc.ID)
 	status := http.StatusCreated

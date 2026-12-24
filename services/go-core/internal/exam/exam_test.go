@@ -753,3 +753,35 @@ func TestAIGradingHonorsExactFinalAnswerRubric(t *testing.T) {
 		})
 	}
 }
+
+func TestExamExtractionDoesNotOverwriteExistingRevision(t *testing.T) {
+	st, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := t.Context()
+	r := repo.New(st)
+	c, _ := r.CreateCourse(ctx, "Exam", "Test", "")
+	d, pages, e := r.CreateDocumentWithPages(ctx, repo.Document{CourseID: c.ID, DocType: "past_exam", Title: "quiz", SHA256: "123"}, []repo.DocumentPage{{PageNo: 1, RawText: "Question 1. Compute the derivative of x squared."}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	eng := NewEngine(r, nil)
+	first, e := eng.ExtractDocumentItems(ctx, c.ID, d, pages, "")
+	if e != nil || len(first) == 0 {
+		t.Fatal(e, first)
+	}
+	again, e := eng.ExtractDocumentItems(ctx, c.ID, d, pages, "")
+	if e != nil || len(again) == 0 || again[0].ID != first[0].ID {
+		t.Fatal("rewrote extraction", e, again)
+	}
+	manual, e := r.ReplaceDocumentExamItems(ctx, c.ID, d.ID, []repo.ExamItem{{QuestionNo: "Q4", QuestionType: "proof", ExtractedStem: "human-reviewed"}})
+	if e != nil || len(manual) != 1 {
+		t.Fatal(e, manual)
+	}
+	again, e = eng.ExtractDocumentItems(ctx, c.ID, d, pages, "")
+	if e != nil || len(again) != 1 || again[0].ID != manual[0].ID {
+		t.Fatal("lost reviewed item")
+	}
+}

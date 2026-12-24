@@ -120,6 +120,11 @@ func (r *Repository) ClaimJob(ctx context.Context, id string, ttl time.Duration)
 		if !j.managed || !due {
 			return ErrJobConflict
 		}
+		if j.JobType == SnapshotJob {
+			if _, err := tx.ExecContext(ctx, `UPDATE snapshots SET processing_status='running' WHERE id=? AND job_id=?`, j.TargetID, j.ID); err != nil {
+				return err
+			}
+		}
 		_, err := tx.ExecContext(ctx, `UPDATE jobs SET state='running',generation=generation+1,attempts=attempts+1,
  lease_until_ms=?,retry_at_ms=0,error_code='',updated_at=? WHERE id=?`, now.Add(ttl).UnixMilli(), nowRFC3339(), id)
 		return err
@@ -199,6 +204,11 @@ func (r *Repository) ControlJob(ctx context.Context, id, action string) (Job, er
 			state = "cancelled"
 		default:
 			return ErrInvalidInput
+		}
+		if j.JobType == SnapshotJob {
+			if _, err := tx.ExecContext(ctx, `UPDATE snapshots SET processing_status=?,error_code='' WHERE job_id=?`, state, j.ID); err != nil {
+				return err
+			}
 		}
 		if j.JobType == DocumentProcessingJob {
 			if _, err := tx.ExecContext(ctx, `UPDATE document_page_tasks SET state='queued',lease_until_ms=0,lease_token='',retry_at_ms=0 WHERE document_id=? AND state='running'`, j.TargetID); err != nil {

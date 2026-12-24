@@ -56,6 +56,21 @@ class PreviewPayload(BaseModel):
     image_no: int | None = Field(default=None, ge=1, le=1000)
 
 
+def decode_heic(raw: bytes) -> bytes:
+    from io import BytesIO
+    from PIL import ImageOps
+    import pillow_heif
+
+    image = pillow_heif.open_heif(BytesIO(raw), convert_hdr_to_8bit=True)
+    if min(image.size) <= 0 or image.size[0] * image.size[1] > 50_000_000:
+        raise ValueError("oversized")
+    rgb = ImageOps.exif_transpose(image.to_pillow()).convert("RGB")
+    rgb.thumbnail((2048, 2048))
+    buf = BytesIO()
+    rgb.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 class OCRImagePayload(BaseModel):
     image_path: str = Field(min_length=1, max_length=1024)
     vision_base_url: str = Field(default="", max_length=512)
@@ -248,10 +263,18 @@ def create_app(
             mime = "image/jpeg"
         elif raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
             mime = "image/webp"
+        elif raw[4:8] == b"ftyp" and raw[8:12] in {b"heic", b"heix", b"mif1", b"hevc", b"hevx"}:
+            try:
+                raw = decode_heic(raw)
+            except ImportError:
+                raise HTTPException(status_code=422, detail={"code": "heic_decoder_unavailable"}) from None
+            except Exception:
+                raise HTTPException(status_code=400, detail={"code": "invalid_heic"}) from None
+            mime = "image/png"
         else:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"code": "unsupported_image", "message": "仅支持 PNG / JPEG / WebP 图片。"},
+                detail={"code": "unsupported_image", "message": "仅支持 PNG / JPEG / WebP / HEIC 图片。"},
             )
         kwargs: dict[str, object] = {
             "image_bytes": raw,

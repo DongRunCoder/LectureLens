@@ -13,7 +13,8 @@ func (s *Server) RunContentProcessing(ctx context.Context) {
 	}
 	s.refreshLocal(ctx, false)
 	var workers sync.WaitGroup
-	workers.Add(2)
+	workers.Add(3)
+	go func() { defer workers.Done(); s.RunSnapshotProcessing(ctx) }()
 	if s.deps.RAG != nil && s.deps.Vault != nil {
 		workers.Add(1)
 		go func() { defer workers.Done(); s.deps.RAG.RunIndexer(ctx, s.deps.Vault) }()

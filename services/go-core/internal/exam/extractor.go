@@ -159,8 +159,26 @@ func (e *Engine) ExtractDocumentItems(ctx context.Context, courseID string, doc 
 		return []repo.ExamItem{}, nil
 	}
 
+	return e.repo.ExtractDocumentOnce(ctx, doc, func() ([]repo.ExamItem, string) {
+		selected := make([]repo.DocumentPage, 0, len(pages))
+		for _, page := range pages {
+			if page.IsOverlayFrame {
+				continue
+			}
+			if page.CleanText != "" {
+				page.RawText = page.CleanText
+			}
+			selected = append(selected, page)
+		}
+		return e.extractQuestions(ctx, courseID, doc, selected, deepseekKey)
+	})
+}
+
+func (e *Engine) extractQuestions(ctx context.Context, courseID string, doc repo.Document, pages []repo.DocumentPage, deepseekKey string) ([]repo.ExamItem, string) {
+	source := "local"
 	var items []repo.ExamItem
 	if strings.TrimSpace(deepseekKey) != "" && e.deepseek != nil {
+		source = "local_fallback"
 		sampledPages := selectRepresentativePages(pages, 36)
 		pagePayload := make([]map[string]any, 0, len(sampledPages))
 		for _, pg := range sampledPages {
@@ -231,8 +249,10 @@ func (e *Engine) ExtractDocumentItems(ctx context.Context, courseID string, doc 
 	// Deterministic local fallback extraction when offline or no DeepSeek key.
 	if len(items) == 0 {
 		items = extractItemsLocally(courseID, doc, pages)
+	} else {
+		source = "model"
 	}
-	return e.repo.ReplaceDocumentExamItems(ctx, courseID, doc.ID, items)
+	return items, source
 }
 
 func extractItemsLocally(courseID string, doc repo.Document, pages []repo.DocumentPage) []repo.ExamItem {

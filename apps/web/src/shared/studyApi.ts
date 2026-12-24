@@ -3,6 +3,10 @@ import type { GlossaryTerm } from './liveApi';
 import type { DocumentItem } from './reviewApi';
 
 export interface SnapshotItem {
+  job_id?: string;
+  revision?: number;
+  processing_status?: 'saved' | 'queued' | 'running' | 'paused' | 'cancelled' | 'ready' | 'failed';
+  error_code?: string;
   id: string;
   lecture_id: string;
   timestamp_ms: number;
@@ -93,11 +97,12 @@ export async function fetchSnapshotImage(ep: CoreEndpoint, lectureId: string, sn
   return res.blob();
 }
 
-export const uploadLectureSnapshot = (ep: CoreEndpoint, lectureId: string, blob: Blob, timestampMs: number, fileName = 'board.png') => {
+export const uploadLectureSnapshot = (ep: CoreEndpoint, lectureId: string, blob: Blob, timestampMs: number, fileName = 'board.png', asyncOCR = false, requestId?: string) => {
   const form = new FormData();
   form.append('timestamp_ms', String(Math.max(0, Math.round(timestampMs))));
   form.append('image', blob, fileName);
-  return studyReq<SnapshotItem>(ep, `/api/v1/lectures/${lectureId}/snapshots`, { method: 'POST', body: form });
+  if (requestId) form.append('request_id', requestId);
+  return studyReq<SnapshotItem>(ep, `/api/v1/lectures/${lectureId}/snapshots`, { method: 'POST', body: form, headers: asyncOCR ? { Prefer: 'respond-async' } : undefined });
 };
 
 export const runPreclassPrep = (ep: CoreEndpoint, courseId: string, documentId: string) =>

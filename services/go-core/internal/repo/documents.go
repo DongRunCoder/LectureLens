@@ -10,22 +10,24 @@ import (
 )
 
 type Document struct {
-	Revision          int    `json:"revision"`
-	IsActive          bool   `json:"is_active"`
-	ReplaceDocumentID string `json:"replace_document_id,omitempty"`
-	PageFrom          int    `json:"page_from"`
-	PageTo            int    `json:"page_to"`
-	ID                string `json:"id"`
-	CourseID          string `json:"course_id"`
-	LectureID         string `json:"lecture_id,omitempty"`
-	DocType           string `json:"doc_type"`
-	Title             string `json:"title"`
-	YearTerm          string `json:"year_term"`
-	FilePath          string `json:"file_path"`
-	SHA256            string `json:"sha256"`
-	PageCount         int    `json:"page_count"`
-	ParseStatus       string `json:"parse_status"`
-	CreatedAt         string `json:"created_at"`
+	ExtractionRevision int    `json:"extraction_revision,omitempty"`
+	ExtractionSource   string `json:"extraction_source,omitempty"`
+	Revision           int    `json:"revision"`
+	IsActive           bool   `json:"is_active"`
+	ReplaceDocumentID  string `json:"replace_document_id,omitempty"`
+	PageFrom           int    `json:"page_from"`
+	PageTo             int    `json:"page_to"`
+	ID                 string `json:"id"`
+	CourseID           string `json:"course_id"`
+	LectureID          string `json:"lecture_id,omitempty"`
+	DocType            string `json:"doc_type"`
+	Title              string `json:"title"`
+	YearTerm           string `json:"year_term"`
+	FilePath           string `json:"file_path"`
+	SHA256             string `json:"sha256"`
+	PageCount          int    `json:"page_count"`
+	ParseStatus        string `json:"parse_status"`
+	CreatedAt          string `json:"created_at"`
 }
 
 type DocumentPage struct {
@@ -49,10 +51,10 @@ type DocumentPage struct {
 func (r *Repository) FindDocumentBySHA256(ctx context.Context, courseID, docType, sha256Hex string) (Document, bool, error) {
 	var d Document
 	err := r.store.DB().QueryRowContext(ctx, `
-		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to
+		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to,extraction_revision,extraction_source
 		FROM documents WHERE course_id = ? AND doc_type = ? AND sha256 = ? AND is_active=1 LIMIT 1`,
 		courseID, docType, sha256Hex).Scan(
-		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt, &d.Revision, &d.IsActive, &d.ReplaceDocumentID, &d.PageFrom, &d.PageTo,
+		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt, &d.Revision, &d.IsActive, &d.ReplaceDocumentID, &d.PageFrom, &d.PageTo, &d.ExtractionRevision, &d.ExtractionSource,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Document{}, false, nil
@@ -66,12 +68,12 @@ func (r *Repository) FindDocumentBySHA256(ctx context.Context, courseID, docType
 func (r *Repository) FindReusableDocument(ctx context.Context, requested Document) (Document, bool, error) {
 	var d Document
 	err := r.store.DB().QueryRowContext(ctx, `
-		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to
+		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to,extraction_revision,extraction_source
 		FROM documents WHERE course_id = ? AND sha256 = ? AND page_from=? AND page_to=? AND (is_active=1 OR (replace_document_id=? AND replace_document_id!='')) AND parse_status IN ('pending', 'partial', 'ready', 'failed')
 		ORDER BY (replace_document_id=?) DESC,(COALESCE(lecture_id, '') = ? AND doc_type = ?) DESC,
 		         CASE parse_status WHEN 'ready' THEN 0 WHEN 'partial' THEN 1 ELSE 2 END, created_at DESC, id LIMIT 1`,
 		requested.CourseID, requested.SHA256, max(1, requested.PageFrom), requested.PageTo, requested.ReplaceDocumentID, requested.ReplaceDocumentID, requested.LectureID, requested.DocType).Scan(
-		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt, &d.Revision, &d.IsActive, &d.ReplaceDocumentID, &d.PageFrom, &d.PageTo,
+		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt, &d.Revision, &d.IsActive, &d.ReplaceDocumentID, &d.PageFrom, &d.PageTo, &d.ExtractionRevision, &d.ExtractionSource,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Document{}, false, nil
@@ -263,7 +265,7 @@ func (r *Repository) ListDocuments(ctx context.Context, courseID, lectureID, doc
 }
 
 func listDocuments(ctx context.Context, reader rowsQueryer, courseID, lectureID, docType string) ([]Document, error) {
-	query := `SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to
+	query := `SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to,extraction_revision,extraction_source
 	          FROM documents WHERE course_id = ? AND is_active=1`
 	args := []any{courseID}
 	if lectureID != "" {
@@ -284,7 +286,7 @@ func listDocuments(ctx context.Context, reader rowsQueryer, courseID, lectureID,
 	out := make([]Document, 0)
 	for rows.Next() {
 		var d Document
-		if err := rows.Scan(&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt, &d.Revision, &d.IsActive, &d.ReplaceDocumentID, &d.PageFrom, &d.PageTo); err != nil {
+		if err := rows.Scan(&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt, &d.Revision, &d.IsActive, &d.ReplaceDocumentID, &d.PageFrom, &d.PageTo, &d.ExtractionRevision, &d.ExtractionSource); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -295,9 +297,9 @@ func listDocuments(ctx context.Context, reader rowsQueryer, courseID, lectureID,
 func (r *Repository) GetDocument(ctx context.Context, docID string) (Document, error) {
 	var d Document
 	err := r.store.DB().QueryRowContext(ctx, `
-		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to
+		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to,extraction_revision,extraction_source
 		FROM documents WHERE id = ?`, docID).Scan(
-		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt, &d.Revision, &d.IsActive, &d.ReplaceDocumentID, &d.PageFrom, &d.PageTo,
+		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt, &d.Revision, &d.IsActive, &d.ReplaceDocumentID, &d.PageFrom, &d.PageTo, &d.ExtractionRevision, &d.ExtractionSource,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Document{}, ErrNotFound
