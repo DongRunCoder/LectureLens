@@ -177,7 +177,8 @@ func (s *Server) handleSubmitMockAttempt(w http.ResponseWriter, r *http.Request)
 		case errors.Is(err, repo.ErrResultInputsChanged):
 			writeError(w, http.StatusConflict, "ai_grade_inputs_changed", "批改期间题目或评分规则已更新，本次成绩未保存。请刷新试卷后重试。")
 		case errors.Is(err, exam.ErrAIGradingExactUnverified):
-			writeError(w, http.StatusUnprocessableEntity, "ai_grade_exact_unverified", "此题要求独立验算精确答案，但本次无法验算。请检查答案格式和本地计算 Worker，或使用自评。")
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": map[string]any{
+				"code": "ai_grade_exact_unverified", "message": "本题尚未核验，未记录成绩。" + attempt.AIFeedback, "codeact_status": attempt.CodeActStatus, "needs_review": attempt.NeedsReview, "grading_basis": attempt.GradingBasis, "rubric_feedback": attempt.AIFeedback}})
 		case errors.Is(err, exam.ErrAIGradingBalance):
 			writeError(w, http.StatusPaymentRequired, "ai_grade_insufficient_balance", "对话模型服务商的账户余额不足。请检查服务商账单，或使用一键自评。")
 		case errors.Is(err, exam.ErrAIGradingUnavailable):

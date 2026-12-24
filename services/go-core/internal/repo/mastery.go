@@ -48,6 +48,8 @@ type PracticeAttempt struct {
 	Score         float64  `json:"score"`        // 0..100
 	ErrorPattern  string   `json:"error_pattern"`
 	AIFeedback    string   `json:"ai_feedback"`
+	GradingBasis  string   `json:"grading_basis,omitempty"`
+	NeedsReview   bool     `json:"needs_review,omitempty"`
 	CodeActStatus string   `json:"codeact_status,omitempty"`
 	CreatedAt     string   `json:"created_at"`
 }

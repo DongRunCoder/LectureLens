@@ -602,6 +602,7 @@ func (e *Engine) SubmitAndEvolve(
 	feedback := ""
 	errPattern := strings.TrimSpace(manualErrPattern)
 	codeActStatus := ""
+	basis := "self"
 	var guard *repo.ResultGuard
 
 	if gradingMode == "ai" {
@@ -629,7 +630,23 @@ func (e *Engine) SubmitAndEvolve(
 		}
 		compared := codeActStatus == codeActMatched || codeActStatus == codeActMismatched
 		if exactFinalAnswer && !compared {
-			return repo.PracticeAttempt{}, nil, ErrAIGradingExactUnverified
+			if err := guard.Check(ctx); err != nil {
+				return repo.PracticeAttempt{}, nil, err
+			}
+			hint := "本题要求精确结果，请将唯一的最终数值单独写在末行。"
+			if targetR != nil && len(targetR.StepsBilingual) > 0 {
+				hint += " 评分参考：" + truncateRunes(strings.Join(targetR.StepsBilingual, " "), 600)
+			}
+			return repo.PracticeAttempt{CodeActStatus: codeActStatus, GradingBasis: "rubric_only", NeedsReview: true, AIFeedback: hint}, nil, ErrAIGradingExactUnverified
+		}
+		basis = "rubric"
+		if compared {
+			basis = "rubric_codeact"
+			if exactFinalAnswer {
+				basis = "exact_codeact"
+			} else if absoluteTolerance(targetR) != "" {
+				basis = "tolerance_codeact"
+			}
 		}
 		prompt := gradeSystemPrompt
 		requiredCodeAct := ""
@@ -695,6 +712,7 @@ func (e *Engine) SubmitAndEvolve(
 	if err != nil {
 		return repo.PracticeAttempt{}, nil, err
 	}
+	attempt.GradingBasis = basis
 	return attempt, evolved, nil
 }
 

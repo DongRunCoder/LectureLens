@@ -49,3 +49,36 @@ func TestCodeActCompilesOnlyBoundedScalarArithmetic(t *testing.T) {
 		}
 	}
 }
+
+func TestFinalScalarFormats(t *testing.T) {
+	var code string
+	engine := (&Engine{}).WithGradingSandbox(agent.NewWorkerSandbox(gradingWorkerPosterFunc(func(ctx context.Context, _ string, payload, out any) error {
+		code = payload.(map[string]any)["code"].(string)
+		*out.(*agent.SandboxResult) = agent.SandboxResult{Passed: true, Stdout: `{"matched":true}`}
+		return nil
+	})))
+	q := &MockQuestion{QuestionType: "calculation"}
+	for _, pair := range [][2]string{{"0.5", `\frac{1}{2}`}, {"1/2", "推导过程\n50%"}, {"1 m", "答案：1 m"}, {"0.5", "50\\%"}} {
+		code = ""
+		if got := engine.verifyGradingArithmetic(t.Context(), q, &MockRubric{AnswerSummary: pair[0]}, pair[1]); got != codeActMatched || strings.Contains(code, "\\frac") || strings.Contains(code, "%") || strings.Contains(pair[1], "%") && !strings.Contains(code, `Fraction("100")`) {
+			t.Errorf("%q %v %s", pair, got, code)
+		}
+	}
+	for _, answer := range []string{"1 2", "1\n2", "1 kg", "1 or 2", "50%%", `\frac{1}{2}3`, "1 plus 2"} {
+		if got := engine.verifyGradingArithmetic(t.Context(), q, &MockRubric{AnswerSummary: "1"}, answer); got != codeActNotApplicable {
+			t.Errorf("accepted ambiguous %q", answer)
+		}
+	}
+	strict := &MockQuestion{QuestionType: "calculation", PromptEn: "Exact answer required. No rounding."}
+	flexible := &MockRubric{StepsBilingual: []string{"Accept values within a tolerance of 0.01."}, AnswerSummary: "1"}
+	engine.verifyGradingArithmetic(t.Context(), strict, flexible, "1.001")
+	if !isExactFinalAnswerRubric(strict, flexible) || strings.Contains(code, "<=") {
+		t.Fatalf("explicit exact constraint relaxed: %s", code)
+	}
+	for _, step := range []string{"Accept values within a tolerance of 0.01.", "exact answer required", "tolerance of 1%", "do not use a tolerance of 0.01."} {
+		engine.verifyGradingArithmetic(t.Context(), q, &MockRubric{AnswerSummary: "1", StepsBilingual: []string{step}}, "1.001")
+		if strings.Contains(code, "<=") != strings.HasPrefix(step, "Accept") {
+			t.Errorf("%s: %s", step, code)
+		}
+	}
+}

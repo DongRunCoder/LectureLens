@@ -80,6 +80,7 @@ export interface MockRubric {
   question_id: string;
   answer_summary: string;
   steps_bilingual: string[];
+  exact_final_answer?: boolean;
   common_mistakes: string[];
 }
 
@@ -104,6 +105,8 @@ export interface PracticeAttempt {
   score: number;
   error_pattern: string;
   ai_feedback: string;
+  grading_basis?: 'self' | 'rubric' | 'rubric_codeact' | 'exact_codeact' | 'tolerance_codeact' | 'rubric_only';
+  needs_review?: boolean;
   codeact_status?: 'matched' | 'mismatched' | 'unavailable' | 'not_applicable';
   created_at: string;
 }
@@ -130,6 +133,12 @@ export interface ExamDashboard {
   mock_exams: MockExamView[];
 }
 
+export class ExamReviewRequired extends Error {
+  constructor(readonly review: Pick<PracticeAttempt, 'grading_basis' | 'codeact_status'> & {
+    code: 'ai_grade_exact_unverified'; needs_review: true; rubric_feedback: string; message: string;
+  }) { super(review.message); }
+}
+
 async function examReq<T>(ep: CoreEndpoint, path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${ep.baseUrl}${path}`, {
     ...init,
@@ -142,6 +151,8 @@ async function examReq<T>(ep: CoreEndpoint, path: string, init: RequestInit = {}
   const text = await res.text();
   const data = text ? JSON.parse(text) : {};
   if (!res.ok) {
+    if (data?.error?.code === 'ai_grade_exact_unverified' && data.error.needs_review)
+      throw new ExamReviewRequired(data.error);
     throw new Error(data?.error?.message ?? `请求失败（HTTP ${res.status}）`);
   }
   return data as T;

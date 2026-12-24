@@ -30,6 +30,7 @@ func TestMockExamGradingUsesCodeActEvidence(t *testing.T) {
 		recoverAcknowledgment      bool
 		wantSandbox, wantProvider  bool
 	}{
+		{name: "strict pending", mode: "ai", answer: "1 or 2", rubric: "0.5"},
 		{name: "matched", mode: "ai", answer: "1 / 2", rubric: "0.5", sandboxOutput: "true", wantStatus: "matched", wantSandbox: true, wantProvider: true},
 		{name: "mismatched", mode: "ai", answer: "1 / 3", rubric: "0.5", sandboxOutput: "false", wantStatus: "mismatched", wantSandbox: true, wantProvider: true},
 		{name: "worker offline", mode: "ai", answer: "1 / 2", rubric: "0.5", wantStatus: "unavailable", wantSandbox: true, wantProvider: true},
@@ -55,6 +56,9 @@ func TestMockExamGradingUsesCodeActEvidence(t *testing.T) {
 			rubric, err := json.Marshal([]map[string]string{{"question_id": "q1", "answer_summary": tc.rubric}})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.name == "strict pending" {
+				rubric = []byte(`[{"question_id":"q1","answer_summary":"0.5","exact_final_answer":true,"steps_bilingual":["halve the input"]}]`)
 			}
 			paper, err := repository.CreateMockExam(ctx, repo.MockExam{
 				CourseID: course.ID, Title: "Practice paper",
@@ -141,6 +145,12 @@ func TestMockExamGradingUsesCodeActEvidence(t *testing.T) {
 			attempts, err := repository.ListPracticeAttempts(ctx, paper.ID)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.name == "strict pending" {
+				if rec.Code != 422 || len(attempts) != 0 || !strings.Contains(rec.Body.String(), `"needs_review":true`) || !strings.Contains(rec.Body.String(), "halve the input") || strings.Contains(rec.Body.String(), `"score":`) {
+					t.Fatalf("expected review only, got %d %s", rec.Code, rec.Body)
+				}
+				return
 			}
 			if tc.missingAcknowledgment && !tc.recoverAcknowledgment {
 				if rec.Code != http.StatusBadGateway || len(attempts) != 0 {
