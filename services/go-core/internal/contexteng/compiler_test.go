@@ -47,3 +47,26 @@ func TestToolOutput(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestLongOrdinaryHistoryAndPairedToolResults(t *testing.T) {
+	src := []Message{{Role: "system", Content: "rules"}}
+	for range 15 {
+		src = append(src, Message{Role: "user", Content: strings.Repeat("说明向量投影。", 200)}, Message{Role: "assistant", Content: strings.Repeat("The result is stable. ", 120)})
+	}
+	src = append(src, Message{Role: "assistant", ToolCalls: []ToolCall{{ID: "call1"}}}, Message{Role: "tool", ToolCallID: "call1", Content: `{"huge":"` + strings.Repeat("x", 20000) + `"}`}, Message{Role: "user", Content: "latest"})
+	msgs, _, budget, err := Compile("tutor", src, nil, 512, 4096)
+	if err != nil || budget.Clipped == 0 || len(msgs) != len(src) {
+		t.Fatal(err, budget)
+	}
+	for i, m := range msgs[1:31] {
+		if !strings.Contains(m.Content, []string{"投影", "stable"}[i%2]) {
+			t.Fatal(i, m.Content)
+		}
+	}
+	if !json.Valid([]byte(msgs[32].Content)) || msgs[31].ToolCalls[0].ID != msgs[32].ToolCallID {
+		t.Fatal(msgs[32])
+	}
+	if _, _, _, err := Compile("tutor", []Message{{Role: "user", Content: strings.Repeat("计算", 320)}}, nil, 100, 1600); err != nil {
+		t.Fatal(err)
+	}
+}

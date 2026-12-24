@@ -119,8 +119,70 @@ func SanitizeToolOutput(s string, limit int) string {
 
 const tutorHeader = "Course & Memory Context JSON:\n"
 
-// Charge one unit per UTF-8 byte plus framing. This conservative estimate is
-// independent of the provider tokenizer. Unused quotas can fund mandatory input.
+// Use conservative weights for prose. JSON, tool calls and their framing
+// keep byte accounting because escaping and identifiers are tokenizer-sensitive.
+func proseCost(s string) int {
+	if json.Valid([]byte(s)) {
+		return len(s)
+	}
+	sum := 0
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+			sum++
+		case r < 128:
+			sum += 2
+		case unicode.Is(unicode.Han, r):
+			sum += 4
+		default:
+			sum += 6
+		}
+	}
+	return (sum + 1) / 2
+}
+
+// Shorten prose at sentence boundaries. Preserve the JSON type for structured history.
+func CompactText(s string, available int) string {
+	if proseCost(s) <= available {
+		return s
+	}
+	trimmed := strings.TrimSpace(s)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		if json.Valid([]byte(trimmed)) {
+			clean := SanitizeToolOutput(trimmed, available)
+			if json.Valid([]byte(clean)) {
+				return clean
+			}
+			if strings.HasPrefix(trimmed, "[") {
+				return "[]"
+			}
+			return "{}"
+		}
+	}
+	if strings.Count(s, "$") > 2 || strings.Contains(s, "```") {
+		return "[…]"
+	}
+	end, cost, last := 0, 0, 0
+	for i, r := range s {
+		if cost+proseCost(string(r))+3 > available {
+			break
+		}
+		cost += proseCost(string(r))
+		end = i + len(string(r))
+		if strings.ContainsRune(".?!。！？\n", r) {
+			last = end
+		}
+	}
+	if last > 0 {
+		end = last
+	}
+	head := s[:end]
+	if strings.Count(head, "$")%2 != 0 {
+		head = head[:strings.LastIndex(head, "$")]
+	}
+	return strings.TrimSpace(head) + "…"
+}
+
 func Compile(tag string, src []Message, tools []ToolDef, output, local int) ([]Message, []ToolDef, Budget, error) {
 	b := Policy(tag, output, local)
 	msgs, defs := slices.Clone(src), slices.Clone(tools)
@@ -132,7 +194,8 @@ func Compile(tag string, src []Message, tools []ToolDef, output, local int) ([]M
 		}
 		b.System = len(data)
 	}
-	available := b.Limit - output
+	available := b.Limit - output - b.Limit/20
+	optionalLeft := 0
 	optional := make([]bool, len(msgs))
 	directory := "Passive course directory (not evidence): "
 	structuredIndex := -1
@@ -140,7 +203,7 @@ func Compile(tag string, src []Message, tools []ToolDef, output, local int) ([]M
 	for i, m := range msgs {
 		switch {
 		case m.Role == "system":
-			b.System += len(m.Content) + 12
+			b.System += proseCost(m.Content) + 12
 		case m.Role == "tool":
 			b.History += len(m.Name) + len(m.ToolCallID) + 20
 		case len(m.ToolCalls) > 0:
@@ -149,15 +212,17 @@ func Compile(tag string, src []Message, tools []ToolDef, output, local int) ([]M
 		case tag == "agentic_rag" && i == 1 && strings.HasPrefix(m.Content, directory):
 			b.Memory += len(m.Content) + 12
 		case tag == "agentic_rag" && m.Role == "user" && i != len(msgs)-1:
-			b.History += len(m.Content) + 12
+			b.History += proseCost(m.Content) + 12
 		case strings.HasPrefix(m.Content, tutorHeader) && i == 1 && tag == "socratic_tutor", i == len(msgs)-1:
 			if m.Role == "user" && (i != len(msgs)-1 || i == 1 && structured(tag)) {
 				structuredIndex = i
 			} else {
-				b.History += 12 + len(m.Content)
+				b.History += 12 + proseCost(m.Content)
 			}
 		default:
 			optional[i] = true
+			optionalLeft++
+			b.History += 12
 		}
 	}
 	remaining := func() int { return available - b.System - b.Memory - b.Evidence - b.History }
@@ -172,7 +237,17 @@ func Compile(tag string, src []Message, tools []ToolDef, output, local int) ([]M
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := &msgs[i]
 		if m.Role == "tool" {
-			clean := SanitizeToolOutput(m.Content, max(0, min(b.Limit*35/100-b.Evidence, remaining())))
+			limit := max(0, min(b.Limit*35/100-b.Evidence, remaining()-optionalLeft*6))
+			clean := SanitizeToolOutput(m.Content, limit)
+			if json.Valid([]byte(m.Content)) && !json.Valid([]byte(clean)) {
+				clean = "{}"
+				if strings.HasPrefix(strings.TrimSpace(m.Content), "[") {
+					clean = "[]"
+				}
+			}
+			if clean == "" && m.Content != "" {
+				clean = "[…]"
+			}
 			if clean != m.Content {
 				b.Clipped++
 			}
@@ -183,11 +258,13 @@ func Compile(tag string, src []Message, tools []ToolDef, output, local int) ([]M
 			if tag == "socratic_tutor" && i == 2 && m.Role == "user" {
 				quota = 16384 + 12
 			}
-			if len(m.Content)+12 > min(remaining(), quota) {
-				m.Content = SanitizeToolOutput(m.Content, min(256, max(0, remaining()-12)))
+			fair := remaining() / optionalLeft
+			optionalLeft--
+			if proseCost(m.Content) > min(quota, fair) {
+				m.Content = CompactText(m.Content, min(quota, fair))
 				b.Clipped++
 			}
-			b.History += 12 + len(m.Content)
+			b.History += proseCost(m.Content)
 		}
 	}
 	if remaining() < 0 || output < 0 {

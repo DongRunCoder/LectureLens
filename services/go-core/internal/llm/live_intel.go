@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/contexteng"
 	"regexp"
 	"strings"
 
@@ -203,18 +204,19 @@ func ScanLocalRadar(segments []repo.TranscriptSegment) []RadarItem {
 		if txt == "" {
 			txt = s.RawText
 		}
-		switch {
-		case reExamCue.MatchString(txt):
+		if reExamCue.MatchString(txt) || strings.Contains(txt, "考试") {
 			out = append(out, RadarItem{
 				Kind: "exam_cue", TimestampMS: s.StartMS, QuoteEn: txt,
 				SummaryZh: nonEmpty(s.ZhTranslation, "疑似口头考点/考试重点提示"), Urgency: "high",
 			})
-		case reDDLCue.MatchString(txt):
+		}
+		if reDDLCue.MatchString(txt) || strings.Contains(txt, "截止") || strings.Contains(txt, "提交作业") {
 			out = append(out, RadarItem{
 				Kind: "ddl", TimestampMS: s.StartMS, QuoteEn: txt,
 				SummaryZh: nonEmpty(s.ZhTranslation, "疑似作业/实验截止日期提醒"), Urgency: "high",
 			})
-		case reAdmin.MatchString(txt):
+		}
+		if reAdmin.MatchString(txt) {
 			out = append(out, RadarItem{
 				Kind: "admin", TimestampMS: s.StartMS, QuoteEn: txt,
 				SummaryZh: nonEmpty(s.ZhTranslation, "课程行政/Office Hour 通知"), Urgency: "medium",
@@ -264,9 +266,7 @@ func (c *DeepSeekClient) BuildOutlineAndRadar(
 	for _, k := range bucketKeys {
 		b := bucketMap[k]
 		joined := strings.Join(b.lines, " ")
-		if len(joined) > 1200 {
-			joined = joined[:1200]
-		}
+		joined = contexteng.CompactText(joined, 800)
 		sum := strings.Join(b.zhLines, " ")
 		if sum == "" {
 			sum = joined
@@ -293,38 +293,81 @@ func (c *DeepSeekClient) BuildOutlineAndRadar(
 		}
 	}
 
-	segSample := make([]map[string]any, 0, min(60, len(segments)))
-	for _, s := range segments[max(0, len(segments)-60):] {
-		segSample = append(segSample, map[string]any{"timestamp_ms": s.StartMS, "text": nonEmpty(s.RepairedText, s.RawText)})
+	// Limit each call independently. A missing or invalid window leaves that
+	// portion of the local outline intact. Radar extraction never depends on it.
+	size, excerpt := 6, 800
+	output := 1200
+	for _, target := range c.resolveTargets(apiKey, "deepseek-chat") {
+		if target.NumCtx > 0 && target.NumCtx <= 8192 {
+			size = min(size, max(1, (target.NumCtx-1600)/1200))
+			excerpt = min(excerpt, max(96, (target.NumCtx-1200)/(size*3)))
+			output = min(output, max(256, target.NumCtx/4))
+		}
 	}
-	payload, _ := json.Marshal(map[string]any{"buckets": aiBuckets, "segments": segSample})
-	temp := 0.2
-	resp, err := c.ChatComplete(ctx, apiKey, ChatRequest{
-		Model: "deepseek-chat", FeatureTag: "live_outline_radar",
-		CourseID: courseID, LectureID: lectureID,
-		Temperature: &temp, MaxTokens: 1200, JSONMode: true,
-		Messages: []ChatMessage{
-			{Role: "system", Content: outlineRadarSystemPrompt},
-			{Role: "user", Content: string(payload)},
-		},
-	})
-	if err != nil {
-		return LiveIntelResult{Outline: fallbackOutline, Radar: localRadar, SegmentCount: len(segments), Fallback: Failed(err)}
+	result := LiveIntelResult{Outline: fallbackOutline, Radar: localRadar, SegmentCount: len(segments)}
+	for start := 0; start < len(aiBuckets); start += size {
+		if ctx.Err() != nil {
+			result.Fallback = Failed(ctx.Err())
+			break
+		}
+		end := min(len(aiBuckets), start+size)
+		first, last := result.Outline[start].StartMS, result.Outline[end-1].EndMS
+		for _, b := range aiBuckets[start:end] {
+			b["text"] = contexteng.CompactText(b["text"].(string), excerpt)
+		}
+		cues := make([]map[string]any, 0, 6)
+		for _, item := range localRadar {
+			if item.TimestampMS >= first && item.TimestampMS < last {
+				cues = append(cues, map[string]any{"timestamp_ms": item.TimestampMS, "text": contexteng.CompactText(item.QuoteEn, min(excerpt, 180))})
+				if len(cues) == min(6, size) {
+					break
+				}
+			}
+		}
+		payload, _ := json.Marshal(map[string]any{"buckets": aiBuckets[start:end], "segments": cues})
+		temp := 0.2
+		resp, err := c.ChatComplete(ctx, apiKey, ChatRequest{Model: "deepseek-chat", FeatureTag: "live_outline_radar", CourseID: courseID, LectureID: lectureID, Temperature: &temp, MaxTokens: output, JSONMode: true, Messages: []ChatMessage{
+			{Role: "system", Content: outlineRadarSystemPrompt}, {Role: "user", Content: string(payload)},
+		}})
+		var parsed struct {
+			Outline []OutlineBucket `json:"outline"`
+			Radar   []RadarItem     `json:"radar"`
+		}
+		if err != nil {
+			result.Fallback = Failed(err)
+			continue
+		}
+		if err = json.Unmarshal([]byte(extractJSONBlock(resp.Content)), &parsed); err != nil {
+			result.Fallback = Failed(err)
+			continue
+		}
+		for i := start; i < end; i++ {
+			found := false
+			for _, item := range parsed.Outline {
+				if item.StartMS != result.Outline[i].StartMS || item.EndMS != result.Outline[i].EndMS || strings.TrimSpace(item.TitleZh) == "" || strings.TrimSpace(item.SummaryZh) == "" {
+					continue
+				}
+				if item.KeyTerms == nil {
+					item.KeyTerms = []string{}
+				}
+				result.Outline[i] = item
+				result.GeneratedWithAI = true
+				found = true
+				break
+			}
+			if !found {
+				result.Fallback = Failed(nil)
+			}
+		}
+		var valid []RadarItem
+		for _, item := range parsed.Radar {
+			if item.TimestampMS >= first && item.TimestampMS < last {
+				valid = append(valid, item)
+			}
+		}
+		result.Radar = mergeRadarItems(result.Radar, valid)
 	}
-
-	var parsed struct {
-		Outline []OutlineBucket `json:"outline"`
-		Radar   []RadarItem     `json:"radar"`
-	}
-	if err := json.Unmarshal([]byte(extractJSONBlock(resp.Content)), &parsed); err != nil {
-		return LiveIntelResult{Outline: fallbackOutline, Radar: localRadar, SegmentCount: len(segments), Fallback: Failed(err)}
-	}
-	outline := parsed.Outline
-	if len(outline) == 0 {
-		return LiveIntelResult{Outline: fallbackOutline, Radar: mergeRadarItems(parsed.Radar, localRadar), SegmentCount: len(segments), Fallback: Failed(nil)}
-	}
-	radar := mergeRadarItems(parsed.Radar, localRadar)
-	return LiveIntelResult{Outline: outline, Radar: radar, SegmentCount: len(segments), GeneratedWithAI: true}
+	return result
 }
 
 func mergeRadarItems(primary, fallback []RadarItem) []RadarItem {

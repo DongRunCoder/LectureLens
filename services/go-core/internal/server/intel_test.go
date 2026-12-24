@@ -118,3 +118,41 @@ func TestCatchupRollingOutlineAndExamDDLRadar(t *testing.T) {
 		t.Fatalf("expected exam_cue + ddl radar items, got %+v", intel.Radar)
 	}
 }
+
+func TestThreeHourOutlineUsesWindowsAndPreservesEarlyDeadline(t *testing.T) {
+	var calls int
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body struct{ Messages []llm.ChatMessage }
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		var payload struct{ Buckets []llm.OutlineBucket }
+		if err := json.Unmarshal([]byte(body.Messages[1].Content), &payload); err != nil || len(payload.Buckets) > 6 {
+			t.Error(err)
+			return
+		}
+		calls++
+		for i := range payload.Buckets {
+			payload.Buckets[i].TitleZh = "本节课"
+			payload.Buckets[i].SummaryZh = "要点"
+		}
+		content, _ := json.Marshal(map[string]any{"outline": payload.Buckets})
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]string{"content": string(content)}}}})
+	}))
+	defer up.Close()
+	segs := []repo.TranscriptSegment{{StartMS: 0, RawText: "The exam assignment is due before Friday."}}
+	for i := range 3600 {
+		segs = append(segs, repo.TranscriptSegment{StartMS: int64(i) * 3000, RawText: strings.Repeat("向量投影。", 25)})
+	}
+	got := llm.NewDeepSeekClient(up.URL, nil).BuildOutlineAndRadar(t.Context(), "fixture", "c", "l", segs, true)
+	if calls < 6 || len(got.Outline) != 36 || !got.GeneratedWithAI {
+		t.Fatal(calls, len(got.Outline), got.Fallback)
+	}
+	for _, x := range got.Radar {
+		if x.Kind == "ddl" && x.TimestampMS == 0 {
+			return
+		}
+	}
+	t.Fatal("lost early assignment")
+}

@@ -78,7 +78,12 @@ func (s *Server) handleLectureIntel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	useAI := r.URL.Query().Get("use_ai") == "true"
+	rev := s.deps.Vault.ChatRevision()
 	dsKey, _ := s.resolveChatKey()
 	result := s.deps.DeepSeek.BuildOutlineAndRadar(r.Context(), dsKey, lec.CourseID, lec.ID, segments, useAI)
+	if useAI && s.deps.Vault.ChatRevision() != rev {
+		writeError(w, 409, "credential_changed", "提纲生成期间配置已变化。")
+		return
+	}
 	writeJSON(w, http.StatusOK, result)
 }
