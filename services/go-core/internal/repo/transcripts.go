@@ -9,6 +9,8 @@ import (
 )
 
 type AudioChunk struct {
+	CaptureID          string `json:"capture_id,omitempty"`
+	AudioLocalOnly     bool   `json:"audio_local_only"`
 	ID                 string `json:"id"`
 	LectureID          string `json:"lecture_id"`
 	SeqIndex           int    `json:"seq_index"`
@@ -25,7 +27,7 @@ type AudioChunk struct {
 
 var ErrAudioChunkConflict = errors.New("audio chunk sequence already contains different data")
 
-const audioChunkColumns = `id, lecture_id, seq_index, start_ms, end_ms, file_path, asr_status, sha256, created_at, translation_pending != 0, asr_attempts, asr_retry_at_ms`
+const audioChunkColumns = `id, lecture_id, seq_index, start_ms, end_ms, file_path, asr_status, sha256, created_at, translation_pending != 0, asr_attempts, asr_retry_at_ms,capture_id,audio_local_only`
 
 type TranscriptSegment struct {
 	ID                  string  `json:"id"`
@@ -114,6 +116,7 @@ func (r *Repository) RecoverInterruptedLectures(ctx context.Context) (int64, err
 		// cancelled work untouched and invalidate leases from the old Core.
 		for _, statement := range []string{
 			`UPDATE jobs SET state='queued',generation=generation+1,lease_until_ms=0,retry_at_ms=0 WHERE state='running' AND dedupe_key IS NOT NULL AND job_type IN ('snapshot_ocr','mock_exam','rag_index')`,
+			`UPDATE lecture_captures SET state=CASE WHEN state='paused' THEN 'paused_interrupted' ELSE 'interrupted' END WHERE state IN ('paused','active')`,
 			`UPDATE snapshots SET processing_status='queued' WHERE processing_status='running' AND job_id IN(SELECT id FROM jobs WHERE state='queued')`,
 			`UPDATE document_page_tasks SET state='queued',lease_token='',lease_until_ms=0 WHERE state='running'`,
 		} {
@@ -174,12 +177,14 @@ func (r *Repository) storeAudioChunk(ctx context.Context, c AudioChunk, imported
 			c.EndMS = duration + (c.EndMS - c.StartMS)
 			c.StartMS = duration
 			status = "recorded"
+		} else if err := bindChunk(ctx, tx, &c); err != nil {
+			return err
 		}
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO audio_chunks (id, lecture_id, seq_index, start_ms, end_ms, file_path, asr_status, sha256, created_at, translation_pending)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO audio_chunks (id, lecture_id, seq_index, start_ms, end_ms, file_path, asr_status, sha256, created_at, translation_pending,capture_id,audio_local_only)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?)
 			ON CONFLICT(lecture_id, seq_index) DO NOTHING`,
-			c.ID, c.LectureID, c.SeqIndex, c.StartMS, c.EndMS, c.FilePath, c.ASRStatus, c.SHA256, c.CreatedAt, c.TranslationPending)
+			c.ID, c.LectureID, c.SeqIndex, c.StartMS, c.EndMS, c.FilePath, c.ASRStatus, c.SHA256, c.CreatedAt, c.TranslationPending, c.CaptureID, c.AudioLocalOnly)
 		if err != nil {
 			return err
 		}
@@ -377,7 +382,7 @@ func scanAudioChunk(row interface{ Scan(...any) error }) (AudioChunk, error) {
 	var c AudioChunk
 	err := row.Scan(
 		&c.ID, &c.LectureID, &c.SeqIndex, &c.StartMS, &c.EndMS, &c.FilePath, &c.ASRStatus, &c.SHA256, &c.CreatedAt, &c.TranslationPending,
-		&c.ASRAttempts, &c.ASRRetryAtMS,
+		&c.ASRAttempts, &c.ASRRetryAtMS, &c.CaptureID, &c.AudioLocalOnly,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AudioChunk{}, ErrNotFound

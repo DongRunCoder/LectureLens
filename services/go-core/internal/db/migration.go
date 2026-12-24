@@ -166,6 +166,7 @@ func applySchema(ctx context.Context, conn *sql.Conn) error {
 		{version: 24, ddl: jobsSchema},
 		{version: 25, ddl: usageSchema},
 		{version: 26, ddl: documentsSchema},
+		{version: 27, ddl: capturesSchema},
 	}
 	appliedAt := time.Now().UTC().Format(time.RFC3339)
 	for _, step := range steps {

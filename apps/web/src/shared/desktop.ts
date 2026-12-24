@@ -67,6 +67,8 @@ export interface RecordingChunkPayload {
   seqIndex: number;
   startMs: number;
   endMs: number;
+  captureId?: string;
+  audioLocalOnly?: boolean;
   translate: boolean;
   audio: ArrayBuffer;
 }
@@ -106,7 +108,7 @@ export interface DesktopBridge {
   saveRecordingCheckpoint?(chunk: RecordingChunkPayload): Promise<void>;
   getPendingRecordingPosition?(lectureId: string): Promise<{ nextSeqIndex: number; endMs: number; count: number }>;
   getRecordingSpoolIssues?(lectureId: string): Promise<{ lectureChunks: number; unassignedChunks: number }>;
-  setRecordingActive?(active: boolean, lectureId?: string, phase?: 'starting' | 'capturing' | 'paused' | 'saving'): Promise<void>;
+  setRecordingActive?(active: boolean, lectureId?: string, phase?: 'starting' | 'capturing' | 'paused' | 'saving', selection?: { captureId?: string; audioLocalOnly?: boolean }): Promise<void>;
   getShortcutStatus?(): Promise<ShortcutStatus>;
   onShortcutStatus?(handler: (status: ShortcutStatus) => void): () => void;
   onRecordingClose?(handler: () => Promise<boolean>): () => void;

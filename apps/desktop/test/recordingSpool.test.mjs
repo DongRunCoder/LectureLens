@@ -29,7 +29,7 @@ async function acknowledge(req, res, body, corrupt = false) {
   const form = await new Response(body, { headers: { 'Content-Type': req.headers['content-type'] } }).formData();
   const sha256 = createHash('sha256').update(Buffer.from(await form.get('audio').arrayBuffer())).digest('hex');
   res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ chunk: {
-    id: 'chunk-id', lecture_id, sha256: corrupt ? 'wrong' : sha256,
+    id: 'chunk-id', lecture_id, capture_id: form.get('capture_id'), audio_local_only: form.get('audio_local_only') === 'true', sha256: corrupt ? 'wrong' : sha256,
     seq_index: Number(form.get('seq_index')), start_ms: Number(form.get('start_ms')), end_ms: Number(form.get('end_ms')),
   } }));
 }
@@ -183,7 +183,7 @@ test('a durable recording survives Core downtime and a desktop restart, and is r
   try {
     const bytes = fixtureAudio();
     await first.start();
-    await first.save({ lectureId: 'lecture-a', seqIndex: 4, startMs: 17000, endMs: 18100, translate: false,
+    await first.save({ lectureId: 'lecture-a', captureId: 'capture-123', audioLocalOnly: true, seqIndex: 4, startMs: 17000, endMs: 18100, translate: false,
       audio: Uint8Array.from(bytes).buffer });
     assert.deepEqual(first.getPendingPosition('lecture-a'), { nextSeqIndex: 5, endMs: 18100, count: 1 });
     await first.stop();
@@ -205,6 +205,8 @@ test('a durable recording survives Core downtime and a desktop restart, and is r
     const multipart = last.body.toString('utf8');
     assert.match(multipart, /name="seq_index"\r\n\r\n4\r\n/);
     assert.match(multipart, /name="translate"\r\n\r\nfalse\r\n/);
+    assert.match(multipart, /name="capture_id"\r\n\r\ncapture-123\r\n/);
+    assert.match(multipart, /name="audio_local_only"\r\n\r\ntrue\r\n/);
     assert.deepEqual(restarted.getPendingPosition('lecture-a'), { nextSeqIndex: 0, endMs: 0, count: 0 });
   } finally {
     await first.stop();

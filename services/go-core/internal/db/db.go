@@ -17,6 +17,9 @@ import (
 	"modernc.org/sqlite"
 )
 
+//go:embed captures_v27.sql
+var capturesSchema string
+
 //go:embed workflow_v22.sql
 var workflowSchema string
 
@@ -86,7 +89,7 @@ var ragAccentSchema string
 //go:embed context_v21.sql
 var contextSchema string
 
-const currentSchemaVersion = 26
+const currentSchemaVersion = 27
 
 // CurrentSchemaVersion is the newest schema this build can open and migrate.
 const CurrentSchemaVersion = currentSchemaVersion
@@ -180,6 +183,9 @@ func applyAdditiveMigrations(ctx context.Context, conn *sql.Conn) error {
 		column string
 		ddl    string
 	}{
+		{"audio_chunks", "capture_id", `ALTER TABLE audio_chunks ADD COLUMN capture_id TEXT NOT NULL DEFAULT ''`},
+		{"audio_chunks", "audio_local_only", `ALTER TABLE audio_chunks ADD COLUMN audio_local_only INTEGER NOT NULL DEFAULT 0`},
+		{"transcript_segments", "import_id", `ALTER TABLE transcript_segments ADD COLUMN import_id TEXT NOT NULL DEFAULT ''`},
 		{"api_usage_logs", "attempt_id", `ALTER TABLE api_usage_logs ADD COLUMN attempt_id TEXT`},
 		{"api_usage_logs", "capability", `ALTER TABLE api_usage_logs ADD COLUMN capability TEXT NOT NULL DEFAULT 'unknown'`},
 		{"api_usage_logs", "request_kind", `ALTER TABLE api_usage_logs ADD COLUMN request_kind TEXT NOT NULL DEFAULT 'unknown'`},

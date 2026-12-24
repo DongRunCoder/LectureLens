@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import { registerProxyIpc, withSystemProxy } from './proxyIpc';
 import { holdWorkspace, runDataBackup, type DataBackupReport } from '../dataBackup';
 import { CaptureGate, type CapturePhase } from '../shortcuts';
-import { RecordingSpool, type RecordingChunk } from '../recordingSpool';
+import { RecordingSpool, validSelection, type CaptureSelection, type RecordingChunk } from '../recordingSpool';
 import { Profiles } from '../profiles';
 import { SecretStore } from '../secretStore';
 import { SidecarManager, type SecretPayload } from '../sidecar';
@@ -16,6 +16,8 @@ let acquiringLease: Promise<void> | undefined;
 let preferredCaptureSourceId: string | null = null;
 export let recordingActive = false;
 let recordingLectureId: string | undefined;
+let captureSelection: CaptureSelection = {};
+let capturePhase: CapturePhase | undefined;
 let captureGate: CaptureGate | undefined;
 let captureRevision = 0;
 let captureRecovery = Promise.resolve();
@@ -36,7 +38,10 @@ function resolveWorkerDir(): string {
   return process.env.LECTURE_LENS_WORKER_DIR ?? join(resolveRepoRoot(), 'services', 'py-worker');
 }
 
-function setCaptureIntent(active: boolean, lectureId?: string, phase?: CapturePhase): void {
+function setCaptureIntent(active: boolean, lectureId?: string, phase?: CapturePhase, selection?: CaptureSelection): void {
+  if (!active || lectureId !== recordingLectureId) captureSelection = {};
+  if (selection && active) captureSelection = { ...captureSelection, ...selection };
+  capturePhase = active ? phase : undefined;
   recordingActive = active;
   recordingLectureId = active ? lectureId : undefined;
   captureRevision++;
@@ -66,7 +71,9 @@ export function abandonCapture(): Promise<void> {
 
 async function captureRequest(endpoint: { baseUrl: string; token: string }, lectureId: string, action: 'start' | 'stop', signal: AbortSignal) {
   const response = await fetch(`${endpoint.baseUrl}/api/v1/lectures/${encodeURIComponent(lectureId)}/live/${action}`, {
-    method: 'POST', headers: { Authorization: `Bearer ${endpoint.token}` }, signal,
+    method: 'POST', headers: { Authorization: `Bearer ${endpoint.token}`, 'Content-Type': 'application/json' }, signal,
+    body: action === 'start' ? JSON.stringify({ capture_id: captureSelection.captureId,
+      audio_local_only: captureSelection.audioLocalOnly, paused: capturePhase === 'paused' }) : undefined,
   });
   await response.body?.cancel();
   return response.status;
@@ -175,6 +182,10 @@ export async function startWorkspaceIpc(
       if (!workspaceLease?.held() && !dataMaintenance) await ensureWorkspaceLease();
       if (dataMaintenance || !recordingSpool || !workspaceLease?.held()) throw new Error('录音队列暂不可用，请等待数据维护完成或重新打开应用。');
       if (method === 'checkpoint' && chunk) void captureGate?.checkpoint(chunk.lectureId);
+      if (chunk?.lectureId === recordingLectureId && captureSelection.captureId &&
+          (!chunk.captureId || chunk.captureId === captureSelection.captureId)) {
+        chunk = { ...chunk, captureId: captureSelection.captureId, audioLocalOnly: captureSelection.audioLocalOnly || chunk.audioLocalOnly };
+      }
       return recordingSpool[method](chunk);
     });
   }
@@ -188,7 +199,7 @@ export async function startWorkspaceIpc(
     if (!recordingSpool) throw new Error('录音队列暂不可用。');
     return recordingSpool.getRecordingIssues(lectureId);
   });
-  ipcMain.handle('recording:set-active', async (event, active: boolean, lectureId?: string, phase?: CapturePhase) => {
+  ipcMain.handle('recording:set-active', async (event, active: boolean, lectureId?: string, phase?: CapturePhase, selection?: CaptureSelection) => {
     if (event.sender !== mainWindow()?.webContents) throw new Error('录音请求必须来自课程窗口。');
     if (active) {
       await captureRecovery;
@@ -198,7 +209,8 @@ export async function startWorkspaceIpc(
     if (phase !== undefined && !['starting', 'capturing', 'paused', 'saving'].includes(phase)) {
       throw new Error('未知的采集阶段。');
     }
-    setCaptureIntent(active === true, typeof lectureId === 'string' && /^[\w-]{1,128}$/.test(lectureId) ? lectureId : undefined, phase);
+    if (selection !== undefined && !validSelection(selection)) throw new Error('录音代次或音频偏好无效。');
+    setCaptureIntent(active === true, typeof lectureId === 'string' && /^[\w-]{1,128}$/.test(lectureId) ? lectureId : undefined, phase, selection);
   });
 
   let secretWrites = Promise.resolve();

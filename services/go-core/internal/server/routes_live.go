@@ -26,7 +26,9 @@ func (s *Server) registerLiveRoutes() {
 	s.mux.HandleFunc("GET /api/v1/live/session", s.requireAuth(s.handleGetLiveSession))
 	s.mux.HandleFunc("GET /api/v1/lectures/{id}/live/asr", s.handleLiveASR)
 	s.mux.HandleFunc("POST /api/v1/lectures/{id}/live/start", s.requireAuth(s.handleLiveStart))
-	s.mux.HandleFunc("POST /api/v1/lectures/{id}/live/stop", s.requireAuth(s.handleLiveStop))
+	for _, action := range []string{"pause", "resume", "stop"} {
+		s.mux.HandleFunc("POST /api/v1/lectures/{id}/live/"+action, s.requireAuth(s.handleLiveControl))
+	}
 	s.mux.HandleFunc("POST /api/v1/lectures/{id}/audio-chunks", s.requireAuth(s.handleUploadAudioChunk))
 	s.mux.HandleFunc("GET /api/v1/lectures/{id}/transcripts", s.requireAuth(s.handleListTranscripts))
 	s.mux.HandleFunc("POST /api/v1/lectures/{id}/reprocess-offline", s.requireAuth(s.handleReprocessOffline))
@@ -95,6 +97,32 @@ func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+type captureCommandBody struct {
+	CaptureID  string `json:"capture_id"`
+	Local      *bool  `json:"audio_local_only"`
+	Provider   string `json:"provider"`
+	Paused     bool   `json:"paused"`
+	DurationMS int64  `json:"duration_ms"`
+}
+
+func readCaptureCommand(w http.ResponseWriter, r *http.Request) (body captureCommandBody, ok bool) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+	if err != nil || len(raw) > 0 && json.Unmarshal(raw, &body) != nil || body.DurationMS < 0 {
+		writeError(w, 400, "invalid_capture", "录音请求参数无效。")
+		return
+	}
+	switch body.Provider {
+	case "local_vad", "auto", "deepgram", "bailian":
+		local := body.Provider == "local_vad" || body.Local != nil && *body.Local
+		body.Local = &local
+	case "":
+	default:
+		writeError(w, 400, "invalid_provider", "不支持的录音服务。")
+		return
+	}
+	return body, true
+}
+
 func (s *Server) handleLiveStart(w http.ResponseWriter, r *http.Request) {
 	s.audioSessionMu.Lock()
 	defer s.audioSessionMu.Unlock()
@@ -107,6 +135,18 @@ func (s *Server) handleLiveStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if session := s.deps.Hub.Session(); session.Active && session.LectureID != lec.ID {
 		writeError(w, http.StatusConflict, "live_session_active", "已有其他课时正在录制，请先结束当前录制。")
+		return
+	}
+	body, ok := readCaptureCommand(w, r)
+	if !ok {
+		return
+	}
+	if session := s.deps.Hub.Session(); session.Active {
+		if body.CaptureID != "" && body.CaptureID != session.CaptureID || body.Local != nil && *body.Local != session.AudioLocalOnly {
+			writeError(w, 409, "capture_conflict", "录音代次或音频偏好发生变化。")
+			return
+		}
+		writeJSON(w, 200, session)
 		return
 	}
 	if err := s.recoverRecordedAudio(r.Context(), lec.ID); err != nil {
@@ -139,17 +179,26 @@ func (s *Server) handleLiveStart(w http.ResponseWriter, r *http.Request) {
 		writeRepoError(w, err)
 		return
 	}
-	if err := s.deps.Repo.UpdateLectureState(r.Context(), lec.ID, "recording", lec.DurationMS); err != nil {
+	capture, err := s.deps.Repo.BeginCapture(r.Context(), lec.ID, body.CaptureID, body.Local, body.Paused)
+	if errors.Is(err, repo.ErrJobConflict) {
+		writeError(w, 409, "capture_conflict", "录音代次不可用。")
+		return
+	}
+	if err != nil {
 		writeRepoError(w, err)
 		return
 	}
 	credentials, _ := s.deps.Vault.CaptureBailianASRCredentials()
 	snap := s.deps.Hub.UpdateSession(func(st *LiveSessionState) {
 		st.Active = true
+		st.AudioLocalOnly = capture.Local
+		st.TextCloudAllowed = true
+		st.CaptureID = capture.ID
+		st.Paused = capture.Paused
 		st.LectureID = lec.ID
 		st.CourseID = lec.CourseID
 		st.LectureTitle = lec.Title
-		st.ElapsedMS = lec.DurationMS
+		st.ElapsedMS = max(lec.DurationMS, capture.ThroughMS)
 		st.NextSeqIndex = nextSeq
 		st.PendingOffline = pending
 		st.ASRMode = ""
@@ -159,35 +208,54 @@ func (s *Server) handleLiveStart(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
-func (s *Server) handleLiveStop(w http.ResponseWriter, r *http.Request) {
-	s.audioSessionMu.Lock()
-	defer s.audioSessionMu.Unlock()
-	session := s.deps.Hub.Session()
-	if !session.Active || session.LectureID != r.PathValue("id") {
-		writeJSON(w, http.StatusOK, session)
+func (s *Server) handleLiveControl(w http.ResponseWriter, r *http.Request) {
+	body, ok := readCaptureCommand(w, r)
+	if !ok {
 		return
 	}
-	lec, err := s.deps.Repo.GetLecture(r.Context(), r.PathValue("id"))
+	s.audioSessionMu.Lock()
+	defer s.audioSessionMu.Unlock()
+	s.storageFilesMu.Lock()
+	defer s.storageFilesMu.Unlock()
+	session := s.deps.Hub.Session()
+	if body.CaptureID != "" && session.CaptureID != body.CaptureID {
+		writeError(w, 409, "capture_conflict", "录音代次不一致。")
+		return
+	}
+	action := filepath.Base(r.URL.Path)
+	if !session.Active || session.LectureID != r.PathValue("id") || action == "pause" && session.Paused || action == "resume" && !session.Paused {
+		writeJSON(w, 200, session)
+		return
+	}
+	lec, err := s.deps.Repo.GetLecture(r.Context(), session.LectureID)
 	if err != nil {
 		writeRepoError(w, err)
 		return
 	}
-	var body struct {
-		DurationMS int64 `json:"duration_ms"`
+	state := map[string]string{"pause": "paused", "resume": "active", "stop": "stopped"}[action]
+	through := max(lec.DurationMS, session.ElapsedMS)
+	if !session.Paused {
+		through = max(through, body.DurationMS)
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
-	dur := max(lec.DurationMS, body.DurationMS)
-	if err := s.deps.Repo.UpdateLectureState(r.Context(), lec.ID, "recorded", dur); err != nil {
+	if session.CaptureID == "" && action == "stop" {
+		err = s.deps.Repo.UpdateLectureState(r.Context(), lec.ID, "recorded", through)
+	} else {
+		err = s.deps.Repo.TransitionCapture(r.Context(), lec.ID, session.CaptureID, state, through)
+	}
+	if err != nil {
 		writeRepoError(w, err)
 		return
 	}
 	snap := s.deps.Hub.UpdateSession(func(st *LiveSessionState) {
-		if st.LectureID == lec.ID {
-			st.Active = false
-			st.ElapsedMS = max(st.ElapsedMS, dur)
-		}
+		st.Active = action != "stop"
+		st.Paused = action == "pause"
+		st.ElapsedMS = max(st.ElapsedMS, through)
+		st.ASRMode = ""
 	})
-	writeJSON(w, http.StatusOK, snap)
+	if action != "resume" {
+		s.liveASR.interrupt(session)
+	}
+	writeJSON(w, 200, snap)
 }
 
 func (s *Server) handleUploadAudioChunk(w http.ResponseWriter, r *http.Request) {
@@ -226,7 +294,13 @@ func (s *Server) handleUploadAudioChunk(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	local := r.FormValue("audio_local_only")
+	if local != "" && local != "true" && local != "false" {
+		writeError(w, 400, "invalid_capture", "音频偏好无效。")
+		return
+	}
 	chunk, err := s.persistAudioChunk(r.Context(), repo.AudioChunk{
+		CaptureID: r.FormValue("capture_id"), AudioLocalOnly: local == "true",
 		LectureID: lec.ID, SeqIndex: seqIndex, StartMS: startMS, EndMS: endMS,
 		TranslationPending: r.FormValue("translate") != "false",
 	}, ext, rawBytes)
@@ -235,7 +309,7 @@ func (s *Server) handleUploadAudioChunk(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.deps.Hub.UpdateSession(func(st *LiveSessionState) {
-		if st.LectureID == lec.ID {
+		if st.LectureID == lec.ID && (chunk.CaptureID == "" || chunk.CaptureID == st.CaptureID) {
 			st.ElapsedMS = max(st.ElapsedMS, chunk.EndMS)
 			st.NextSeqIndex = max(st.NextSeqIndex, chunk.SeqIndex+1)
 		}
@@ -263,7 +337,7 @@ var errWriteAudio = errors.New("write local audio")
 
 func writeAudioStorageError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, repo.ErrAudioChunkConflict):
+	case errors.Is(err, repo.ErrJobConflict), errors.Is(err, repo.ErrAudioChunkConflict):
 		writeError(w, http.StatusConflict, "audio_chunk_conflict", "该录音分片序号已有不同内容。")
 	case errors.Is(err, errRecordingPending):
 		writeError(w, http.StatusConflict, "recording_pending", "请等待录音分片完成落盘后再导入音频。")

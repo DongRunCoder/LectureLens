@@ -10,6 +10,10 @@ import (
 )
 
 type LiveSessionState struct {
+	CaptureID            string `json:"capture_id,omitempty"`
+	Paused               bool   `json:"paused"`
+	AudioLocalOnly       bool   `json:"audio_local_only"`
+	TextCloudAllowed     bool   `json:"text_cloud_allowed"`
 	Active               bool   `json:"active"`
 	LectureID            string `json:"lecture_id,omitempty"`
 	CourseID             string `json:"course_id,omitempty"`

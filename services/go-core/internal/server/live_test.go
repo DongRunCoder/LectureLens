@@ -336,3 +336,81 @@ func waitForAudioState(t *testing.T, reached func() bool) {
 	}
 	t.Fatal("audio worker did not reach expected state")
 }
+
+func captureCommand(t *testing.T, api *Server, id, action, body string, code int) LiveSessionState {
+	t.Helper()
+	req := httptest.NewRequest("POST", "/api/v1/lectures/"+id+"/live/"+action, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer fixture")
+	res := httptest.NewRecorder()
+	api.Handler().ServeHTTP(res, req)
+	var live LiveSessionState
+	if res.Code != code || json.Unmarshal(res.Body.Bytes(), &live) != nil {
+		t.Fatal(action, res.Code, res.Body)
+	}
+	return live
+}
+func TestCaptureLocalBeforeHandshakeSurvivesRestart(t *testing.T) {
+	api, r, lec := isolatedRecording(t)
+	var calls atomic.Int32
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) { calls.Add(1); w.WriteHeader(401) }))
+	defer cloud.Close()
+	api.deps.Vault.Set(secrets.ProviderCloudASR, "fixture")
+	ctx := t.Context()
+	start := captureCommand(t, api, lec.ID, "start", `{"audio_local_only":true,"capture_id":"first"}`, 200)
+	if !start.AudioLocalOnly || !start.TextCloudAllowed || start.CaptureID != "first" {
+		t.Fatal(start)
+	}
+	if yes, e := r.LocalASROnly(ctx, lec.ID, 0, 5000); e != nil || !yes {
+		t.Fatal("selection lost before ASR", e)
+	}
+	if again := captureCommand(t, api, lec.ID, "start", "", 200); again.CaptureID != start.CaptureID || !again.AudioLocalOnly {
+		t.Fatal(again)
+	}
+	captureCommand(t, api, lec.ID, "start", `{"capture_id":"foreign"}`, 409)
+	if _, e := r.RecoverInterruptedLectures(ctx); e != nil {
+		t.Fatal(e)
+	}
+	restarted := New(Dependencies{Store: api.deps.Store, Repo: r, DataDir: api.deps.DataDir, Token: "fixture", Vault: api.deps.Vault, ASR: asr.NewHybridRouter(cloud.URL, nil, r)})
+	c, e := restarted.persistAudioChunk(ctx, repo.AudioChunk{LectureID: lec.ID, CaptureID: "first", SeqIndex: 0, EndMS: 5000}, ".wav", makeTinyWAV())
+	if e != nil || !c.AudioLocalOnly || c.CaptureID != "first" {
+		t.Fatal(c, e)
+	}
+	captureCommand(t, restarted, lec.ID, "start", `{"capture_id":"second","audio_local_only":false}`, 200)
+	captureCommand(t, restarted, lec.ID, "stop", `{"capture_id":"first"}`, 409)
+	if _, _, e = restarted.processAudioChunk(ctx, c); e != nil || calls.Load() != 0 {
+		t.Fatal("private audio reached cloud", calls.Load(), e)
+	}
+}
+func TestCapturePauseTailAndStop(t *testing.T) {
+	api, _, lec := isolatedRecording(t)
+	live := captureCommand(t, api, lec.ID, "start", `{"provider":"local_vad"}`, 200)
+	if !live.AudioLocalOnly || live.CaptureID == "" {
+		t.Fatal(live)
+	}
+	for range 2 {
+		if p := captureCommand(t, api, lec.ID, "pause", `{"duration_ms":1200}`, 200); !p.Active || !p.Paused {
+			t.Fatal(p)
+		}
+	}
+	c := repo.AudioChunk{CaptureID: live.CaptureID, LectureID: lec.ID, SeqIndex: 0, EndMS: 1200}
+	if _, err := api.persistAudioChunk(t.Context(), c, ".wav", makeTinyWAV()); err != nil {
+		t.Fatal("tail", err)
+	}
+	c.StartMS, c.EndMS, c.SeqIndex = 1200, 2200, 1
+	if _, err := api.persistAudioChunk(t.Context(), c, ".wav", makeTinyWAV()); err == nil {
+		t.Fatal("accepted paused audio")
+	}
+	for range 2 {
+		if st := captureCommand(t, api, lec.ID, "resume", "", 200); st.Paused || !st.AudioLocalOnly {
+			t.Fatal(st)
+		}
+	}
+	if _, err := api.persistAudioChunk(t.Context(), c, ".wav", makeTinyWAV()); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if st := captureCommand(t, api, lec.ID, "stop", "", 200); st.Paused || st.Active {
+			t.Fatal(st)
+		}
+	}
+}

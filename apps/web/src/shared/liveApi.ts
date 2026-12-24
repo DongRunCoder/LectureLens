@@ -1,6 +1,8 @@
 import type { CoreEndpoint } from './desktop';
 
 export interface AudioChunk {
+  capture_id?: string;
+  audio_local_only?: boolean;
   id: string;
   lecture_id: string;
   seq_index: number;
@@ -31,6 +33,10 @@ export interface TranscriptSegment {
 }
 
 export interface LiveSessionState {
+  capture_id?: string;
+  audio_local_only?: boolean;
+  text_cloud_allowed?: boolean;
+  paused?: boolean;
   active: boolean;
   lecture_id?: string;
   course_id?: string;
@@ -86,25 +92,41 @@ async function liveJson<T>(ep: CoreEndpoint, path: string, init: RequestInit = {
   return data as T;
 }
 
-export const startLiveLecture = (ep: CoreEndpoint, lectureId: string) =>
-  liveJson<LiveSessionState>(ep, `/api/v1/lectures/${lectureId}/live/start`, { method: 'POST', signal: AbortSignal.timeout(5000) });
+export interface CaptureOptions {
+  capture_id?: string;
+  audio_local_only?: boolean;
+  provider?: 'auto' | 'local_vad' | 'deepgram' | 'bailian';
+  paused?: boolean;
+}
+export const startLiveLecture = (ep: CoreEndpoint, lectureId: string, options?: CaptureOptions) =>
+  liveJson<LiveSessionState>(ep, `/api/v1/lectures/${lectureId}/live/start`, { method: 'POST', body: JSON.stringify(options), signal: AbortSignal.timeout(5000) });
 
-export const stopLiveLecture = (ep: CoreEndpoint, lectureId: string, durationMs: number) =>
+export const pauseLiveLecture = (ep: CoreEndpoint, lectureId: string, durationMs: number, captureId?: string) =>
+  liveJson<LiveSessionState>(ep, `/api/v1/lectures/${lectureId}/live/pause`, {
+    method: 'POST', body: JSON.stringify({ duration_ms: durationMs, capture_id: captureId }), signal: AbortSignal.timeout(5000),
+  });
+export const resumeLiveLecture = (ep: CoreEndpoint, lectureId: string, captureId?: string) =>
+  liveJson<LiveSessionState>(ep, `/api/v1/lectures/${lectureId}/live/resume`, {
+    method: 'POST', body: JSON.stringify({ capture_id: captureId }), signal: AbortSignal.timeout(5000),
+  });
+export const stopLiveLecture = (ep: CoreEndpoint, lectureId: string, durationMs: number, captureId?: string) =>
   liveJson<LiveSessionState>(ep, `/api/v1/lectures/${lectureId}/live/stop`, {
     method: 'POST',
-    body: JSON.stringify({ duration_ms: durationMs }),
+    body: JSON.stringify({ duration_ms: durationMs, capture_id: captureId }),
     signal: AbortSignal.timeout(5000),
   });
 
 export const uploadAudioChunk = (
   ep: CoreEndpoint,
   lectureId: string,
-  payload: { seqIndex: number; startMs: number; endMs: number; blob: Blob; translate?: boolean },
+  payload: { seqIndex: number; startMs: number; endMs: number; blob: Blob; translate?: boolean; captureId?: string; audioLocalOnly?: boolean },
 ) => {
   const form = new FormData();
   form.append('seq_index', String(payload.seqIndex));
   form.append('start_ms', String(payload.startMs));
   form.append('end_ms', String(payload.endMs));
+  if (payload.captureId) form.append('capture_id', payload.captureId);
+  if (payload.audioLocalOnly !== undefined) form.append('audio_local_only', String(payload.audioLocalOnly));
   form.append('translate', payload.translate === false ? 'false' : 'true');
   form.append('audio', payload.blob, `chunk-${payload.seqIndex}.wav`);
   return liveJson<{

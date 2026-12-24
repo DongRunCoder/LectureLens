@@ -419,3 +419,42 @@ func TestLiveBailianProviderExitPreservesPendingRecording(t *testing.T) {
 		t.Fatalf("provider exit changed the queued original: %v", err)
 	}
 }
+
+func TestCapturePauseDisconnectsProviderAndResumeUsesFreshSocket(t *testing.T) {
+	cloud := serveBailianFixture(t, 0)
+	api, r, l := isolatedRecording(t)
+	setLiveBailianFixtureKey(t, api, "sk-fixture-bailian-asr-key")
+	srv := httptest.NewServer(api.Handler())
+	defer srv.Close()
+	resumeFixtureRecording(t, api, l.ID)
+	ws, state := liveBailianSocket(t, srv.URL, l.ID, false)
+	if state["type"] != "ready" {
+		t.Fatal(state)
+	}
+	events, unsub := api.deps.Hub.Subscribe()
+	defer unsub()
+	sendBailianPCM(t, ws, 1)
+	_ = receiveBailianDraft(t, events, func(d liveASRDraft) bool { return !d.Final })
+	captureCommand(t, api, l.ID, "pause", "", 200)
+	select {
+	case <-cloud.wsClosed:
+	case <-time.After(time.Second * 3):
+		t.Fatal("upstream stayed open")
+	}
+	before, _ := r.GetUsageSummary(t.Context(), "")
+	closed, res := liveBailianSocket(t, srv.URL, l.ID, false)
+	_ = closed.Close()
+	if res["type"] != "error" {
+		t.Fatal("paused stream accepted", res)
+	}
+	after, _ := r.GetUsageSummary(t.Context(), "")
+	if before.AllTime.AudioSeconds != after.AllTime.AudioSeconds {
+		t.Fatal("billed during pause")
+	}
+	captureCommand(t, api, l.ID, "resume", "", 200)
+	fresh, res := liveBailianSocket(t, srv.URL, l.ID, false)
+	if res["type"] != "ready" {
+		t.Fatal(res)
+	}
+	_ = fresh.Close()
+}

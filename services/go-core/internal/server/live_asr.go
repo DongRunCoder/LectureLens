@@ -39,6 +39,7 @@ func isLiveASRFileSocket(r *http.Request) bool {
 }
 
 type liveASRStart struct {
+	CaptureID  string `json:"capture_id"`
 	Provider   string `json:"provider"`
 	Translate  *bool  `json:"translate"`
 	StartMS    int64  `json:"start_ms"`
@@ -99,22 +100,29 @@ func (s *Server) handleLiveASR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	lectureID := r.PathValue("id")
+	s.audioSessionMu.Lock()
 	state := s.deps.Hub.Session()
-	if !state.Active || state.LectureID != lectureID || start.StartMS < state.ElapsedMS-5 || start.StartMS > state.ElapsedMS+60_000 {
+	if !state.Active || state.Paused || start.CaptureID != "" && state.CaptureID != start.CaptureID || state.LectureID != lectureID || start.StartMS < state.ElapsedMS-5 || start.StartMS > state.ElapsedMS+60_000 {
+		s.audioSessionMu.Unlock()
 		writeLiveASRStatus(local, "error", "实时字幕需要当前录音及有效的时间位置。", true, false)
 		return
 	}
 	switch start.Provider {
 	case "", "auto", "bailian", "deepgram", "local_vad":
 	default:
+		s.audioSessionMu.Unlock()
 		writeLiveASRStatus(local, "error", "不支持的实时识别服务。", false, false)
 		return
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	take := &liveASRTake{id: rand.Text(), lectureID: lectureID, start: start.StartMS, stable: start.StartMS, translations: make(map[string]cachedTranslation),
+	if state.AudioLocalOnly {
+		start.Provider = "local_vad"
+	}
+	take := &liveASRTake{captureID: state.CaptureID, cancel: cancel, id: rand.Text(), lectureID: lectureID, start: start.StartMS, stable: start.StartMS, translations: make(map[string]cachedTranslation),
 		lastActive: time.Now(), active: true}
 	if !s.liveASR.add(take) {
+		s.audioSessionMu.Unlock()
 		writeLiveASRStatus(local, "error", "这堂课已有一个实时字幕连接。", true, false)
 		return
 	}
@@ -125,9 +133,14 @@ func (s *Server) handleLiveASR(w http.ResponseWriter, r *http.Request) {
 		notifyAudioWorker(s.audioAvailable)
 	}()
 	if err := s.deps.Repo.SetLocalASR(ctx, lectureID, start.StartMS, start.Provider == "local_vad"); err != nil {
+		s.audioSessionMu.Unlock()
 		writeLiveASRStatus(local, "error", "无法保存识别偏好，请重试。", true, false)
 		return
 	}
+	if start.Provider == "local_vad" {
+		s.deps.Hub.UpdateSession(func(st *LiveSessionState) { st.AudioLocalOnly = true })
+	}
+	s.audioSessionMu.Unlock()
 	glossary, err := s.deps.Repo.ASRGlossary(ctx, state.CourseID)
 	if err != nil {
 		writeLiveASRStatus(local, "error", "暂时无法读取课程术语。", true, false)
@@ -162,7 +175,7 @@ func (s *Server) handleLiveASR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.deps.Hub.UpdateSession(func(st *LiveSessionState) {
-		if st.LectureID == lectureID && st.Active {
+		if st.LectureID == lectureID && st.Active && !st.Paused && st.CaptureID == take.captureID && ctx.Err() == nil {
 			st.ASRMode = take.provider + "_realtime"
 			st.Notice = notice
 		}
@@ -229,14 +242,21 @@ func (s *Server) forwardLiveASR(ctx context.Context, local *websocket.Conn, take
 			return err
 		case frame, ok := <-frames:
 			state := s.deps.Hub.Session()
-			if !ok || frame.kind == websocket.TextMessage || !state.Active || state.LectureID != take.lectureID {
+			if !ok || frame.kind == websocket.TextMessage || !state.Active || state.Paused || state.CaptureID != take.captureID || state.LectureID != take.lectureID {
 				return s.finishLiveASR(ctx, take, upstream, upstreamDone)
 			}
 			if frame.kind != websocket.BinaryMessage || len(frame.data) == 0 || len(frame.data)%2 != 0 || ctx.Err() != nil {
 				return errors.New("invalid live ASR audio frame")
 			}
+			take.sendMu.Lock()
+			if ctx.Err() != nil {
+				take.sendMu.Unlock()
+				return ctx.Err()
+			}
 			s.liveASR.sent(take, frame.data)
-			if err := upstream.SendPCM(frame.data); err != nil {
+			err := upstream.SendPCM(frame.data)
+			take.sendMu.Unlock()
+			if err != nil {
 				return err
 			}
 		}

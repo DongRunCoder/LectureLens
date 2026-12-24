@@ -20,7 +20,7 @@ import (
 
 const maxRecordingChunkBytes = 16 * 1024 * 1024
 
-var recordingStagePattern = regexp.MustCompile(`^([\w-]{1,128})~([0-9]+)\.([0-9]+)\.([0-9]+)\.(true|false)\.([a-f0-9]{64})(\.[a-z0-9]+)$`)
+var recordingStagePattern = regexp.MustCompile(`^([\w-]{1,128})~([0-9]+)\.([0-9]+)\.([0-9]+)\.(true|false)\.([a-f0-9]{64})(?:\.([\w-]{0,64})\.(true|false))?(\.[a-z0-9]+)$`)
 
 func (s *Server) recordingCommitDir() string {
 	return filepath.Join(s.storageDir(), "recording-pending", "core")
@@ -91,9 +91,16 @@ func (s *Server) writeOriginalAudio(chunk repo.AudioChunk, ext string, data []by
 // one recoverable input across failures between the audio file and SQLite.
 func (s *Server) commitRecordedAudio(ctx context.Context, chunk repo.AudioChunk, ext string, data []byte) (repo.AudioChunk, error) {
 	chunk.SHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
+	if err := s.deps.Repo.BindChunk(ctx, &chunk); err != nil {
+		return repo.AudioChunk{}, err
+	}
+	metadata := ""
+	if chunk.CaptureID != "" || chunk.AudioLocalOnly {
+		metadata = fmt.Sprintf(".%s.%t", chunk.CaptureID, chunk.AudioLocalOnly)
+	}
 	queueDir := s.recordingCommitDir()
 	name := fmt.Sprintf("%s~%d.%d.%d.%t.%s%s", chunk.LectureID, chunk.SeqIndex,
-		chunk.StartMS, chunk.EndMS, chunk.TranslationPending, chunk.SHA256, ext)
+		chunk.StartMS, chunk.EndMS, chunk.TranslationPending, chunk.SHA256, metadata+ext)
 	queued := filepath.Join(queueDir, name)
 	existing, err := s.deps.Repo.GetAudioChunkAtSequence(ctx, chunk.LectureID, chunk.SeqIndex)
 	switch {
@@ -241,11 +248,11 @@ func (s *Server) replayRecordedAudio(ctx context.Context, path string, fields []
 	}
 	sum := sha256.Sum256(data)
 	ext, _, ok := asr.DetectAudioContentType(data)
-	if !ok || ext != fields[7] || hex.EncodeToString(sum[:]) != fields[6] {
+	if !ok || ext != fields[9] || hex.EncodeToString(sum[:]) != fields[6] {
 		return errors.New("recording checksum or content type does not match")
 	}
 	chunk, err := s.commitRecordedAudio(ctx, repo.AudioChunk{LectureID: fields[1], SeqIndex: seq,
-		StartMS: start, EndMS: end, TranslationPending: fields[5] == "true"}, ext, data)
+		StartMS: start, EndMS: end, TranslationPending: fields[5] == "true", CaptureID: fields[7], AudioLocalOnly: fields[8] == "true"}, ext, data)
 	if err == nil && chunk.ASRStatus == "saved" {
 		notifyAudioWorker(s.audioAvailable)
 	}

@@ -167,7 +167,7 @@ func (s *Server) processAudioChunk(ctx context.Context, candidate repo.AudioChun
 		if err != nil {
 			return asr.TranscribeResult{}, nil, err
 		}
-		if !private {
+		if !private && !chunk.AudioLocalOnly {
 			cloudKey, cloudGuard = s.deps.Vault.CaptureCloudASRCredential()
 		}
 		res = s.deps.ASR.TranscribeChunk(ctx, asr.TranscribeRequest{

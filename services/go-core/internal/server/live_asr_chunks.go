@@ -25,6 +25,9 @@ type liveASRRegistry struct {
 }
 
 type liveASRTake struct {
+	captureID        string
+	cancel           context.CancelFunc
+	sendMu           sync.Mutex
 	translator       *asr.RealtimeTranslator
 	translations     map[string]cachedTranslation
 	id, lectureID    string
@@ -137,6 +140,26 @@ func (a *liveASRRegistry) isSilent(take *liveASRTake, begin, end int64, final bo
 	return true
 }
 
+// Fence the last send without holding the registry lock across network I/O.
+func (a *liveASRRegistry) interrupt(session LiveSessionState) {
+	a.mu.Lock()
+	var stopped []*liveASRTake
+	for _, t := range a.takes {
+		if t.active && t.lectureID == session.LectureID && t.captureID == session.CaptureID {
+			t.active = false
+			if t.cancel != nil {
+				t.cancel()
+			}
+			stopped = append(stopped, t)
+		}
+	}
+	a.mu.Unlock()
+	for _, t := range stopped {
+		t.sendMu.Lock()
+		t.sendMu.Unlock()
+	}
+}
+
 func (a *liveASRRegistry) end(take *liveASRTake) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -202,7 +225,7 @@ func (a *liveASRRegistry) plan(chunk repo.AudioChunk, previousThrough int64) liv
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, take := range a.takes {
-		if take.lectureID != chunk.LectureID || take.start > chunk.StartMS+2 || take.fallbackThrough > chunk.StartMS ||
+		if take.lectureID != chunk.LectureID || chunk.CaptureID != "" && take.captureID != chunk.CaptureID || take.start > chunk.StartMS+2 || take.fallbackThrough > chunk.StartMS ||
 			(!take.active && time.Since(take.lastActive) > 2*time.Minute) {
 			continue
 		}

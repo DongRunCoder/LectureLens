@@ -10,7 +10,15 @@ interface ChunkTimeline {
   endMs: number;
 }
 
-interface ChunkPosition extends ChunkTimeline {
+export interface CaptureSelection { captureId?: string; audioLocalOnly?: boolean }
+
+export function validSelection(value: CaptureSelection): boolean {
+  return !!value && typeof value === 'object' &&
+    (value.captureId === undefined || typeof value.captureId === 'string' && /^[\w-]{1,64}$/.test(value.captureId)) &&
+    (value.audioLocalOnly === undefined || typeof value.audioLocalOnly === 'boolean');
+}
+
+interface ChunkPosition extends ChunkTimeline, CaptureSelection {
   translate: boolean;
 }
 
@@ -45,7 +53,7 @@ function validTimeline(chunk: ChunkTimeline): boolean {
 }
 
 function decodeAudio(chunk: StoredChunk): Uint8Array<ArrayBuffer> {
-  if (typeof chunk.translate !== 'boolean' || typeof chunk.wav !== 'string' || chunk.wav.length > MAX_ENCODED_AUDIO) {
+  if (!validSelection(chunk) || typeof chunk.translate !== 'boolean' || typeof chunk.wav !== 'string' || chunk.wav.length > MAX_ENCODED_AUDIO) {
     throw new Error('无效的本地录音分片。');
   }
   const audio = Buffer.from(chunk.wav, 'base64');
@@ -185,7 +193,7 @@ export class RecordingSpool {
   }
 
   private encodeChunk(chunk: RecordingChunk): StoredChunk {
-    if (!validTimeline(chunk) || typeof chunk.translate !== 'boolean' || !(chunk.audio instanceof ArrayBuffer) ||
+    if (!validTimeline(chunk) || !validSelection(chunk) || typeof chunk.translate !== 'boolean' || !(chunk.audio instanceof ArrayBuffer) ||
         chunk.audio.byteLength <= 44 || chunk.audio.byteLength > MAX_AUDIO_BYTES) {
       throw new Error('录音分片参数无效。');
     }
@@ -221,7 +229,8 @@ export class RecordingSpool {
     const key = chunkKey(stored);
     const existing = await this.findFinal(key);
     if (existing) {
-      if (!hasSameTime(existing, stored) || existing.wav !== stored.wav || existing.translate !== stored.translate) {
+      if (!hasSameTime(existing, stored) || existing.wav !== stored.wav || existing.translate !== stored.translate ||
+          existing.captureId !== stored.captureId || existing.audioLocalOnly !== stored.audioLocalOnly) {
         throw new Error('录音序号已保存其他内容，请保留原声并检查恢复位置。');
       }
     } else {
@@ -366,6 +375,8 @@ export class RecordingSpool {
       form.append('start_ms', String(position.startMs));
       form.append('end_ms', String(position.endMs));
       form.append('translate', String(position.translate));
+        if (position.captureId) form.append('capture_id', position.captureId);
+        if (position.audioLocalOnly !== undefined) form.append('audio_local_only', String(position.audioLocalOnly));
       form.append('audio', new Blob([audio], { type: 'audio/wav' }), `chunk-${position.seqIndex}.wav`);
       const response = await fetch(`${endpoint.baseUrl}/api/v1/lectures/${encodeURIComponent(position.lectureId)}/audio-chunks`, {
         method: 'POST', body: form, headers: { Authorization: `Bearer ${endpoint.token}` },
@@ -379,7 +390,9 @@ export class RecordingSpool {
       try {
         const ack = (await response.json()).chunk;
         if (!ack?.id || ack.lecture_id !== position.lectureId || ack.seq_index !== position.seqIndex ||
-            ack.start_ms !== position.startMs || ack.end_ms !== position.endMs ||
+            (position.captureId && ack.capture_id !== position.captureId) ||
+              (position.audioLocalOnly && ack.audio_local_only !== true) ||
+              ack.start_ms !== position.startMs || ack.end_ms !== position.endMs ||
             ack.sha256 !== (position.sha256 ?? createHash('sha256').update(audio).digest('hex'))) {
           throw new Error('录音落盘确认与原始分片不一致。');
         }

@@ -34,3 +34,22 @@ func TestChunkPrivacySurvivesProviderChange(t *testing.T) {
 		}
 	}
 }
+
+func TestCaptureSwitchCannotRelaxSavedAudio(t *testing.T) {
+	r := openTestRepo(t)
+	ctx := t.Context()
+	c, _ := r.CreateCourse(ctx, "C", "Title", "")
+	l, _ := r.CreateLecture(ctx, c.ID, "Lesson", "live")
+	private := true
+	rec, e := r.BeginCapture(ctx, l.ID, "one", &private, false)
+	if e != nil || !rec.Local {
+		t.Fatal(e, rec)
+	}
+	if e := r.SetLocalASR(ctx, l.ID, 3000, false); e != nil {
+		t.Fatal(e)
+	}
+	chunk, err := r.UpsertAudioChunk(ctx, AudioChunk{LectureID: l.ID, SeqIndex: 1, CaptureID: "one", StartMS: 3000, EndMS: 6000, FilePath: "test.wav"})
+	if err != nil || !chunk.AudioLocalOnly {
+		t.Fatal(chunk, err)
+	}
+}
