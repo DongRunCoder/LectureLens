@@ -83,6 +83,9 @@ func (p *Pipeline) RunLectureRepair(ctx context.Context, lectureID, documentID, 
 	}
 	grouped := make(map[int][]repo.TranscriptSegment)
 	for _, seg := range segments {
+		if seg.IsUserVerified {
+			continue
+		}
 		pid := alignment[seg.ID]
 		if pid != "" {
 			if pg, ok := pageMap[pid]; ok {

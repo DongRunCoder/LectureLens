@@ -156,7 +156,7 @@ func (r *Repository) UpdateSegmentTranslations(ctx context.Context, updates map[
 			if err != nil {
 				continue
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE transcript_segments SET zh_translation = ? WHERE id = ?`, zh, segID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE transcript_segments SET zh_translation = ? WHERE id = ? AND is_user_verified=0`, zh, segID); err != nil {
 				return err
 			}
 		}

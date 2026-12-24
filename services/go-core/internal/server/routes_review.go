@@ -38,6 +38,7 @@ func (s *Server) registerReviewRoutes() {
 	s.mux.HandleFunc("GET /api/v1/lectures/{id}/review", s.requireAuth(s.handleGetLectureReview))
 	s.mux.HandleFunc("POST /api/v1/lectures/{id}/repair", s.requireAuth(s.handleRunLectureRepair))
 	s.mux.HandleFunc("PATCH /api/v1/lectures/{id}/settings", s.requireAuth(s.handlePatchLectureSettings))
+	s.mux.HandleFunc("PATCH /api/v1/segments/{id}", s.requireAuth(s.handleEditSegment))
 	s.mux.HandleFunc("POST /api/v1/segments/{id}/revert", s.requireAuth(s.handleRevertSegment))
 	s.mux.HandleFunc("POST /api/v1/segments/{id}/verify", s.requireAuth(s.handleVerifySegment))
 }
@@ -411,6 +412,27 @@ func (s *Server) handlePatchLectureSettings(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"updated": true, "audio_auto_delete": false})
+}
+
+func (s *Server) handleEditSegment(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Revision *int64 `json:"repair_revision"`
+		Text     string `json:"repaired_text"`
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body) != nil || body.Revision == nil {
+		writeRepoError(w, repo.ErrInvalidInput)
+		return
+	}
+	err := s.deps.Repo.EditSegment(r.Context(), r.PathValue("id"), *body.Revision, body.Text)
+	if errors.Is(err, repo.ErrRepairRevisionConflict) {
+		writeError(w, 409, "repair_revision_changed", "字幕已更新，请刷新并核对最新版本。")
+		return
+	}
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"updated": true, "repair_revision": *body.Revision + 1, "is_user_verified": true})
 }
 
 func (s *Server) handleRevertSegment(w http.ResponseWriter, r *http.Request) {

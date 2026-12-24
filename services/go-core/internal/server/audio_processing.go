@@ -320,7 +320,7 @@ func (s *Server) translateAudioChunk(ctx context.Context, chunk repo.AudioChunk)
 	waiting := false
 	items := make([]llm.TranslationItem, 0, len(segments))
 	for _, seg := range segments {
-		if seg.ZhTranslation == "" {
+		if seg.ZhTranslation == "" && !seg.IsUserVerified {
 			cached := s.liveASR.translation(seg.ID, rev)
 			if cached.pending {
 				waiting = true

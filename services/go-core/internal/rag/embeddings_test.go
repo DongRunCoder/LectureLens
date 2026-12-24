@@ -202,10 +202,28 @@ func TestEmbeddingUsesOnlyCurrentTrustedRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertIndex("Awaiting approval | 候选译文")
+	if err := r.ApplySegmentRepair(ctx, segmentID, "", "Awaiting approval", "新候选译文", "[]", .65); err != repo.ErrRepairRevisionConflict {
+		t.Fatal(err)
+	}
+	var kept string
+	if err := eng.store.DB().QueryRow(`SELECT content_text FROM knowledge_embeddings WHERE source_id=?`, segmentID).Scan(&kept); err != nil || kept != "Awaiting approval | 候选译文" {
+		t.Fatal(kept, err)
+	}
+	if err := r.RevertSegmentRepair(ctx, segmentID, current[0].RepairRevision); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.ApplySegmentRepair(ctx, segmentID, "", "Awaiting approval", "新候选译文", "[]", 0.65); err != nil {
 		t.Fatal(err)
 	}
 	assertIndex("Original transcript | 原始译文")
+	current, err = r.ListTranscriptSegments(ctx, lecture.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.EditSegment(ctx, segmentID, current[0].RepairRevision, "Manual revision"); err != nil {
+		t.Fatal(err)
+	}
+	assertIndex("Manual revision")
 }
 
 func TestIndexDoesNotPublishSourceDeletedDuringEmbedding(t *testing.T) {

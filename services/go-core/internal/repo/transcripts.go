@@ -357,7 +357,7 @@ func (r *Repository) CompleteAudioTranslationGuarded(ctx context.Context, chunkI
 			if err != nil {
 				continue
 			}
-			result, err := tx.ExecContext(ctx, `UPDATE transcript_segments SET zh_translation = ? WHERE id = ? AND chunk_id = ? AND zh_translation = ''`, zh, segID, chunkID)
+			result, err := tx.ExecContext(ctx, `UPDATE transcript_segments SET zh_translation = ? WHERE id = ? AND chunk_id = ? AND zh_translation = '' AND is_user_verified=0`, zh, segID, chunkID)
 			if err != nil {
 				return err
 			}
@@ -372,7 +372,7 @@ func (r *Repository) CompleteAudioTranslationGuarded(ctx context.Context, chunkI
 		}
 		return tx.QueryRowContext(ctx, `
 			UPDATE audio_chunks SET translation_pending = EXISTS (
-				SELECT 1 FROM transcript_segments WHERE chunk_id = ? AND zh_translation = ''
+				SELECT 1 FROM transcript_segments WHERE chunk_id = ? AND zh_translation = '' AND is_user_verified=0
 			) WHERE id = ? RETURNING translation_pending`, chunkID, chunkID).Scan(&pending)
 	}, guard)
 	return updated, pending, err

@@ -3,6 +3,7 @@ package repo
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 )
@@ -53,9 +54,10 @@ func applySegmentRepair(ctx context.Context, tx *sql.Tx, repair SegmentRepair) e
 		pageArg = slidePageID
 	}
 	var previousText, previousRepairZh string
+	var verified bool
 	var revision int64
-	err := tx.QueryRowContext(ctx, `SELECT repaired_text, repair_zh_translation, repair_revision FROM transcript_segments WHERE id = ?`, segmentID).
-		Scan(&previousText, &previousRepairZh, &revision)
+	err := tx.QueryRowContext(ctx, `SELECT repaired_text, repair_zh_translation, repair_revision,is_user_verified FROM transcript_segments WHERE id = ?`, segmentID).
+		Scan(&previousText, &previousRepairZh, &revision, &verified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -63,6 +65,9 @@ func applySegmentRepair(ctx context.Context, tx *sql.Tx, repair SegmentRepair) e
 		return err
 	}
 	if repair.ExpectedRevision != nil && revision != *repair.ExpectedRevision {
+		return ErrRepairRevisionConflict
+	}
+	if verified {
 		return ErrRepairRevisionConflict
 	}
 	baseZh, repairZh := "", zhTranslation
@@ -216,4 +221,44 @@ func (r *Repository) FindLatestJob(ctx context.Context, jobType, targetID string
 		return Job{}, false, err
 	}
 	return j, true, nil
+}
+
+func (r *Repository) EditSegment(ctx context.Context, id string, revision int64, text string) error {
+	value, err := cleanText(text, 4000, true)
+	if err != nil || revision < 0 {
+		return ErrInvalidInput
+	}
+	return r.store.WriteDurableTx(ctx, func(tx *sql.Tx) error {
+		var raw string
+		var current int64
+		err := tx.QueryRowContext(ctx, `SELECT raw_text,repair_revision FROM transcript_segments WHERE id=?`, id).Scan(&raw, &current)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if current != revision {
+			return ErrRepairRevisionConflict
+		}
+		diff, _ := json.Marshal([]map[string]string{{"from": raw, "to": value, "reason": "人工编辑"}})
+		// A verified-to-verified edit does not trip the existing revoke trigger.
+		if _, err = tx.ExecContext(ctx, `DELETE FROM accent_examples WHERE segment_id=?`, id); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE transcript_segments SET repaired_text=?,zh_translation='',repair_zh_translation='',
+            repair_diff_json=?,repair_confidence=1,is_user_verified=1,repair_revision=repair_revision+1
+            WHERE id=? AND repair_revision=?`, value, string(diff), id, revision)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrRepairRevisionConflict
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE audio_chunks SET translation_pending=0 WHERE id=(SELECT chunk_id FROM transcript_segments WHERE id=?)
+            AND NOT EXISTS(SELECT 1 FROM transcript_segments WHERE chunk_id=audio_chunks.id AND zh_translation='' AND is_user_verified=0)`, id); err != nil {
+			return err
+		}
+		return learnAccent(ctx, tx, id)
+	})
 }

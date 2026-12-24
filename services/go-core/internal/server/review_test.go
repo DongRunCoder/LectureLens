@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -284,6 +285,12 @@ func TestDocumentUploadDedupRepairReviewAndOriginalPlayback(t *testing.T) {
 	}
 	replacement.Store(true)
 	post(repairPath, repairPayload, http.StatusOK)
+	protected, err := r.ListTranscriptSegments(ctx, lec.ID)
+	if err != nil || !protected[0].IsUserVerified || protected[0].RepairedText != initial.RepairedText || protected[0].RepairRevision != initial.RepairRevision {
+		t.Fatal("verified edit changed", protected, err)
+	}
+	post(segmentPath+"/revert", initialPayload, http.StatusOK)
+	post(repairPath, repairPayload, http.StatusOK)
 	post(segmentPath+"/verify", initialPayload, http.StatusConflict)
 	post(segmentPath+"/revert", initialPayload, http.StatusConflict)
 	updated, err := r.ListTranscriptSegments(ctx, lec.ID)
@@ -317,4 +324,54 @@ func TestDocumentUploadDedupRepairReviewAndOriginalPlayback(t *testing.T) {
 		t.Fatalf("old client could enable deletion again: %d", patchResp.StatusCode)
 	}
 	assertPlayback("", http.StatusOK, rawAudio)
+}
+
+func TestManualSegmentCASClearsTranslationsAndReplacesExamples(t *testing.T) {
+	api, r, l := isolatedRecording(t)
+	ctx := t.Context()
+	segs, e := r.InsertTranscriptSegments(ctx, l.ID, []repo.TranscriptSegment{{RawText: "The I can value matters", ZhTranslation: "过时", EndMS: 1324}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	id := segs[0].ID
+	edit := func(rev int, text string, code int) {
+		data, _ := json.Marshal(map[string]any{"repair_revision": rev, "repaired_text": text})
+		req := httptest.NewRequest("PATCH", "/api/v1/segments/"+id, bytes.NewReader(data))
+		req.Header.Set("Authorization", "Bearer fixture")
+		w := httptest.NewRecorder()
+		api.Handler().ServeHTTP(w, req)
+		if w.Code != code {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	edit(0, "  ", 400)
+	edit(0, "The Eigenvalue matters", 200)
+	edit(0, "stale", 409)
+	edit(1, "The Eigenspace matters", 200)
+	rev := int64(2)
+	if e := r.ApplySegmentRepairs(ctx, []repo.SegmentRepair{{SegmentID: id, ExpectedRevision: &rev, RepairedText: "automatic"}}); e != nil && !errors.Is(e, repo.ErrRepairRevisionConflict) {
+		t.Fatal(e)
+	}
+	segs, _ = r.ListTranscriptSegments(ctx, l.ID)
+	got := segs[0]
+	if !got.IsUserVerified || got.RawText != "The I can value matters" || got.RepairedText != "The Eigenspace matters" || got.ZhTranslation != "" || got.RepairZhTranslation != "" || got.EndMS != 1324 || got.RepairRevision != 2 {
+		t.Fatal(got)
+	}
+	var rule string
+	if e = api.deps.Store.DB().QueryRow("SELECT c.correction FROM accent_examples a JOIN accent_corrections c ON c.id=a.correction_id WHERE a.segment_id=?", id).Scan(&rule); e != nil || rule != "Eigenspace" {
+		t.Fatal(rule, e)
+	}
+	if hit, e := r.SearchCourseKnowledge(ctx, l.CourseID, "Eigenvalue", 4); e != nil || len(hit) != 0 {
+		t.Fatal(hit, e)
+	}
+	if hit, e := r.SearchCourseKnowledge(ctx, l.CourseID, "Eigenspace", 4); e != nil || len(hit) != 1 {
+		t.Fatal(hit, e)
+	}
+	if err := r.RevertSegmentRepair(ctx, id, 2); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if e = api.deps.Store.DB().QueryRow("SELECT count(*) FROM accent_examples WHERE segment_id=?", id).Scan(&n); e != nil || n != 0 {
+		t.Fatal(n, e)
+	}
 }

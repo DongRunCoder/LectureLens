@@ -130,6 +130,11 @@ export const runLectureRepair = (ep: CoreEndpoint, lectureId: string, documentId
     body: JSON.stringify({ document_id: documentId }),
   });
 
+export const editSegment = (ep: CoreEndpoint, segmentId: string, revision: number, text: string) =>
+  revRequest<{ updated: boolean; repair_revision: number; is_user_verified: true }>(ep, `/api/v1/segments/${segmentId}`, {
+    method: 'PATCH', body: JSON.stringify({ repair_revision: revision, repaired_text: text }),
+  });
+
 export const revertSegmentRepair = (ep: CoreEndpoint, segmentId: string, revision: number) =>
   revRequest<{ reverted: boolean }>(ep, `/api/v1/segments/${segmentId}/revert`, {
     method: 'POST', body: JSON.stringify({ repair_revision: revision }),
