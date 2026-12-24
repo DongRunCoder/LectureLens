@@ -146,18 +146,26 @@ func (c *DeepSeekClient) Health() []RouteHealth {
 	seen := map[Route]bool{}
 	for _, model := range []string{"deepseek-chat", "deepseek-reasoner"} {
 		for _, t := range c.resolveTargets("", model) {
-			k := t.route(model)
-			if !seen[k] {
-				out = append(out, c.breaker.Health(k))
-				seen[k] = true
+			features := []string{""}
+			if model == "deepseek-chat" {
+				features = append(features, "live_translate")
+			}
+			for _, feature := range features {
+				k := t.route(model, feature)
+				if !seen[k] {
+					out = append(out, c.breaker.Health(k))
+					seen[k] = true
+				}
 			}
 		}
 	}
 	return out
 }
-func (t ChatRouteTarget) route(model string) Route {
+func (t ChatRouteTarget) route(model, feature string) Route {
 	capability := "chat"
-	if model == "deepseek-reasoner" {
+	if feature == "live_translate" {
+		capability = feature
+	} else if model == "deepseek-reasoner" {
 		capability = "reasoning"
 	}
 	return Route{capability, t.Provider, t.BaseURL, t.Model}

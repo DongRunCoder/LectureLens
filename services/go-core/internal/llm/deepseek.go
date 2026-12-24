@@ -321,6 +321,9 @@ func (c *DeepSeekClient) ChatComplete(ctx context.Context, apiKey string, in Cha
 }
 
 func (c *DeepSeekClient) chat(ctx context.Context, apiKey string, in ChatRequest) (ChatResponse, error) {
+	caller := ctx
+	ctx, cancel := context.WithTimeout(ctx, budgetFor(in).total)
+	defer cancel()
 	emitted := false
 	if emit := in.emit; emit != nil {
 		in.emit = func(d Delta) error { emitted = true; return emit(d) }
@@ -336,20 +339,20 @@ func (c *DeepSeekClient) chat(ctx context.Context, apiKey string, in ChatRequest
 
 	failoverLog := make([]string, 0, len(targets))
 	var lastErr error
-	for idx, target := range targets {
+	for _, target := range targets {
 		if ctx.Err() != nil {
 			return ChatResponse{}, ctx.Err()
 		}
-		finish := c.breaker.Begin(target.route(reqModel), target.APIKey)
+		finish := c.breaker.Begin(target.route(reqModel, in.FeatureTag), target.APIKey)
 		if finish == nil {
 			lastErr = &ProviderError{Code: "circuit_open", Message: target.Label + " 正在冷却", Status: 503}
 			continue
 		}
-		res, err := c.chatCompleteSingle(ctx, target, in, reqModel, idx+1 < len(targets))
+		res, err := c.chatCompleteSingle(ctx, target, in, reqModel)
 		var pe *ProviderError
 		switch {
 		case ctx.Err() != nil:
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if caller.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				finish(504)
 			} else {
 				finish(0)
@@ -390,7 +393,7 @@ func (c *DeepSeekClient) chat(ctx context.Context, apiKey string, in ChatRequest
 	return ChatResponse{}, lastErr
 }
 
-func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRouteTarget, in ChatRequest, requestedModel string, hasFallback bool) (result ChatResponse, failure error) {
+func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRouteTarget, in ChatRequest, requestedModel string) (result ChatResponse, failure error) {
 	model := strings.TrimSpace(target.Model)
 	if model == "" {
 		model = "deepseek-chat"
@@ -508,20 +511,6 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 		endpoint += "/chat/completions"
 	}
 
-	attemptTimeout := 115 * time.Second
-	if hasFallback {
-		attemptTimeout = 15 * time.Second
-	}
-	if in.SingleAttempt {
-		attemptTimeout = 30 * time.Second
-	}
-	if in.FeatureTag == "live_translate" {
-		attemptTimeout = 8 * time.Second
-		if hasFallback {
-			attemptTimeout = 1500 * time.Millisecond
-		}
-	}
-
 	start := time.Now()
 
 	if in.CheckCredential != nil {
@@ -532,10 +521,16 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 	if !c.targetConfigured(target, requestedModel) {
 		return ChatResponse{}, &ProviderError{Code: "credential_changed", Message: "服务商密钥已撤销或更新。", Status: http.StatusBadRequest}
 	}
-	reqCtx, cancelAttempt := context.WithTimeout(ctx, attemptTimeout)
+	reqCtx, received, cancelAttempt := beginAttempt(ctx, &in)
+	defer cancelAttempt()
+	defer func() {
+		if code := timeoutCode(reqCtx); code != "" && ctx.Err() == nil {
+			result = ChatResponse{}
+			failure = &ProviderError{Code: code, Message: "模型响应超时。", Status: http.StatusGatewayTimeout}
+		}
+	}()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		cancelAttempt()
 		return ChatResponse{}, &ProviderError{Code: "invalid_route", Message: "模型地址无效。", Status: 400}
 	}
 	if !target.local() {
@@ -546,13 +541,16 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 		req.Header.Set("Accept", "text/event-stream")
 	}
 	resp, err := c.send(req, target)
+	received()
 	if err != nil {
-		cancelAttempt()
 		var netErr net.Error
 		isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
 		errCode := "network_error"
 		if isTimeout {
 			errCode = "timeout"
+		}
+		if code := timeoutCode(reqCtx); code != "" {
+			errCode = code
 		}
 		if c.repo != nil {
 			_, _ = c.repo.RecordUsage(context.Background(), repo.UsageLog{
@@ -563,7 +561,6 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 		}
 		return ChatResponse{}, &ProviderError{Code: errCode, Message: "连接 " + target.Label + " 接口失败", Status: http.StatusBadGateway}
 	}
-	defer cancelAttempt()
 	if in.CheckCredential != nil {
 		if err := in.CheckCredential(); err != nil {
 			resp.Body.Close()

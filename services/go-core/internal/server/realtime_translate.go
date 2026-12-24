@@ -59,8 +59,7 @@ func (s *Server) translateFinals(ctx context.Context, take *liveASRTake, state L
 	for _, item := range batch {
 		items = append(items, llm.TranslationItem{ID: item.ID, Text: item.Text})
 	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
+	// The translator owns the shared timeout for the complete provider chain.
 	var raw strings.Builder
 	shown := make(map[string]string)
 	ctx = llm.WithStream(ctx, "live_translate", func(d llm.Delta) error {
