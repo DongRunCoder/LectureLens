@@ -326,7 +326,8 @@ func (s *Server) handleExportCheatSheet(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleExportAnki(w http.ResponseWriter, r *http.Request) {
-	csvText, err := s.studyAssistant().BuildAnkiCSV(r.Context(), r.PathValue("courseId"))
+	options := r.URL.Query()
+	csvText, err := s.studyAssistant().ExportAnkiCSV(r.Context(), r.PathValue("courseId"), options.Get("format") == "mathjax", options.Get("bom") == "1")
 	if err != nil {
 		writeRepoError(w, err)
 		return

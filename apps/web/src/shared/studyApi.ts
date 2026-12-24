@@ -126,12 +126,20 @@ export const draftProfessorEmail = (
 export const fetchCheatSheet = (ep: CoreEndpoint, courseId: string) =>
   studyReq<{ markdown: string }>(ep, `/api/v1/courses/${courseId}/export/cheatsheet`);
 
-export async function fetchAnkiCsvText(ep: CoreEndpoint, courseId: string): Promise<string> {
-  const res = await fetch(`${ep.baseUrl}/api/v1/courses/${courseId}/export/anki.csv`, {
+// The browser download adds its own BOM. Return decoded text even when
+// the raw endpoint was asked to include the Excel-compatible marker.
+export async function fetchAnkiCsvText(
+  ep: CoreEndpoint, courseId: string, options: { format?: 'plain' | 'mathjax'; bom?: boolean } = {},
+): Promise<string> {
+  const query = new URLSearchParams();
+  if (options.format === 'mathjax') query.set('format', 'mathjax');
+  if (options.bom) query.set('bom', '1');
+  const suffix = query.toString();
+  const res = await fetch(`${ep.baseUrl}/api/v1/courses/${courseId}/export/anki.csv` + (suffix ? "?" + suffix : ""), {
     headers: { Authorization: `Bearer ${ep.token}` },
   });
   if (!res.ok) {
     throw new Error('导出 Anki 闪卡失败');
   }
-  return res.text();
+  return (await res.text()).replace(/^\uFEFF+/, '');
 }

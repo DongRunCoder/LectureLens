@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	csvfile "encoding/csv"
 	"encoding/json"
 	"image"
 	"image/png"
@@ -162,11 +163,39 @@ func TestPhase3SnapshotsPreclassFTS5QAEmailAndExports(t *testing.T) {
 		t.Fatalf("cheatsheet did not distinguish due and fresh mastery: %s", cs["markdown"])
 	}
 
+	if _, err := r.UpsertGlossaryTerm(ctx, course.ID, `Matrix, "A"`, `矩阵 $A$`, `$$\det(A) = 1$$ 与 \(x\)，价格 \$4，未闭合 $y`); err != nil {
+		t.Fatal(err)
+	}
 	ankiResp := doReq(http.MethodGet, "/api/v1/courses/"+course.ID+"/export/anki.csv", nil, "")
 	csvBytes, _ := io.ReadAll(ankiResp.Body)
 	ankiResp.Body.Close()
 	if ankiResp.StatusCode != http.StatusOK || !strings.HasPrefix(string(csvBytes), "Front,Back,Tags") {
 		t.Fatalf("anki export failed: %d %s", ankiResp.StatusCode, string(csvBytes))
+	}
+	if !bytes.Contains(csvBytes, []byte("矩阵 $A$")) {
+		t.Fatal("plain CSV changed")
+	}
+	formatted := doReq(http.MethodGet, "/api/v1/courses/"+course.ID+"/export/anki.csv?format=mathjax&bom=1", nil, "")
+	raw, err := io.ReadAll(formatted.Body)
+	formatted.Body.Close()
+	if err != nil || formatted.StatusCode != 200 || !bytes.HasPrefix(raw, []byte("\ufeffFront,")) || bytes.Count(raw, []byte("\ufeff")) != 1 {
+		t.Fatalf("formatted CSV %q %v", raw, err)
+	}
+	rows, err := csvfile.NewReader(bytes.NewReader(raw[3:])).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, row := range rows {
+		if row[0] == `Matrix, "A"` {
+			found = true
+			if row[1] != `矩阵 \(A\) \[\det(A) = 1\] 与 \(x\)，价格 \$4，未闭合 $y` {
+				t.Fatalf("formula %q", row)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("quoted card missing")
 	}
 	csv := string(csvBytes)
 	if !strings.Contains(csv, "Due fixture topic") || !strings.Contains(csv, "exam_due") || strings.Contains(csv, "Fresh fixture topic") {

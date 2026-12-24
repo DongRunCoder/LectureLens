@@ -460,7 +460,57 @@ func (a *Assistant) BuildCheatSheet(ctx context.Context, courseID string) (strin
 	return b.String(), nil
 }
 
+// Keep existing MathJax, escaped dollar signs and incomplete input intact.
+// Inline delimiters may not touch whitespace on the formula side, so a pair
+// of prices such as "$5 and $10" is not read as a formula.
+func ankiMath(text string) string {
+	var b strings.Builder
+	for i := 0; i < len(text); {
+		if text[i] == '\\' && i+1 < len(text) {
+			b.WriteString(text[i : i+2])
+			i += 2
+			continue
+		}
+		if text[i] != '$' {
+			b.WriteByte(text[i])
+			i++
+			continue
+		}
+		n := 1
+		if i+1 < len(text) && text[i+1] == '$' {
+			n = 2
+		}
+		start := i + n
+		end := start
+		for end < len(text) {
+			if text[end] == '\\' && end+1 < len(text) {
+				end += 2
+				continue
+			}
+			if text[end] == '$' || n == 1 && text[end] == '\n' {
+				break
+			}
+			end++
+		}
+		if end == len(text) || text[end] != '$' || end == start || n == 2 && (end+1 >= len(text) || text[end+1] != '$') ||
+			n == 1 && (strings.TrimSpace(text[start:end]) != text[start:end] || end+1 < len(text) && text[end+1] == '$') {
+			b.WriteString(text[i:start])
+			i = start
+			continue
+		}
+		if n == 2 {
+			b.WriteString(`\[` + text[start:end] + `\]`)
+		} else {
+			b.WriteString(`\(` + text[start:end] + `\)`)
+		}
+		i = end + n
+	}
+	return b.String()
+}
 func (a *Assistant) BuildAnkiCSV(ctx context.Context, courseID string) (string, error) {
+	return a.ExportAnkiCSV(ctx, courseID, false, false)
+}
+func (a *Assistant) ExportAnkiCSV(ctx context.Context, courseID string, mathJax, bom bool) (string, error) {
 	course, err := a.repo.GetCourse(ctx, courseID)
 	if err != nil {
 		return "", err
@@ -470,7 +520,16 @@ func (a *Assistant) BuildAnkiCSV(ctx context.Context, courseID string) (string, 
 	hm, _ := eng.ComputeHeatmap(ctx, courseID)
 
 	var buf bytes.Buffer
+	if bom {
+		buf.WriteString("\ufeff")
+	}
 	w := csv.NewWriter(&buf)
+	writeCard := func(front, back, tags string) {
+		if mathJax {
+			front, back = ankiMath(front), ankiMath(back)
+		}
+		_ = w.Write([]string{front, back, tags})
+	}
 	_ = w.Write([]string{"Front", "Back", "Tags"})
 	tagBase := strings.ReplaceAll(strings.TrimSpace(course.Code), " ", "_")
 
@@ -479,7 +538,7 @@ func (a *Assistant) BuildAnkiCSV(ctx context.Context, courseID string) (string, 
 		if back == "" {
 			back = "Course technical term"
 		}
-		_ = w.Write([]string{g.TermEn, back, tagBase + " glossary"})
+		writeCard(g.TermEn, back, tagBase+" glossary")
 	}
 	for _, t := range hm.Topics {
 		if t.SkipsTargetedPractice() {
@@ -494,10 +553,10 @@ func (a *Assistant) BuildAnkiCSV(ctx context.Context, courseID string) (string, 
 		if len(t.ErrorPatterns) > 0 {
 			back += "；历史易错：" + strings.Join(t.ErrorPatterns, "; ")
 		}
-		_ = w.Write([]string{front, back, tagBase + " " + tag})
+		writeCard(front, back, tagBase+" "+tag)
 	}
 	w.Flush()
-	return buf.String(), nil
+	return buf.String(), w.Error()
 }
 
 func stripFence(s string) string {
