@@ -1,7 +1,7 @@
 import type { CoreEndpoint } from '../../shared/desktop';
 import type { LivePCMFrame } from './audioRecorder';
 
-type ConnectionStatus = 'connecting' | 'ready' | 'fallback';
+export type LiveConnectionStatus = 'connecting' | 'ready' | 'fallback';
 
 interface Attempt {
   endpoint: CoreEndpoint;
@@ -20,6 +20,15 @@ function sameEndpoint(a: CoreEndpoint | undefined, b: CoreEndpoint): boolean {
   return a?.baseUrl === b.baseUrl && a.token === b.token;
 }
 
+export interface LiveASRHandshakeSettings {
+  hotwords: boolean;
+  correction: boolean;
+  translate: boolean;
+  provider?: 'auto' | 'bailian' | 'deepgram' | 'local_vad';
+  capture_id?: string;
+  audio_local_only?: boolean;
+}
+
 // The socket is disposable. The caller always continues to save the original
 // audio, including any interval this best-effort connection cannot deliver.
 export class BailianLiveConnection {
@@ -35,13 +44,13 @@ export class BailianLiveConnection {
   constructor(
     private readonly lectureId: string,
     private readonly endpoint: () => CoreEndpoint,
-    private readonly settings: () => {
-      hotwords: boolean;
-      correction: boolean;
-      translate: boolean;
-      provider?: 'auto' | 'bailian' | 'deepgram' | 'local_vad';
-    },
-    private readonly status: (status: ConnectionStatus, notice?: string, hotwordsApplied?: boolean) => void,
+    private readonly settings: () => LiveASRHandshakeSettings,
+    private readonly status: (
+      status: LiveConnectionStatus,
+      notice?: string,
+      hotwordsApplied?: boolean,
+      nonRetryable?: boolean,
+    ) => void,
   ) {}
 
   start(startMs: number): void {
@@ -82,12 +91,12 @@ export class BailianLiveConnection {
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       const socket = new WebSocket(url, ['lecture-lens-asr', endpoint.token]);
       const attempt: Attempt = { endpoint, socket, pending: [], pendingBytes: 0, ready: false };
-      attempt.timer = setTimeout(() => this.fail(attempt, '百炼连接等待超时，录音仍会保存。'), START_TIMEOUT_MS);
+      attempt.timer = setTimeout(() => this.fail(attempt, '实时字幕连接超时，录音仍会保存。'), START_TIMEOUT_MS);
       socket.onopen = () => {
         if (this.attempt !== attempt) return;
         if (socket.protocol !== 'lecture-lens-asr') {
           this.blockedEndpoint = endpoint;
-          this.fail(attempt, '实时字幕接口不可用，录音仍会保存。');
+          this.fail(attempt, '实时字幕接口不可用，录音仍会保存。', true);
           return;
         }
         try {
@@ -99,10 +108,20 @@ export class BailianLiveConnection {
       socket.onmessage = ({ data }) => {
         if (this.attempt !== attempt || typeof data !== 'string') return;
         try {
-          const message = JSON.parse(data) as { type?: string; message?: string; retryable?: boolean; hotwords?: boolean } | null;
+          const message = JSON.parse(data) as {
+            type?: string;
+            message?: string;
+            retryable?: boolean;
+            hotwords?: boolean;
+          } | null;
           if (message?.type === 'error') {
-            if (message.retryable === false) this.blockedEndpoint = endpoint;
-            this.fail(attempt, message.message);
+            const nonRetryable = message.retryable === false;
+            if (nonRetryable) this.blockedEndpoint = endpoint;
+            this.fail(
+              attempt,
+              message.message || (nonRetryable ? '实时语音鉴权未通过，请先在设置中更新配置。录音仍会保存。' : undefined),
+              nonRetryable,
+            );
           } else if (message?.type === 'ready' && !attempt.ready) {
             clearTimeout(attempt.timer);
             attempt.ready = true;
@@ -111,7 +130,7 @@ export class BailianLiveConnection {
             attempt.pendingBytes = 0;
             this.failures = 0;
             if (this.ended) socket.send(JSON.stringify({ type: 'finish' }));
-            else this.status('ready', message.message, message.hotwords);
+            else this.status('ready', message.message, message.hotwords, false);
           }
         } catch {
           this.fail(attempt);
@@ -133,12 +152,12 @@ export class BailianLiveConnection {
     this.retryAt = performance.now() + delay;
   }
 
-  private fail(attempt: Attempt, notice = '百炼实时字幕暂不可用，录音仍会保存。'): void {
+  private fail(attempt: Attempt, notice = '实时字幕暂不可用，录音仍会保存。', nonRetryable = false): void {
     if (this.attempt !== attempt) return;
     this.retire(attempt);
     if (!this.ended) {
-      this.retryLater();
-      this.status('fallback', notice);
+      if (!nonRetryable) this.retryLater();
+      this.status('fallback', notice, undefined, nonRetryable);
     }
   }
 
@@ -158,15 +177,17 @@ export class BailianLiveConnection {
     this.ended = true;
     const attempt = this.attempt;
     if (!attempt) return Promise.resolve();
+    if (!attempt.ready) {
+      this.retire(attempt);
+      return Promise.resolve();
+    }
     this.finishPromise = new Promise(resolve => {
       this.finishResolve = resolve;
       this.finishTimer = setTimeout(() => this.retire(attempt), FINISH_TIMEOUT_MS);
-      if (attempt.ready) {
-        try {
-          attempt.socket.send(JSON.stringify({ type: 'finish' }));
-        } catch {
-          this.retire(attempt);
-        }
+      try {
+        attempt.socket.send(JSON.stringify({ type: 'finish' }));
+      } catch {
+        this.retire(attempt);
       }
     });
     return this.finishPromise;

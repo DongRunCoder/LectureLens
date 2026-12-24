@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { deflateSync } from 'node:zlib';
-import { ROOT, PY_WORKER_DIR, buildEnv, goCoreBinaryPath, stopChildTree } from './lib.mjs';
+import { ROOT, PY_WORKER_DIR, GO_CORE_DIR, buildEnv, goBin, goCoreBinaryPath, stopChildTree } from './lib.mjs';
 import { readSiliconFlowKey } from './windows/live-acceptance.mjs';
 
 const { values } = parseArgs({ options: { package: { type: 'string' }, 'live-siliconflow': { type: 'boolean' } } });
@@ -155,7 +155,7 @@ async function start(base, runtime) {
   };
   // This suite supplies only its own provider settings and synthetic inputs.
   delete env.DEEPSEEK_BASE_URL;
-  activeCore = spawn(runtime.core, ['--data-dir', data, '--watch-stdin', ...runtime.worker], {
+  activeCore = spawn(runtime.core, runtime.args ?? ['--data-dir', data, '--watch-stdin', ...runtime.worker], {
     cwd: runtime.cwd, env, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
   });
   const child = activeCore;
@@ -226,7 +226,8 @@ function pdf(pages, imageOnly = false) {
     objects.push(Buffer.from('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 1700] /Resources << ' +
       resource + ' >> /Contents ' + (pageID + 1) + ' 0 R >>'));
     const text = lines.map(line => '(' + line.replace(/[()\\]/g, '\\$&') + ') Tj T*').join('\n');
-    const stream = imageOnly ? 'q 540 0 0 950 30 500 cm /Scan Do Q' : 'BT /F1 9 Tf 14 TL 30 1660 Td\n' + text + '\nET';
+    // Distinct scan positions keep Beamer frame folding from coalescing all 27 pages.
+    const stream = imageOnly ? `q 540 0 0 950 30 ${500 + ids.length * 3} cm /Scan Do Q` : 'BT /F1 9 Tf 14 TL 30 1660 Td\n' + text + '\nET';
     objects.push(Buffer.from('<< /Length ' + Buffer.byteLength(stream) + ' >>\nstream\n' + stream + '\nendstream'));
   }
   objects[1] = Buffer.from('<< /Type /Pages /Count ' + pages.length + ' /Kids [' + ids.join(' ') + '] >>');
@@ -272,7 +273,7 @@ try {
   await once(provider, 'listening');
   const base = 'http://127.0.0.1:' + provider.address().port;
   const vision = { vision: 'isolated-vision-fixture' };
-  const embedding = { embedding: 'isolated-embedding-fixture', embedding_base_url: base + '/embedding', embedding_model: 'semantic-fixture' };
+  const embedding = { embedding: 'isolated-embedding-fixture', embedding_base_url: 'https://vector.example/embedding', embedding_model: 'semantic-fixture' };
   const asr = { cloud_asr: 'isolated-asr-fixture' };
   let api = await start(base, runtime);
   await until(async () => (await api('/system/status')).worker.state === 'ready', 'real Python worker');
@@ -306,6 +307,13 @@ try {
   const duplicate = await uploadScan();
   assert.equal(duplicate.deduplicated, true);
   assert.equal(duplicate.document.id, documentID);
+  const quote = await until(async () => {
+    const state = await api(statusPath);
+    return state.job?.state === 'awaiting_confirmation' && state.quote_id && state;
+  }, 'explicit OCR approval for a large scan');
+  assert.equal(quote.pending_pages, total);
+  assert.equal(ocrRequests, 0, 'no cloud OCR before accepting the quote');
+  await api('/documents/' + documentID + '/confirm-ocr', { mode: 'all', quote_id: quote.quote_id });
   const persisted = await until(async () => {
     const pages = (await api(pagesPath)).pages;
     return ocrRequests > 1 && pages.some(page => page.vision_status === 'vision_api') && pages;
@@ -378,6 +386,20 @@ try {
   assert.ok(endPage.raw_text.indexOf(tail) > 4000, 'the semantic marker must be far past the prefix');
   assert.equal((await search()).hits.length, 0, 'the query must have no keyword-only hit');
 
+  // PublicTransport must never be relaxed for the local provider. Verify the
+  // production rejection, then isolate only the vector phase in a Go test host.
+  await assert.rejects(api('/secrets/sync', { ...embedding, embedding_base_url: base + '/embedding' }), /400: .*invalid_route/);
+  await crash();
+  const vectorCore = join(fixture, process.platform === 'win32' ? 'vector-test.exe' : 'vector-test');
+  execFileSync(goBin(), ['test', '-c', '-tags=contentpipeline', '-o', vectorCore, './internal/server'], {
+    cwd: GO_CORE_DIR, env: buildEnv(), windowsHide: true, stdio: 'inherit',
+  });
+  const vectorRuntime = {
+    core: vectorCore, cwd: fixture, args: ['-test.run=^TestContentPipelineServer$'],
+    env: buildEnv({ LL_FIXTURE_PORT: String(provider.address().port) }),
+  };
+  console.log('Vector phase: Go integration test server, persisted SQLite workspace and loopback embedding fixture.');
+  api = await start(base, vectorRuntime);
   await api('/secrets/sync', embedding);
   // Attach a rejection handler before deliberately ending the server.
   const interrupted = api(resources + '/rag/index', {}).then(() => false, () => true);
@@ -388,8 +410,16 @@ try {
   assert.ok(await interrupted, 'the initial build was interrupted');
   holdEmbedding = false;
   embeddingPause.open();
-  api = await start(base, runtime);
+  api = await start(base, vectorRuntime);
   await api('/secrets/sync', embedding);
+  // A recovered queue entry owns the single-flight slot. A manual rebuild
+  // must not steal it, and must reuse its committed batches after cancellation.
+  const recovered = (await api('/jobs/incomplete')).jobs.find(j =>
+    j.job_type === 'rag_index' && j.target_id === semanticCourse.id);
+  assert.equal(recovered?.state, 'queued');
+  await assert.rejects(api(resources + '/rag/index', {}), /409: .*job_conflict/);
+  await api('/jobs/' + recovered.id + '/cancel', {});
+  assert.ok(readDB('SELECT COUNT(*) AS count FROM course_embedding_batches').count > 0);
   const report = await api(resources + '/rag/index', {});
   assert.ok(report.resumed_passages > 0, 'the interrupted embedding batch must be reused');
   const coverage = await api(resources + '/rag/index');
@@ -421,7 +451,7 @@ try {
   console.log('Index: same-model rebuild served the previous generation while in progress, then used only the refreshed vectors.');
 
   if (liveKey) {
-    await api('/secrets/sync', { ...embedding, embedding_base_url: base + '/live', embedding_model: 'BAAI/bge-m3' });
+    await api('/secrets/sync', { ...embedding, embedding_base_url: 'https://vector.example/live', embedding_model: 'BAAI/bge-m3' });
     const live = await api(resources + '/rag/index', {});
     assert.ok(!live.degraded_reason, live.degraded_reason);
     const actual = (await search()).hits[0];

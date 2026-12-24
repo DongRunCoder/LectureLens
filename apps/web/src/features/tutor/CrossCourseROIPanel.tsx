@@ -7,6 +7,7 @@ import {
   type TutorSession,
 } from '../../shared/agentApi';
 import type { CoreEndpoint } from '../../shared/desktop';
+import { labelOf, REASON_LABELS } from '../../shared/labels';
 
 export function CrossCourseROIPanel({
   endpoint,
@@ -40,7 +41,8 @@ export function CrossCourseROIPanel({
       setShortcuts(rep.transfer_shortcuts);
       setSourceByCluster({});
       setNotice(
-        `跨课分析完成：扫描 ${rep.scanned_courses} 门课 / ${rep.scanned_concepts} 个概念，发现 ${rep.clusters.length} 组公共高性价比知识点（其中 ${rep.transfer_shortcuts.length} 组具备以熟带生迁移捷径）。`,
+        `跨课分析完成：扫描 ${rep.scanned_courses} 门课 / ${rep.scanned_concepts} 个概念，发现 ${rep.clusters.length} 组公共高性价比知识点（其中 ${rep.transfer_shortcuts.length} 组具备以熟带生迁移捷径）。` +
+        (rep.degraded ? `（降级说明：${labelOf(REASON_LABELS, rep.degraded_reason, '使用本地关键词聚类')}）` : ''),
       );
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '跨课分析失败');

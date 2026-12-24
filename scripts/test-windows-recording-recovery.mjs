@@ -228,7 +228,7 @@ async function beginRecording(ui) {
       const select = document.querySelector('select[aria-label="音频输入模式"]');
       Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, ${JSON.stringify(input)});
       select.dispatchEvent(new Event('change', { bubbles: true }));
-      const translate = [...document.querySelectorAll('label')].find(el => el.textContent.includes('实时中文意译'))?.querySelector('input');
+      const translate = [...document.querySelectorAll('label')].find(el => el.textContent.includes('实时意译'))?.querySelector('input');
       if (translate?.checked) translate.click();
       window.recordingAcceptanceTrack = undefined;
       const devices = navigator.mediaDevices;
@@ -260,10 +260,15 @@ async function makeFixtureThroughWeb(ui) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
     input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`;
+  await clickElement(ui, `[...document.querySelectorAll('[role="dialog"] button')].find(b => b.textContent.trim() === '稍后再说')`, 'first launch wizard');
+  await until(() => ui.evaluate(`!document.querySelector('[role="dialog"]')`), 'wizard closed');
+  await clickElement(ui, `document.querySelector('[aria-label="打开新建课程弹窗"]:enabled')`, 'open course modal');
   await until(() => ui.evaluate('Boolean(document.querySelector(\'input[aria-label="课程号"]\'))'), 'course form');
   await ui.evaluate(fill('课程号', 'AUDIO-101'));
   await ui.evaluate(fill('课程名', 'Recording recovery'));
   await ui.evaluate('document.querySelector(\'input[aria-label="课程号"]\').form.requestSubmit()');
+  await until(() => ui.evaluate(`!document.querySelector('[role="dialog"]')`), 'course modal closed');
+  await clickElement(ui, `document.querySelector('[aria-label="打开新建课时弹窗"]:enabled')`, 'open lecture modal');
   await until(() => ui.evaluate('Boolean(document.querySelector(\'input[aria-label="课时标题"]:enabled\'))'), 'lecture form');
   await ui.evaluate(fill('课时标题', 'Resume after abrupt exits'));
   await ui.evaluate('document.querySelector(\'input[aria-label="课时标题"]\').form.requestSubmit()');
@@ -399,6 +404,10 @@ try {
   await until(async () => !(await json(ep, '/live/session')).active, 'abandoned renderer session retired');
   await until(async () => (await chunks(ep))?.some(chunk => chunk.seq_index === rendererDraft.seqIndex && chunk.end_ms >= rendererDraft.endMs),
     'durable draft recovered after renderer crash');
+  const recoveredDraft = (await chunks(ep)).find(chunk => chunk.seq_index === rendererDraft.seqIndex);
+  assert.ok(rendererDraft.captureId);
+  assert.equal(recoveredDraft.capture_id, rendererDraft.captureId, 'recovered tail retains its capture generation');
+  assert.equal(recoveredDraft.audio_local_only, rendererDraft.audioLocalOnly);
   assert.equal((await ui.evaluate('window.lectureLens.getShortcutStatus()')).active, false);
   assert.equal(await ui.evaluate('typeof window.lectureLens.onPowerState'), 'function');
   console.log('Electron reloaded its crashed renderer, recovered the draft and released the old recording session.');

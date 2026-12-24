@@ -163,10 +163,11 @@ export const importTranscriptContent = (ep: CoreEndpoint, lectureId: string, con
       body: JSON.stringify({ content, translate, ...options, async: undefined }) },
   );
 
-export const importAudioFile = (ep: CoreEndpoint, lectureId: string, file: File, translate = true) => {
+export const importAudioFile = (ep: CoreEndpoint, lectureId: string, file: File, translate = true, audioLocalOnly = false) => {
   const form = new FormData();
   form.append('audio', file, file.name);
   form.append('translate', translate ? 'true' : 'false');
+  form.append('audio_local_only', String(audioLocalOnly));
   return liveJson<{
     chunk: AudioChunk;
     asr_mode: string;

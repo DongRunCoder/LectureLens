@@ -106,16 +106,19 @@ describe('Phase 2a Alt+M Catchup, 5-Min Outline & Exam/DDL Radar', () => {
       return new Response('{}', { status: 200 });
     });
 
+    let dispatch: (action: string) => void = () => {};
     const bridge: DesktopBridge = {
       getCoreEndpoint: vi.fn().mockResolvedValue({ baseUrl: 'http://127.0.0.1:41234', token: 'tok' }),
       toggleOverlay: vi.fn().mockResolvedValue({ visible: false }),
       saveSecrets: vi.fn().mockResolvedValue({ saved: true, encryptedWithOS: true }),
-      onShortcutAction: vi.fn().mockReturnValue(() => {}),
+      onShortcutAction: fn => { dispatch = fn; return () => {}; },
     };
 
     render(<FloatingOverlay bridge={bridge} />);
     await waitFor(() => expect(screen.getByText(/Week 6 SVD/)).toBeInTheDocument());
 
+    dispatch('live:catchup');
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/catchup'))).toBe(false);
     await userEvent.click(screen.getByTitle('刚才没听懂 (Alt+M)'));
     expect(await screen.findByText('悬浮条救场：刚讲完正交基与低秩近似。')).toBeInTheDocument();
   });

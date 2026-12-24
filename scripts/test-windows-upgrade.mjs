@@ -116,11 +116,18 @@ async function cdp(url, expression) {
 
 async function startDesktop() {
   await rm(join(profile, 'DevToolsActivePort'), { force: true });
-  live = spawn(executable, [`--user-data-dir=${profile}`, '--remote-debugging-port=0'], { ...opts, stdio: 'inherit' });
+  live = spawn(executable, [`--user-data-dir=${profile}`, '--remote-debugging-port=0'], {
+    cwd: unrelated, env: { ...env, ELECTRON_ENABLE_LOGGING: '1' }, windowsHide: true, stdio: 'inherit',
+  });
+  const port = await until(async () => {
+    const value = Number((await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split(/\r?\n/)[0]);
+    return Number.isInteger(value) && value > 0 ? value : undefined;
+  }, 'the debugger in the isolated profile');
   const target = await until(async () => {
-    const port = Number((await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split(/\r?\n/)[0]);
     const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) })).json();
-    return targets.find(item => item.type === 'page' && item.url.endsWith('/web/index.html'));
+    const renderer = targets.find(item => item.type === 'page' && item.url.startsWith('file:') && item.url.endsWith('/web/index.html'));
+    if (!renderer) throw new Error(`Renderer not ready (${targets.length} targets)`);
+    return renderer;
   }, 'installed Electron renderer');
   return {
     endpoint: await until(() => cdp(target.webSocketDebuggerUrl, 'window.lectureLens?.getCoreEndpoint()'), 'desktop bridge and Core'),
@@ -210,6 +217,11 @@ try {
     return pages.length ? pages : undefined;
   }, 'legacy PDF page to be persisted') : undefined;
   if (savedPages) assert.equal(savedPages.length, 1);
+  // Older schemas lack the three non-optional slide metadata fields.
+  // Require the exact migration defaults AND every original page property.
+  const expectedPages = savedPages?.map(page => Number(schemaUpgrade[2]) >= 30
+    ? { clean_text: '', slide_title: '', is_overlay_frame: false, ...page }
+    : page);
   const original = audio(126), pending = audio(450), after = audio(930);
   const form = new FormData();
   for (const [key, value] of Object.entries({ seq_index: '0', start_ms: '0', end_ms: '250', translate: 'false' })) form.set(key, value);
@@ -259,7 +271,7 @@ try {
   const originalDoc = (await json(endpoint, `/courses/${course.id}/documents`)).documents.find(item => item.id === document.id);
   assert.ok(originalDoc);
   assert.deepEqual(await readFile(originalDoc.file_path), await readFile(pdf));
-  if (savedPages) assert.deepEqual((await json(endpoint, pagesRoute)).pages, savedPages);
+  if (savedPages) assert.deepEqual((await json(endpoint, pagesRoute)).pages, expectedPages);
   await ensureAudio(endpoint, lecture.id, [original, pending]);
   await until(async () => (await readdir(spoolDir, { recursive: true, withFileTypes: true }))
     .every(entry => entry.isDirectory() && entry.name === 'core'), 'persisted recording acknowledgement');
@@ -363,7 +375,7 @@ try {
   command(core, ['--data-dir', data, '--restore-from', recovery.previousPath]);
   endpoint = await startCore();
   assert.ok((await json(endpoint, '/courses')).courses.some(item => item.id === added.id));
-  if (savedPages) assert.deepEqual((await json(endpoint, pagesRoute)).pages, savedPages);
+  if (savedPages) assert.deepEqual((await json(endpoint, pagesRoute)).pages, expectedPages);
   await ensureAudio(endpoint, addedLecture.id, additions);
   await ensureAudio(endpoint, lecture.id, [original, pending]);
   await stop();

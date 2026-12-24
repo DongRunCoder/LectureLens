@@ -13,8 +13,10 @@ export interface LivePCMFrame {
   bytes: ArrayBuffer;
 }
 
-interface CaptureOptions {
+export interface AudioCapturerStartOptions {
   mode: AudioInputMode;
+  deviceId?: string;
+  farField?: boolean;
   chunkMs?: number;
   prepare: () => Promise<{ offsetMs: number; seqIndex: number }>;
   onChunk: (chunk: CapturedAudioChunk) => void;
@@ -23,6 +25,7 @@ interface CaptureOptions {
   onLevel?: (level: number) => void;
   onInputPause?: (issue: AudioCaptureIssue | null) => void;
   onInterrupted?: (issue: AudioCaptureIssue) => void;
+  onDeviceSwitched?: (label: string) => void;
 }
 
 const TARGET_SAMPLE_RATE = 16000;
@@ -59,7 +62,7 @@ export class LivePCMFramer {
     private readonly offsetMs: number,
     private readonly emit: (frame: LivePCMFrame) => void,
   ) {
-    this.samplesPerFrame = sampleRate * LIVE_FRAME_MS / 1000;
+    this.samplesPerFrame = (sampleRate * LIVE_FRAME_MS) / 1000;
     this.buffer = new Float32Array(Math.ceil(this.samplesPerFrame));
   }
 
@@ -71,11 +74,11 @@ export class LivePCMFramer {
       this.buffer.set(samples.subarray(cursor, cursor + count), this.pending);
       this.pending += count;
       cursor += count;
-      if (this.pending === frameSize) this.flush(TARGET_SAMPLE_RATE * LIVE_FRAME_MS / 1000);
+      if (this.pending === frameSize) this.flush((TARGET_SAMPLE_RATE * LIVE_FRAME_MS) / 1000);
     }
   }
 
-  flush(sampleCount = Math.round(this.pending * TARGET_SAMPLE_RATE / this.sampleRate)): void {
+  flush(sampleCount = Math.round((this.pending * TARGET_SAMPLE_RATE) / this.sampleRate)): void {
     if (sampleCount === 0) return;
     const startMs = this.offsetMs + this.sent * LIVE_FRAME_MS;
     const bytes = encodePCM16(this.buffer.subarray(0, this.pending), this.sampleRate, sampleCount);
@@ -104,13 +107,13 @@ export function encodeWav16kMono(buffers: Float32Array[], inputSampleRate: numbe
   view.setUint32(4, 36 + dataBytes, true);
   writeAscii(view, 8, 'WAVE');
   writeAscii(view, 12, 'fmt ');
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // Linear PCM
-  view.setUint16(22, 1, true); // Mono
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, TARGET_SAMPLE_RATE, true);
-  view.setUint32(28, TARGET_SAMPLE_RATE * 2, true); // ByteRate
-  view.setUint16(32, 2, true); // BlockAlign
-  view.setUint16(34, 16, true); // BitsPerSample
+  view.setUint32(28, TARGET_SAMPLE_RATE * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
   writeAscii(view, 36, 'data');
   view.setUint32(40, dataBytes, true);
   new Uint8Array(wav, 44).set(new Uint8Array(pcm));
@@ -123,9 +126,22 @@ function writeAscii(view: DataView, offset: number, text: string): void {
   }
 }
 
+function buildMicConstraints(deviceId?: string, farField?: boolean): MediaTrackConstraints {
+  const base: MediaTrackConstraints = farField
+    ? { echoCancellation: false, noiseSuppression: false, autoGainControl: true }
+    : { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  if (deviceId) {
+    return { ...base, deviceId: { ideal: deviceId } };
+  }
+  return base;
+}
+
 export class LiveAudioCapturer {
   private ctx: AudioContext | null = null;
   private processor: ScriptProcessorNode | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private mixer: GainNode | null = null;
+  private micSource: MediaStreamAudioSourceNode | null = null;
   private streams: MediaStream[] = [];
   private buffers: Float32Array[] = [];
   private bufferedSamples = 0;
@@ -133,28 +149,42 @@ export class LiveAudioCapturer {
   private initialOffsetMs = 0;
   private seqIndex = 0;
   private chunkStartMs = 0;
+  private paused = false;
+  private farField = false;
+  private activeOptions?: AudioCapturerStartOptions;
   private onChunk?: (chunk: CapturedAudioChunk) => void;
+  private onPCMFrame?: (frame: LivePCMFrame) => void;
   private livePCM?: LivePCMFramer;
   private disposeInputMonitoring?: () => void;
   private stopping?: Promise<number>;
   private running = false;
+  private hotSwitching = false;
 
   get elapsedMs(): number {
     if (!this.ctx || this.bufferedSamples === 0) return this.chunkStartMs;
-    return Math.max(this.chunkStartMs, this.initialOffsetMs +
-      Math.round((this.emittedSamples + this.bufferedSamples) * 1000 / this.ctx.sampleRate));
+    return Math.max(
+      this.chunkStartMs,
+      this.initialOffsetMs + Math.round(((this.emittedSamples + this.bufferedSamples) * 1000) / this.ctx.sampleRate),
+    );
   }
 
-  async start(options: CaptureOptions): Promise<void> {
+  get isPaused(): boolean {
+    return this.paused;
+  }
+
+  async start(options: AudioCapturerStartOptions): Promise<void> {
     if (this.running) return;
     if (this.stopping) await this.stopping;
     const chunkMs = options.chunkMs ?? 5000;
+    this.farField = Boolean(options.farField);
+    this.activeOptions = options;
+    this.paused = false;
     const mediaStreams: MediaStream[] = [];
     let audioCtx: AudioContext | undefined;
     try {
       if (options.mode === 'mic' || options.mode === 'mixed') {
         const mic = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          audio: buildMicConstraints(options.deviceId, options.farField),
           video: false,
         });
         mediaStreams.push(mic);
@@ -177,7 +207,7 @@ export class LiveAudioCapturer {
       this.chunkStartMs = position.offsetMs;
       this.seqIndex = position.seqIndex;
       this.emittedSamples = 0;
-      this.connect(audioCtx, mediaStreams, options, chunkMs);
+      await this.connect(audioCtx, mediaStreams, options, chunkMs);
     } catch (err) {
       for (const st of mediaStreams) st.getTracks().forEach(t => t.stop());
       await audioCtx?.close().catch(() => undefined);
@@ -185,31 +215,74 @@ export class LiveAudioCapturer {
     }
   }
 
-  private connect(
+  // AUD-45: Pause capture without tearing down streams; flushes current audio so 0 bytes stream while paused
+  pause(): number {
+    if (!this.running || this.paused) return this.elapsedMs;
+    this.paused = true;
+    this.flushSlice();
+    this.livePCM?.flush();
+    this.livePCM = undefined;
+    this.activeOptions?.onLevel?.(0);
+    return this.chunkStartMs;
+  }
+
+  resume(onPCMFrame?: (frame: LivePCMFrame) => void): void {
+    if (!this.running || !this.paused || !this.ctx) return;
+    if (onPCMFrame !== undefined) this.onPCMFrame = onPCMFrame;
+    this.initialOffsetMs = this.chunkStartMs;
+    this.emittedSamples = 0;
+    this.bufferedSamples = 0;
+    this.buffers = [];
+    this.livePCM = this.onPCMFrame ? new LivePCMFramer(this.ctx.sampleRate, this.chunkStartMs, this.onPCMFrame) : undefined;
+    this.paused = false;
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => undefined);
+    }
+  }
+
+  async checkAfterWake(): Promise<boolean> {
+    if (!this.running || !this.ctx) return true;
+    if (this.ctx.state === 'closed') return false;
+    if (this.ctx.state === 'suspended') {
+      try {
+        await this.ctx.resume();
+      } catch {
+        return false;
+      }
+    }
+    return this.streams.every(st => st.getAudioTracks().some(t => t.readyState === 'live'));
+  }
+
+  private async connect(
     audioCtx: AudioContext,
     mediaStreams: MediaStream[],
-    options: CaptureOptions,
+    options: AudioCapturerStartOptions,
     chunkMs: number,
-  ): void {
-    const { mode, onChunk, onCheckpoint, onPCMFrame, onLevel, onInputPause, onInterrupted } = options;
+  ): Promise<void> {
+    const { mode, onChunk, onCheckpoint, onPCMFrame, onLevel, onInputPause, onInterrupted, onDeviceSwitched } = options;
+    this.onPCMFrame = onPCMFrame;
     this.livePCM = onPCMFrame && new LivePCMFramer(audioCtx.sampleRate, this.initialOffsetMs, onPCMFrame);
-    const audioInputs = mediaStreams.flatMap((stream, index) => {
-      const source = mode === 'system' || index > 0 ? 'system' as const : 'mic' as const;
+    let audioInputs = mediaStreams.flatMap((stream, index) => {
+      const source = mode === 'system' || index > 0 ? ('system' as const) : ('mic' as const);
       return stream.getAudioTracks().map(track => ({ source, track }));
     });
+
     const mixer = audioCtx.createGain();
     mixer.gain.value = mediaStreams.length > 1 ? 0.8 : 1.0;
+    this.mixer = mixer;
 
-    for (const stream of mediaStreams) {
+    mediaStreams.forEach((stream, index) => {
       const src = audioCtx.createMediaStreamSource(stream);
       src.connect(mixer);
-    }
+      if (index === 0 && (mode === 'mic' || mode === 'mixed')) {
+        this.micSource = src;
+      }
+    });
 
-    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
     const silentGain = audioCtx.createGain();
     silentGain.gain.value = 0;
-    const chunkSamples = Math.round(audioCtx.sampleRate * chunkMs / 1000);
-    const checkpointSamples = Math.round(audioCtx.sampleRate * CHECKPOINT_MS / 1000);
+    const chunkSamples = Math.round((audioCtx.sampleRate * chunkMs) / 1000);
+    const checkpointSamples = Math.round((audioCtx.sampleRate * CHECKPOINT_MS) / 1000);
     let checkpointedSamples = 0;
     let lastAudioAt = performance.now();
     let pausedSince = lastAudioAt;
@@ -219,10 +292,66 @@ export class LiveAudioCapturer {
       void this.stop();
       onInterrupted?.(issue);
     };
+
+    const tryHotSwitchMic = async (endedTrack: MediaStreamTrack): Promise<boolean> => {
+      if (this.hotSwitching || !this.running || !this.ctx || !this.mixer) return false;
+      if (typeof navigator.mediaDevices?.enumerateDevices !== 'function') return false;
+      this.hotSwitching = true;
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const inputs = devices.filter(d => d.kind === 'audioinput' && d.deviceId);
+        // Only hot-switch if there is a distinct available fallback microphone
+        const fallback = inputs.find(d => d.label !== endedTrack.label) ?? (inputs.length > 0 && endedTrack.label ? inputs[0] : undefined);
+        if (!fallback) return false;
+        const replacement = await navigator.mediaDevices.getUserMedia({
+          audio: buildMicConstraints(fallback.deviceId === 'default' ? undefined : fallback.deviceId, this.farField),
+          video: false,
+        });
+        const newTrack = replacement.getAudioTracks()[0];
+        if (!newTrack || !this.running || !this.ctx || !this.mixer) {
+          replacement.getTracks().forEach(t => t.stop());
+          return false;
+        }
+        try { this.micSource?.disconnect(); } catch { /* ignore */ }
+        const oldStream = this.streams[0];
+        oldStream?.getTracks().forEach(t => t.stop());
+        this.streams[0] = replacement;
+        const newSrc = this.ctx.createMediaStreamSource(replacement);
+        newSrc.connect(this.mixer);
+        this.micSource = newSrc;
+        audioInputs = this.streams.flatMap((stream, index) => {
+          const source = mode === 'system' || index > 0 ? ('system' as const) : ('mic' as const);
+          return stream.getAudioTracks().map(track => ({ source, track }));
+        });
+        for (const event of ['ended', 'mute', 'unmute'] as const) {
+          newTrack.addEventListener(event, onInputChange);
+        }
+        lastAudioAt = performance.now();
+        pausedIssue = null;
+        onInputPause?.(null);
+        onDeviceSwitched?.(newTrack.label || fallback.label || '内置麦克风');
+        return true;
+      } catch {
+        return false;
+      } finally {
+        this.hotSwitching = false;
+      }
+    };
+
     const checkInputs = (hasAudioCallback = false) => {
       if (!this.running) return;
+      if (this.paused) {
+        if (hasAudioCallback) lastAudioAt = performance.now();
+        return;
+      }
       const ended = audioInputs.find(({ track }) => track.readyState === 'ended');
       if (ended) {
+        if (ended.source === 'mic' && typeof navigator.mediaDevices?.enumerateDevices === 'function') {
+          void tryHotSwitchMic(ended.track).then(switched => {
+            if (!switched && this.running) interrupt('mic');
+          });
+          return;
+        }
         interrupt(ended.source);
         return;
       }
@@ -244,18 +373,16 @@ export class LiveAudioCapturer {
         interrupt(issue);
         return;
       }
-      // An AudioContext can still say "running" after the audio callback stops.
-      if (!issue && now - lastAudioAt >= INPUT_TIMEOUT_MS) {
+      if (!issue && !this.hotSwitching && now - lastAudioAt >= INPUT_TIMEOUT_MS) {
         interrupt('context');
         return;
       }
       if (hasAudioCallback) lastAudioAt = now;
     };
 
-    processor.onaudioprocess = ev => {
+    const handleAudioSamples = (input: Float32Array) => {
       checkInputs(true);
-      if (!this.running || audioCtx.state !== 'running' || audioInputs.every(({ track }) => track.muted)) return;
-      const input = ev.inputBuffer.getChannelData(0);
+      if (!this.running || this.paused || audioCtx.state !== 'running' || audioInputs.every(({ track }) => track.muted)) return;
       const copy = new Float32Array(input);
       this.buffers.push(copy);
       this.bufferedSamples += copy.length;
@@ -283,17 +410,50 @@ export class LiveAudioCapturer {
       }
     };
 
-    mixer.connect(processor);
-    processor.connect(silentGain);
-    silentGain.connect(audioCtx.destination);
+    // AUD-34: Prefer off-main-thread AudioWorkletNode when available, gracefully fall back to ScriptProcessorNode
+    let usedWorklet = false;
+    if (typeof AudioWorkletNode !== 'undefined' && audioCtx.audioWorklet && typeof audioCtx.audioWorklet.addModule === 'function') {
+      try {
+        const workletUrl = new URL('./pcm-capture-worklet.js', window.location.href).toString();
+        await audioCtx.audioWorklet.addModule(workletUrl);
+        const node = new AudioWorkletNode(audioCtx, 'lecture-lens-pcm-capture', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 1,
+        });
+        node.port.onmessage = event => {
+          if (event.data instanceof Float32Array) {
+            handleAudioSamples(event.data);
+          }
+        };
+        mixer.connect(node);
+        node.connect(silentGain);
+        silentGain.connect(audioCtx.destination);
+        this.workletNode = node;
+        usedWorklet = true;
+      } catch {
+        usedWorklet = false;
+      }
+    }
+
+    if (!usedWorklet) {
+      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      processor.onaudioprocess = ev => {
+        handleAudioSamples(ev.inputBuffer.getChannelData(0));
+      };
+      mixer.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(audioCtx.destination);
+      this.processor = processor;
+    }
 
     this.ctx = audioCtx;
-    this.processor = processor;
     this.streams = mediaStreams;
     this.buffers = [];
     this.bufferedSamples = 0;
     this.onChunk = onChunk;
     this.running = true;
+
     const onInputChange = () => checkInputs();
     const events = ['ended', 'mute', 'unmute'] as const;
     for (const { track } of audioInputs) {
@@ -329,17 +489,26 @@ export class LiveAudioCapturer {
   stop(): Promise<number> {
     if (!this.running) return this.stopping ?? Promise.resolve(this.chunkStartMs);
     this.running = false;
+    this.paused = false;
     this.disposeInputMonitoring?.();
     this.disposeInputMonitoring = undefined;
     this.flushSlice();
     this.onChunk = undefined;
+    this.onPCMFrame = undefined;
     this.livePCM?.flush();
     this.livePCM = undefined;
+    if (this.workletNode) {
+      this.workletNode.port.onmessage = null;
+      this.workletNode.disconnect();
+      this.workletNode = null;
+    }
     if (this.processor) {
       this.processor.onaudioprocess = null;
       this.processor.disconnect();
+      this.processor = null;
     }
-    this.processor = null;
+    this.micSource = null;
+    this.mixer = null;
     for (const st of this.streams) {
       st.getTracks().forEach(t => t.stop());
     }

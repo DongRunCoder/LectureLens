@@ -1,3 +1,4 @@
+import { citationTarget, inlineCitationTarget } from '../../shared/citation';
 import { BookmarkPlus, Eye, Square } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createGoldenCase } from '../../services/phase3Api';
@@ -295,7 +296,9 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
   }
 
   async function handleSendTurn(opts: { request_hint?: boolean; request_reveal?: boolean } = {}) {
-    if (busy || activeSession?.status !== 'active' || activeSession.course_id !== courseId || !turnInput.trim()) return;
+    if (busy || activeSession?.status !== 'active' || activeSession.course_id !== courseId) return;
+    const message = turnInput.trim() || (opts.request_reveal ? '请直接揭晓答案。' : opts.request_hint ? '请再给一层提示。' : '');
+    if (!message) return;
     const request = sessionRequest.current;
     setBusy(true);
     setNotice(null);
@@ -303,7 +306,7 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
     setStreamReasoning('');
     const payload = {
       course_id: courseId,
-      message: turnInput.trim(),
+      message,
       request_hint: opts.request_hint,
       request_reveal: opts.request_reveal,
       student_expr: studentExpr.trim() || undefined,
@@ -468,8 +471,8 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
   }
 
   return (
-    <div className="workspace-stack">
-      <section className="card toolbar-row" aria-label="AI 导师课程与学科 Skill 选择">
+      <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
+      <section className="shrink-0 card toolbar-row py-2.5" aria-label="AI 导师课程与学科 Skill 选择">
         <label className="inline-field">
           当前课程
           <select value={courseId} onChange={e => selectCourse(e.target.value)} aria-label="选择辅导课程">
@@ -510,42 +513,46 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
         </div>
       </section>
 
-      {courseError ? <p role="alert" className="banner error">{courseError}</p> : null}
-      {notice ? <p role="status" className="banner info">{notice}</p> : null}
+      {courseError ? <p role="alert" className="banner error shrink-0">{courseError}</p> : null}
+      {notice ? <p role="status" className="banner info shrink-0">{notice}</p> : null}
 
       {subTab === 'socratic' ? (
-        <section className="split-two" aria-label="苏格拉底辅导工作区">
-          <article className="card">
-            <h2>辅导会话列表</h2>
-            <form className="inline-form" onSubmit={e => void handleCreateSession(e)}>
-              <input
-                value={newTopic}
-                onChange={e => setNewTopic(e.target.value)}
-                placeholder="输入卡壳考点，如 Dynamic Programming / Black-Scholes"
-                aria-label="新辅导主题"
-              />
-              <button type="submit" className="btn primary small" disabled={!courseId || busy}>开启引导</button>
-            </form>
-            <ul className="item-list">
-              {sessions.map(s => (
-                <li key={s.id} className={activeSession?.id === s.id ? 'list-item active' : 'list-item'}>
-                  <button type="button" className="link-btn" disabled={busy} onClick={() => {
-                    if (s.id !== activeSession?.id) void handleSelectSession(s.id);
-                  }}>
-                    <strong>{s.topic}</strong>
-                    <span className="hint">L{s.hint_level}/3 · {s.status}</span>
-                  </button>
-                </li>
-              ))}
-              {sessions.length === 0 ? <li className="hint">暂无会话，输入一个难点开启 4 级苏格拉底引导。</li> : null}
-            </ul>
+        <section className="grid grid-cols-1 max-lg:auto-rows-[minmax(360px,1fr)] max-lg:overflow-y-auto lg:grid-cols-[minmax(250px,0.72fr)_minmax(0,1.48fr)] gap-3 flex-1 min-h-0 overflow-hidden" aria-label="苏格拉底辅导工作区">
+          <article className="ll-pane-scroll min-h-0">
+            <div className="ll-pane-header">
+              <h2 className="m-0 text-[14.5px] font-semibold">辅导会话列表</h2>
+            </div>
+            <div className="ll-pane-body ll-scrollbar space-y-2.5">
+              <form className="inline-form mt-0" onSubmit={e => void handleCreateSession(e)}>
+                <input
+                  value={newTopic}
+                  onChange={e => setNewTopic(e.target.value)}
+                  placeholder="输入卡壳考点，如 Dynamic Programming / Black-Scholes"
+                  aria-label="新辅导主题"
+                />
+                <button type="submit" className="btn primary small" disabled={!courseId || busy || !newTopic.trim()}>开启引导</button>
+              </form>
+              <ul className="item-list">
+                {sessions.map(s => (
+                  <li key={s.id} className={activeSession?.id === s.id ? 'list-item active' : 'list-item'}>
+                    <button type="button" className="link-btn" disabled={busy} onClick={() => {
+                      if (s.id !== activeSession?.id) void handleSelectSession(s.id);
+                    }}>
+                      <strong>{s.topic}</strong>
+                      <span className="hint">L{s.hint_level}/3 · {s.status === 'active' ? '进行中' : '已结算'}</span>
+                    </button>
+                  </li>
+                ))}
+                {sessions.length === 0 ? <li className="hint">暂无会话，输入一个难点开启 4 级苏格拉底引导。</li> : null}
+              </ul>
+            </div>
           </article>
 
-          <article className="card">
-            <div className="section-head">
-              <h2>{activeSession ? `${activeSession.topic} · 脚手架 L${activeSession.hint_level}/3` : '苏格拉底对话区'}</h2>
+          <article className="ll-pane-scroll min-h-0">
+            <div className="ll-pane-header">
+              <h2 className="m-0 text-[14.5px] font-semibold truncate">{activeSession ? `${activeSession.topic} · 脚手架 L${activeSession.hint_level}/3` : '苏格拉底对话区'}</h2>
               {activeSession?.status === 'active' ? (
-                <div className="btn-row">
+                <div className="flex items-center gap-1.5">
                   <button type="button" className="btn secondary small" disabled={busy || !canRecordSelfAssessment} onClick={() => void handleCompleteSession('understood')}>
                     ✅ 我懂了（自评）
                   </button>
@@ -555,8 +562,9 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
                 </div>
               ) : null}
             </div>
+            <div className="ll-pane-body flex flex-col gap-2 overflow-hidden">
             {activeSession?.skill_revision ? (
-              <p className="hint">
+              <p className="hint shrink-0">
                 本会话 Skill <code>{activeSession.effective_skill_id ?? activeSession.skill_id}</code>{' '}
                 v{activeSession.skill_version} · <code>{activeSession.skill_revision.slice(0, 10)}</code>
                 {activeSession.effective_skill_id && activeSession.effective_skill_id !== activeSession.skill_id
@@ -564,17 +572,17 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
                   : null}
               </p>
             ) : activeSession ? (
-              <p className="hint">
+              <p className="hint shrink-0">
                 此旧会话未记录 Skill 修订。{activeSession.status === 'active' ? '下一轮将固定当时使用的版本。' : null}
               </p>
             ) : null}
             {activeSession?.status === 'active' && !canRecordSelfAssessment ? (
-              <p className="hint">完成一轮辅导对话后可记录自评。</p>
+              <p className="hint shrink-0">完成一轮辅导对话后可记录自评。</p>
             ) : null}
             {activeSession?.compacted_summary ? (
-              <p className="hint">📦 上下文压缩摘要：{activeSession.compacted_summary}</p>
+              <p className="hint shrink-0">📦 上下文压缩摘要：{activeSession.compacted_summary}</p>
             ) : null}
-            <div className="chat-stream">
+            <div className="chat-stream ll-scrollbar flex-1 min-h-0 pr-1">
               {messages.map(m => (
                 <div key={m.id} className={m.role === 'user' ? 'chat-bubble user' : 'chat-bubble assistant'}>
                   <div className="flex items-center justify-between gap-2 mb-1">
@@ -589,20 +597,7 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
                     content={m.content}
                     onCitationClick={hit => {
                       if (!ws.hasProvider) return;
-                      const matched = (m.citations ?? []).find(c =>
-                        (hit.pageNo && c.page_no === hit.pageNo) ||
-                        (hit.timestampMs !== undefined && c.timestamp_ms !== undefined && Math.abs(c.timestamp_ms - hit.timestampMs) < 15000),
-                      );
-                      ws.openCitationPreview({
-                        kind: hit.pageNo ? 'slide' : 'transcript',
-                        citation: hit.raw,
-                        title: matched?.title,
-                        snippet: matched?.snippet,
-                        documentId: matched?.source_id,
-                        pageNo: hit.pageNo ?? matched?.page_no,
-                        lectureId: matched?.lecture_id,
-                        timestampMs: hit.timestampMs ?? matched?.timestamp_ms,
-                      });
+                      ws.openCitationPreview(inlineCitationTarget(hit, m.citations ?? []));
                     }}
                   />
                   {m.citations?.length > 0 && ws.hasProvider ? (
@@ -611,16 +606,7 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
                         <button
                           key={`${c.citation}-${idx}`}
                           type="button"
-                          onClick={() => ws.openCitationPreview({
-                            kind: c.kind === 'transcript' ? 'transcript' : 'slide',
-                            citation: c.citation,
-                            title: c.title,
-                            snippet: c.snippet,
-                            documentId: c.source_id,
-                            pageNo: c.page_no,
-                            lectureId: c.lecture_id,
-                            timestampMs: c.timestamp_ms,
-                          })}
+                          onClick={() => ws.openCitationPreview(citationTarget(c))}
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-[var(--ll-accent-soft)] text-[var(--ll-accent)] border-0 cursor-pointer hover:opacity-85"
                         >
                           <Eye className="w-3 h-3" /> {c.citation}
@@ -664,7 +650,7 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
               </p>
             ) : null}
             {activeSession?.status === 'active' ? (
-              <div className="stack-sm">
+              <div className="stack-sm shrink-0 pt-2 border-t border-[var(--ll-border)]">
                 <p className="hint">辅导自评仅保存到会话。刷题记录用于更新掌握度和复习安排。</p>
                 <textarea
                   rows={2}
@@ -673,36 +659,38 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
                   placeholder="写出你的思路或第一步推导…"
                   aria-label="辅导回复输入"
                 />
-                <div className="inline-form">
+                <div className="inline-form my-0">
                   <input value={studentExpr} onChange={e => setStudentExpr(e.target.value)} placeholder="可选：你的公式/数值 (如 (x+1)**2)" />
                   <input value={expectedExpr} onChange={e => setExpectedExpr(e.target.value)} placeholder="可选：目标参考式 (如 x**2+2*x+1)" />
                 </div>
-                <div className="btn-row">
-                  <button type="button" className="btn primary small" disabled={busy} onClick={() => void handleSendTurn()}>提交思路</button>
+                <div className="btn-row mt-0">
+                  <button type="button" className="btn primary small" disabled={busy || !turnInput.trim()} onClick={() => void handleSendTurn()}>提交思路</button>
                   <button type="button" className="btn secondary small" disabled={busy} onClick={() => void handleSendTurn({ request_hint: true })}>再给一层提示 (L+1)</button>
                   <button type="button" className="btn secondary small" disabled={busy} onClick={() => void handleSendTurn({ request_reveal: true })}>直接揭晓 (L3)</button>
                 </div>
               </div>
             ) : null}
+            </div>
           </article>
         </section>
       ) : null}
 
       {subTab === 'rag_graph' ? (
-        <section className="split-two" aria-label="跨语言 Agentic RAG 与知识图谱">
-          <article className="card">
-            <div className="section-head">
-              <h2>自主式跨语言 Agentic RAG</h2>
+        <section className="grid grid-cols-1 max-lg:auto-rows-[minmax(360px,1fr)] max-lg:overflow-y-auto lg:grid-cols-2 gap-3 flex-1 min-h-0 overflow-hidden" aria-label="跨语言 Agentic RAG 与知识图谱">
+          <article className="ll-pane-scroll min-h-0">
+            <div className="ll-pane-header">
+              <h2 className="m-0 text-[14.5px] font-semibold">自主式跨语言 Agentic RAG</h2>
               <button type="button" className="btn secondary small" disabled={!courseId || busy} onClick={() => void handleIndexRAG()}>
                 重建云端向量索引
               </button>
             </div>
+            <div className="ll-pane-body ll-scrollbar space-y-2.5">
             {courseId && (
               <p className="hint" aria-live="polite">
                 {indexCoverageError ? '暂时无法读取向量索引覆盖率。'
                   : !indexCoverage ? '正在读取向量索引覆盖率…'
                   : indexCoverage.targets.length === 0 ? '未配置云端向量服务，当前使用本地检索。'
-                  : <>向量索引已覆盖 {indexCoverage.indexed_items}/{indexCoverage.total_items} 个来源（课件页或录音片段）
+                  : <>向量索引已覆盖 {indexCoverage.indexed_items}/{indexCoverage.total_items} 个来源（课件页、录音片段或板书快照）
                     {indexCoverage.targets.find(target => target.active)?.model
                       ? `，当前启用 ${indexCoverage.targets.find(target => target.active)?.model}` : ''}
                     {indexCoverage.indexed_items < indexCoverage.total_items ? '。重建索引可补齐未覆盖内容，本地关键词检索仍可用。' : '。'}</>}
@@ -712,43 +700,65 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
               <input
                 value={ragQuery}
                 onChange={e => setRagQuery(e.target.value)}
-                placeholder="用中文问英文课件，例如：为什么梯度消失？/ 期权定价假设？"
+                placeholder="用中文问英文课件与板书，例如：为什么梯度消失？/ 期权定价假设？"
                 aria-label="跨语言深度提问"
               />
-              <button type="submit" className="btn primary small" disabled={!courseId || busy}>Agent 答疑</button>
+              <button type="submit" className="btn primary small" disabled={!courseId || busy || !ragQuery.trim()}>Agent 答疑</button>
             </form>
             {ragAnswer ? (
               <div className="stack-sm">
                 <p className="hint">
-                  模式：<code>{ragAnswer.retrieval_mode}</code> · 工具步：{ragAnswer.tool_steps.join(' → ') || 'direct'} · 引用标签匹配率：
+                  模式：<code>{ragAnswer.retrieval_mode}</code> · 工具步：{ragAnswer.tool_steps.join(' → ') || '直答'} · 引用标签匹配率：
                   <strong>{ragAnswer.citation_audit.verified_citations.length + ragAnswer.citation_audit.unverified_citations.length > 0
                     ? `${(ragAnswer.citation_audit.faithfulness_score * 100).toFixed(0)}%`
                     : '无行内引用'}</strong>
                 </p>
-                <pre className="pre-wrap">{ragAnswer.answer_zh}</pre>
+                <div className="p-3 rounded-xl bg-[var(--ll-surface-subtle)] border border-[var(--ll-border)]">
+                  <MarkdownMath
+                    content={ragAnswer.answer_zh}
+                    onCitationClick={hit => {
+                      if (!ws.hasProvider) return;
+                      ws.openCitationPreview(inlineCitationTarget(hit, ragAnswer.citations));
+                    }}
+                  />
+                </div>
                 {ragAnswer.citations.length > 0 ? (
                   <ul className="item-list" aria-label="本次检索材料">
-                    {ragAnswer.citations.slice(0, 5).map(c => (
-                      <li key={c.source_id ?? c.citation} className="list-item">
-                        <strong>{c.citation}</strong> <span className="hint">RRF={c.rrf_score}{c.vector_score ? ` · Vec=${c.vector_score}` : ''}</span>
+                    {ragAnswer.citations.slice(0, 6).map((c, idx) => (
+                      <li key={c.source_id ?? `${c.citation}-${idx}`} className="list-item items-center">
+                        <div className="min-w-0">
+                          <strong>{c.citation}</strong>{' '}
+                          <span className="hint">RRF={c.rrf_score}{c.vector_score ? ` · Vec=${c.vector_score}` : ''}</span>
+                        </div>
+                        {ws.hasProvider ? (
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            onClick={() => ws.openCitationPreview(citationTarget(c))}
+                          >
+                            <Eye className="w-3 h-3" /> 预览
+                          </Button>
+                        ) : null}
                       </li>
                     ))}
                   </ul>
                 ) : null}
               </div>
             ) : null}
+            </div>
           </article>
 
-          <article className="card">
-            <div className="section-head">
-              <h2>课程前置知识图谱（Concept DAG）</h2>
+          <article className="ll-pane-scroll min-h-0">
+            <div className="ll-pane-header">
+              <h2 className="m-0 text-[14.5px] font-semibold">课程前置知识图谱（Concept DAG）</h2>
               <button type="button" className="btn secondary small" disabled={!courseId || busy} onClick={() => void handleBuildGraph()}>
                 构建/刷新图谱
               </button>
             </div>
-            <form className="inline-form" onSubmit={e => void handleTracePrereq(e)}>
+            <div className="ll-pane-body ll-scrollbar space-y-2.5">
+            <form className="inline-form mt-0" onSubmit={e => void handleTracePrereq(e)}>
               <input value={traceTopic} onChange={e => setTraceTopic(e.target.value)} placeholder="输入高阶考点溯源前置根因，如 Black-Scholes" />
-              <button type="submit" className="btn primary small" disabled={!courseId}>溯源前置</button>
+              <button type="submit" className="btn primary small" disabled={!courseId || !traceTopic.trim()}>溯源前置</button>
             </form>
             {prereqChain ? (
               <div className="stack-sm">
@@ -764,7 +774,7 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
               </div>
             ) : null}
             <ul className="item-list">
-              {(graph?.edges ?? []).slice(0, 10).map(ed => (
+              {(graph?.edges ?? []).slice(0, 14).map(ed => (
                 <li key={ed.id} className="list-item">
                   <span><strong>{ed.from_name}</strong> → <strong>{ed.to_name}</strong> ({ed.relation})</span>
                   <span className="hint">{ed.evidence}</span>
@@ -772,23 +782,29 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
               ))}
               {(!graph || graph.edges.length === 0) ? <li className="hint">暂无概念边，点击「构建/刷新图谱」或从 Canvas Demo 同步。</li> : null}
             </ul>
+            </div>
           </article>
         </section>
       ) : null}
 
       {subTab === 'cross_roi' ? (
-        <CrossCourseROIPanel
-          endpoint={endpoint}
-          onStartTutorSession={sess => {
-            if (mounted.current && courses.some(course => course.id === sess.course_id)) startBridgeSession(sess);
-          }}
-        />
+        <div className="flex-1 min-h-0 overflow-y-auto ll-scrollbar pr-1">
+          <CrossCourseROIPanel
+            endpoint={endpoint}
+            onStartTutorSession={sess => {
+              if (mounted.current && courses.some(course => course.id === sess.course_id)) startBridgeSession(sess);
+            }}
+          />
+        </div>
       ) : null}
 
       {subTab === 'memory_sandbox' ? (
-        <section className="split-two" aria-label="FSRS 认知记忆与 CodeAct 验算沙盒">
-          <article className="card">
-            <h2>FSRS 遗忘曲线与长期认知记忆</h2>
+        <section className="grid grid-cols-1 max-lg:auto-rows-[minmax(360px,1fr)] max-lg:overflow-y-auto lg:grid-cols-2 gap-3 flex-1 min-h-0 overflow-hidden" aria-label="FSRS 认知记忆与 CodeAct 验算沙盒">
+          <article className="ll-pane-scroll min-h-0">
+            <div className="ll-pane-header">
+              <h2 className="m-0 text-[14.5px] font-semibold">FSRS 遗忘曲线与长期认知记忆</h2>
+            </div>
+            <div className="ll-pane-body ll-scrollbar space-y-3">
             <ul className="item-list">
               {mastery.map(m => (
                 <li key={m.id} className="list-item">
@@ -812,7 +828,7 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
               </select>
               <input value={memContent} onChange={e => setMemContent(e.target.value)} placeholder="如：先看几何直觉再看证明" />
               <label><input type="checkbox" checked={memGlobal} onChange={e => setMemGlobal(e.target.checked)} /> 所有课程通用</label>
-              <button type="submit" className="btn primary small" disabled={!courseId}>记住</button>
+              <button type="submit" className="btn primary small" disabled={!courseId || !memContent.trim()}>记住</button>
             </form>
             <ul className="item-list">
               {memories.map(m => (
@@ -825,11 +841,15 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
             {nextMemoryOffset > 0 ? (
               <button type="button" className="btn secondary small" disabled={loadingMemory} onClick={() => void loadMemory(nextMemoryOffset)}>加载更多记忆</button>
             ) : null}
+            </div>
           </article>
 
-          <article className="card">
-            <h2>CodeAct Python 隔离计算沙盒（SymPy / NumPy）</h2>
-            <p className="hint">AST 静态白名单拦截危险导入与属性逃逸，5 秒硬超时，专用于微积分、线代、算法与金融定量验算。</p>
+          <article className="ll-pane-scroll min-h-0">
+            <div className="ll-pane-header">
+              <h2 className="m-0 text-[14.5px] font-semibold">CodeAct Python 隔离计算沙盒（SymPy / NumPy）</h2>
+            </div>
+            <div className="ll-pane-body ll-scrollbar space-y-2.5">
+            <p className="hint">AST 静态白名单 + 审计钩子拦截文件/网络/进程逃逸，512MB 内存与 5 秒超时上限，专用于微积分、线代与定量验算。</p>
             <textarea rows={7} value={sandboxCode} onChange={e => setSandboxCode(e.target.value)} className="mono-input" aria-label="CodeAct 沙盒代码" />
             <div className="btn-row">
               <button type="button" className="btn primary small" disabled={busy} onClick={() => void handleRunSandbox()}>运行沙盒验算</button>
@@ -843,6 +863,7 @@ function CourseTutorGraph({ endpoint, courses, skills, courseId, selectCourse, s
                 {sandboxRes.stderr ? <pre className="code-box error">{sandboxRes.stderr}</pre> : null}
               </div>
             ) : null}
+            </div>
           </article>
         </section>
       ) : null}

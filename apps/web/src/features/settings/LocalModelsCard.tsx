@@ -1,4 +1,4 @@
-import { CheckCircle2, Cpu, Download, HardDrive, RefreshCw, Trash2, XCircle } from 'lucide-react';
+import { CheckCircle2, Cpu, Download, HardDrive, RefreshCw, Trash2, Wifi, XCircle } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import {
   cancelModelDownload,
@@ -8,7 +8,7 @@ import {
   subscribeModelProgress,
   type LocalModelProgress,
 } from '../../services/streamingApi';
-import type { LocalLLMInfo } from '../../shared/api';
+import { testProviderConnection, type LocalLLMInfo, type ProviderTestResult } from '../../shared/api';
 import type { CoreEndpoint } from '../../shared/desktop';
 import { Badge, Button, SurfaceCard } from '../../ui/primitives';
 
@@ -17,6 +17,14 @@ function formatBytes(bytes: number): string {
   const mb = bytes / (1024 * 1024);
   return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`;
 }
+
+const MODEL_STATE_LABELS: Record<string, string> = {
+  available: '可下载',
+  downloading: '下载中',
+  paused: '已暂停',
+  failed: '下载失败',
+  installed: '已安装',
+};
 
 export function LocalModelsCard({
   endpoint,
@@ -30,6 +38,8 @@ export function LocalModelsCard({
   const [models, setModels] = useState<LocalModelProgress[]>([]);
   const [mirrors, setMirrors] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [testingLocal, setTestingLocal] = useState(false);
+  const [localProbe, setLocalProbe] = useState<ProviderTestResult | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -70,6 +80,19 @@ export function LocalModelsCard({
     }
   }
 
+  async function probeLocalLLM() {
+    if (!endpoint || testingLocal) return;
+    setTestingLocal(true);
+    setLocalProbe(null);
+    try {
+      setLocalProbe(await testProviderConnection(endpoint, 'local_llm'));
+    } catch (err) {
+      setLocalProbe({ ok: false, provider: 'local_llm', error_message: err instanceof Error ? err.message : '本机推理探测失败' });
+    } finally {
+      setTestingLocal(false);
+    }
+  }
+
   return (
     <SurfaceCard aria-label="本地模型中心">
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -79,15 +102,30 @@ export function LocalModelsCard({
             本地离线模型中心与 Ollama 兜底
           </h2>
           <p className="mt-1 mb-0 text-[12.5px] text-[var(--ll-muted)]">
-            语音模型权重自动支持断点续传与 SHA-256 校验，存储于本地 models/（不占用学习数据备份体积）。
+            语音模型权重自动支持断点续传与 SHA-256 校验，存储于本地 models/（备份恢复时自动保留，不占用压缩包体积）。
           </p>
         </div>
-        {enabled ? (
-          <Button size="xs" variant="secondary" onClick={() => void load()}>
-            <RefreshCw className="w-3.5 h-3.5" /> 刷新清单
-          </Button>
-        ) : null}
+        <div className="flex items-center gap-2">
+          {endpoint ? (
+            <Button size="xs" variant="secondary" disabled={testingLocal} onClick={() => void probeLocalLLM()}>
+              <Wifi className="w-3.5 h-3.5" /> {testingLocal ? '探测中…' : '测试本机 Ollama'}
+            </Button>
+          ) : null}
+          {enabled ? (
+            <Button size="xs" variant="secondary" onClick={() => void load()}>
+              <RefreshCw className="w-3.5 h-3.5" /> 刷新清单
+            </Button>
+          ) : null}
+        </div>
       </div>
+
+      {localProbe ? (
+        <p role={localProbe.ok ? 'status' : 'alert'} className={`banner mb-3 ${localProbe.ok ? 'info' : 'warn'}`}>
+          {localProbe.ok
+            ? `✅ 本机推理服务连通（${localProbe.model || localProbe.base_url || 'Ollama'}，${localProbe.latency_ms ?? 0}ms）`
+            : `⚠️ ${localProbe.error_message || '未检测到运行中的本机 Ollama / LM Studio 服务'}`}
+        </p>
+      ) : null}
 
       {localLLM ? (
         <div className="mb-3 p-3 rounded-xl bg-[var(--ll-surface-subtle)] border border-[var(--ll-border)] flex flex-wrap items-center justify-between gap-2">
@@ -136,7 +174,7 @@ export function LocalModelsCard({
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="font-semibold text-[13px] truncate">{m.id}</span>
                     <Badge tone={m.installed ? 'success' : m.state === 'downloading' ? 'accent' : m.state === 'failed' ? 'danger' : 'neutral'}>
-                      {m.installed ? '已安装' : m.state === 'downloading' ? `下载中 ${pct}%` : m.state}
+                      {m.installed ? '已安装' : m.state === 'downloading' ? `下载中 ${pct}%` : (MODEL_STATE_LABELS[m.state] ?? m.state)}
                     </Badge>
                     {m.mirror ? <span className="text-[11px] text-[var(--ll-muted)]">源：{m.mirror}</span> : null}
                   </div>

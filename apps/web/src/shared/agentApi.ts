@@ -44,6 +44,8 @@ export interface HybridHit {
   kind: string;
   doc_type?: string;
   source_id?: string;
+  document_id?: string;
+  chunk_id?: string;
   citation: string;
   title: string;
   snippet: string;

@@ -38,8 +38,8 @@ export async function exerciseLoad({ api, request, watch, calls }) {
   const initialCalls = calls.length;
   const streaming = [], firstText = [], search = [], sprints = [];
   const start = performance.now();
-  async function reader(index) {
-    for (let i = 0; i < rounds; i++) {
+  async function reader(index, firstRound, endRound) {
+    for (let i = firstRound; i < endRound; i++) {
       const { home, path, marker, lecture, segment } = courses[(index + i) % courses.length];
       let t = performance.now();
       const { hits } = await api(home + '/rag/search', { query: 'vectors', limit: 4 });
@@ -63,39 +63,57 @@ export async function exerciseLoad({ api, request, watch, calls }) {
       await delay(125);
     }
   }
-  async function writer({ course, home, marker }) {
-    const published = [];
-    for (let i = 0; i < sprintRounds; i++) {
-      const t = performance.now();
-      const { run_id: id } = await api('workflows/exam-sprint', {
-        course_id: course.id, days: 1, question_count: questions,
+  async function writer({ course, home, marker }, published) {
+    const t = performance.now();
+    const { run_id: id } = await api('workflows/exam-sprint', {
+      course_id: course.id, days: 1, question_count: questions,
+    });
+    const waiting = await watch(id, 'waiting_approval');
+    const approve = async () => {
+      const response = await request('workflows/' + id + '/approve', {
+        focus_topics: ['vectors'], question_types: { calculation: 1 },
       });
-      const waiting = await watch(id, 'waiting_approval');
-      const approve = async () => {
-        const response = await request('workflows/' + id + '/approve', {
-          focus_topics: ['vectors'], question_types: { calculation: 1 },
-        });
-        await response.json();
-        return response.status;
-      };
-      assert.deepEqual((await Promise.all([approve(), approve()])).sort(), [202, 409]);
-      const result = await watch(id, 'completed', waiting.steps[0].id);
-      sprints.push(performance.now() - t);
-      assert.equal(result.course_id, course.id);
-      assert.equal(result.llm_calls, 3 + questions * 2);
-      assert(result.cost_usd <= result.max_cost_usd);
-      const sources = result.steps.find(s => s.step === 'retriever').output.sources.vectors;
-      assert.equal(sources.length, 1);
-      assert(sources[0].excerpt.includes(marker));
-      const verified = result.steps.filter(s => s.step === 'verifier' && s.output.codeact === 'passed');
-      assert.equal(new Set(verified.map(s => s.question_index)).size, questions);
-      published.push(result.exam_id);
-    }
+      await response.json();
+      return response.status;
+    };
+    assert.deepEqual((await Promise.all([approve(), approve()])).sort(), [202, 409]);
+    const result = await watch(id, 'completed', waiting.steps[0].id);
+    sprints.push(performance.now() - t);
+    assert.equal(result.course_id, course.id);
+    assert.equal(result.llm_calls, 3 + questions * 2);
+    assert(result.cost_usd <= result.max_cost_usd);
+    const sources = result.steps.find(s => s.step === 'retriever').output.sources.vectors;
+    assert.equal(sources.length, 1);
+    assert(sources[0].excerpt.includes(marker));
+    const verified = result.steps.filter(s => s.step === 'verifier' && s.output.codeact === 'passed');
+    assert.equal(new Set(verified.map(s => s.question_index)).size, questions);
+    published.push(result.exam_id);
     const { mock_exams: exams } = await api(home + '/exam/dashboard');
     assert.deepEqual(exams.map(exam => exam.id).sort(), published.sort());
     assert(exams.every(exam => exam.questions.length === questions));
   }
-  await Promise.all([...courses.map(writer), ...Array.from({ length: clients }, (_, i) => reader(i))]);
+  // All streams and sprints share one provider credential. Core allows 240
+  // starts per rolling minute, reserving the last quarter for other traffic
+  // before admitting a batch request. Run every sprint alongside all readers
+  // and leave room for the preceding recovery scenario in the first burst.
+  const rpm = 240;
+  const writerCalls = courses.length * (3 + questions * 2);
+  const published = courses.map(() => []);
+  let from = 0;
+  for (let burst = 0; from < rounds; burst++) {
+    const mixed = burst < sprintRounds;
+    const available = (mixed ? rpm * 0.75 - writerCalls : rpm) - (burst === 0 ? initialCalls : 0);
+    assert(available >= clients, 'each burst must include all readers');
+    const to = Math.min(rounds, from + Math.floor(available / clients));
+    if (burst) await delay(60_000);
+    const writers = mixed ? courses.map((c, i) => writer(c, published[i])) : [];
+    await Promise.all([...writers, ...Array.from({ length: clients }, (_, i) => reader(i, from, to))]);
+    console.log('Loopback quota window complete:', streaming.length, 'streams,', sprints.length, 'sprints');
+    from = to;
+  }
+  assert.equal(search.length, clients * rounds);
+  assert.equal(streaming.length, clients * rounds);
+  assert.equal(sprints.length, courses.length * sprintRounds);
   assert.equal(calls.slice(initialCalls).filter(name => name === 'Catchup').length, clients * rounds);
   assert.equal(calls.length - initialCalls, streaming.length + sprints.length * (3 + questions * 2));
   assert.equal((await api('system/status')).worker.state, 'ready');

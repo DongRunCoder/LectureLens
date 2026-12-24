@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createBookmark, type BookmarkTag } from '../../shared/api';
 import type { CoreEndpoint } from '../../shared/desktop';
 import {
@@ -8,6 +8,9 @@ import {
   type LiveIntelResult,
   type RadarItem,
 } from '../../shared/intelApi';
+import { labelOf, REASON_LABELS } from '../../shared/labels';
+import { MarkdownMath } from '../../ui/MarkdownMath';
+import { Badge } from '../../ui/primitives';
 
 function formatClock(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000));
@@ -27,6 +30,7 @@ export function LiveIntelPanel({
   shortcutEvent,
   incomingCatchup,
   onBookmarksChanged,
+  compact = false,
 }: {
   endpoint: CoreEndpoint;
   lectureId: string;
@@ -34,6 +38,7 @@ export function LiveIntelPanel({
   shortcutEvent: { action: string; seq: number } | null;
   incomingCatchup: CatchupResult | null;
   onBookmarksChanged: () => void;
+  compact?: boolean;
 }) {
   const [windowMin, setWindowMin] = useState(3);
   const [catchup, setCatchup] = useState<CatchupResult | null>(null);
@@ -43,6 +48,14 @@ export function LiveIntelPanel({
   const [savedKeys, setSavedKeys] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
 
+  const lastCatchup = useRef<number | undefined>(undefined);
+  const intelRequest = useRef(0);
+
+  useEffect(() => {
+    setCatchup(null);
+    setSavedKeys({});
+  }, [lectureId]);
+
   useEffect(() => {
     if (incomingCatchup && incomingCatchup.lecture_id === lectureId) {
       setCatchup(incomingCatchup);
@@ -50,20 +63,21 @@ export function LiveIntelPanel({
   }, [incomingCatchup, lectureId]);
 
   const loadIntel = useCallback(async (useAI: boolean) => {
+    const request = ++intelRequest.current;
     setLoadingIntel(true);
     setError(null);
     try {
-      setIntel(await fetchLectureIntel(endpoint, lectureId, useAI));
+      const result = await fetchLectureIntel(endpoint, lectureId, useAI);
+      if (intelRequest.current === request) setIntel(result);
     } catch (err) {
+      if (intelRequest.current !== request) return;
       setError(err instanceof Error ? err.message : '加载大纲与雷达失败');
     } finally {
-      setLoadingIntel(false);
+      if (intelRequest.current === request) setLoadingIntel(false);
     }
   }, [endpoint, lectureId]);
 
   useEffect(() => {
-    setCatchup(null);
-    setSavedKeys({});
     void loadIntel(false);
   }, [lectureId, segmentCount, loadIntel]);
 
@@ -81,7 +95,8 @@ export function LiveIntelPanel({
   }, [endpoint, lectureId, windowMin]);
 
   useEffect(() => {
-    if (shortcutEvent?.action === 'live:catchup') {
+    if (shortcutEvent?.action === 'live:catchup' && shortcutEvent.seq !== lastCatchup.current) {
+      lastCatchup.current = shortcutEvent.seq;
       void triggerCatchup();
     }
   }, [shortcutEvent, triggerCatchup]);
@@ -124,23 +139,36 @@ export function LiveIntelPanel({
             disabled={loadingIntel || segmentCount === 0}
             onClick={() => void loadIntel(true)}
           >
-            {loadingIntel ? '分析中…' : '🔄 AI 提炼 5 分钟大纲与考点雷达'}
+            {loadingIntel ? '分析中…' : '🔄 AI 提炼大纲与雷达'}
           </button>
         </div>
       </div>
 
       {error ? <p role="alert" className="banner error">{error}</p> : null}
 
+      {intel?.degraded ? (
+        <p role="status" className="banner warn">
+          大纲与雷达已降级为本地分段：{labelOf(REASON_LABELS, intel.degraded_reason, '云端模型暂不可用')}
+        </p>
+      ) : null}
+
       {catchup ? (
         <article className="catchup-card" aria-label="刚才没听懂救场卡">
           <div className="section-row">
-            <strong>⚡ 刚才 {catchup.window_minutes} 分钟核心救场（{formatClock(catchup.start_ms)} - {formatClock(catchup.end_ms)}）</strong>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <strong>⚡ 刚才 {catchup.window_minutes} 分钟核心救场（{formatClock(catchup.start_ms)} - {formatClock(catchup.end_ms)}）</strong>
+              {catchup.degraded ? (
+                <Badge tone="warn">本地降级：{labelOf(REASON_LABELS, catchup.degraded_reason, '未调用云端')}</Badge>
+              ) : null}
+            </div>
             <button type="button" className="icon-del" aria-label="关闭救场卡" onClick={() => setCatchup(null)}>×</button>
           </div>
-          <p className="catchup-summary">{catchup.summary_zh}</p>
+          <MarkdownMath content={catchup.summary_zh} className="text-[13px] font-medium" />
           {catchup.key_points.length > 0 ? (
             <ul className="catchup-points">
-              {catchup.key_points.map((pt, i) => <li key={i}>{pt}</li>)}
+              {catchup.key_points.map((pt, i) => (
+                <li key={i}><MarkdownMath content={pt} className="inline" /></li>
+              ))}
             </ul>
           ) : null}
           {catchup.terms.length > 0 ? (
@@ -154,15 +182,15 @@ export function LiveIntelPanel({
         </article>
       ) : null}
 
-      <div className="two-col">
+      <div className={compact ? 'space-y-3' : 'two-col'}>
         <div className="intel-box" aria-label="5 分钟滚动大纲">
           <h3>5 分钟实时滚动大纲 {intel?.generated_with_ai ? '· ✨ AI 提炼' : '· 本地分段'}</h3>
           <ul className="item-list">
             {(intel?.outline ?? []).map((b, i) => (
               <li key={i} className="item outline-item">
                 <div className="bm-body">
-                  <span><code className="time-pill">{formatClock(b.start_ms)}-{formatClock(b.end_ms)}</code> <strong>{b.title_zh}</strong></span>
-                  <p className="bm-note">{b.summary_zh}</p>
+                  <span><code className="time-pill ll-mono">{formatClock(b.start_ms)}-{formatClock(b.end_ms)}</code> <strong>{b.title_zh}</strong></span>
+                  <MarkdownMath content={b.summary_zh} className="text-[12.5px] text-[var(--ll-text-secondary)]" />
                   {b.key_terms && b.key_terms.length > 0 ? (
                     <div className="glossary-pills">
                       {b.key_terms.map((k, j) => <span key={j} className="pill">{k}</span>)}
@@ -183,7 +211,7 @@ export function LiveIntelPanel({
               return (
                 <li key={i} className={r.urgency === 'high' ? 'item radar-high' : 'item'}>
                   <div className="bm-body">
-                    <span><strong>{meta.badge}</strong> · <code className="time-pill">{formatClock(r.timestamp_ms)}</code></span>
+                    <span><strong>{meta.badge}</strong> · <code className="time-pill ll-mono">{formatClock(r.timestamp_ms)}</code></span>
                     <p className="bm-note">{r.summary_zh}</p>
                     <small className="hint">“{r.quote_en}”</small>
                   </div>

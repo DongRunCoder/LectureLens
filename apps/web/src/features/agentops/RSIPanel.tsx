@@ -13,6 +13,7 @@ import {
 } from '../../shared/agentApi';
 import type { CoreEndpoint } from '../../shared/desktop';
 import { listCourses, type Course } from '../../shared/api';
+import { labelOf, RSI_STATUS_LABELS } from '../../shared/labels';
 
 export function RSIPanel({ endpoint, skills, onEvalSaved }: { endpoint: CoreEndpoint; skills: SkillProfile[]; onEvalSaved: () => void }) {
   const [signals, setSignals] = useState<RSISignal[]>([]);
@@ -120,7 +121,7 @@ export function RSIPanel({ endpoint, skills, onEvalSaved }: { endpoint: CoreEndp
       </div>
 
       {notice ? <p role="status" className="banner info">{notice}</p> : null}
-      {loadError ? <p role="alert" className="banner">{loadError} <button type="button" onClick={() => void loadAll()}>重试</button></p> : null}
+      {loadError ? <p role="alert" className="banner error">{loadError} <button type="button" className="btn secondary small ml-2" onClick={() => void loadAll()}>重试</button></p> : null}
 
       <div className="inline-form">
         <select
@@ -193,7 +194,7 @@ export function RSIPanel({ endpoint, skills, onEvalSaved }: { endpoint: CoreEndp
                 <div className="stack-sm">
                   <div>
                     <strong>{c.target_type}:{c.target_id}</strong>{' '}
-                    <span className="badge">{c.status}</span>{' '}
+                    <span className="badge">{labelOf(RSI_STATUS_LABELS, c.status)}</span>{' '}
                     {c.candidates.some(cand => cand.eval_run_id) ? (
                       <span className="hint">{c.baseline_score.toFixed(1)}% → {c.best_score.toFixed(1)}% · ${c.cost_usd.toFixed(4)}</span>
                     ) : null}

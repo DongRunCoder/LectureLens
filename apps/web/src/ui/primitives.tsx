@@ -41,14 +41,17 @@ export function Button({ variant = 'secondary', size = 'md', className, type = '
 export function Badge({
   tone = 'neutral',
   className,
+  title,
   children,
 }: {
   tone?: 'neutral' | 'accent' | 'success' | 'warn' | 'danger';
   className?: string;
+  title?: string;
   children: ReactNode;
 }) {
   return (
     <span
+      title={title}
       className={cn(
         'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11.5px] font-medium leading-4 whitespace-nowrap',
         tone === 'neutral' && 'bg-[var(--ll-surface-subtle)] text-[var(--ll-text-secondary)] border border-[var(--ll-border)]',

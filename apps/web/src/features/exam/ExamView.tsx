@@ -1,8 +1,10 @@
+import { Flame, Rocket, Sparkles } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Course } from '../../shared/api';
 import type { CoreEndpoint } from '../../shared/desktop';
 import {
   analyzeCourseExam,
+  extractDocumentExamItems,
   fetchExamDashboard,
   generateMockExam,
   patchTopicMastery,
@@ -10,10 +12,15 @@ import {
   type HeatmapReport,
   type PracticeAttempt,
 } from '../../shared/examApi';
+import { labelOf, PARSE_SOURCE_LABELS, REASON_LABELS } from '../../shared/labels';
 import { uploadCourseDocument } from '../../shared/reviewApi';
 import { useSyncedCourse } from '../../stores/useSyncedCourse';
+import { MarkdownMath } from '../../ui/MarkdownMath';
+import { Badge, Button, EmptyState } from '../../ui/primitives';
 import { ExamSprintPanel } from './ExamSprintPanel';
 import { MockPracticePane } from './MockPracticePane';
+
+type ExamSubTab = 'practice' | 'sprint';
 
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   weak: { label: '🔥 薄弱必练', cls: 'badge-weak' },
@@ -33,6 +40,7 @@ function CourseExamView({ endpoint, courses, courseId, setCourseId, courseError 
   setCourseId: (id: string) => void;
   courseError: string | null;
 }) {
+  const [subTab, setSubTab] = useState<ExamSubTab>('practice');
   const [dashboard, setDashboard] = useState<ExamDashboard | null>(null);
   const [selectedMockId, setSelectedMockId] = useState('');
   const dashboardRequest = useRef(0);
@@ -44,6 +52,7 @@ function CourseExamView({ endpoint, courses, courseId, setCourseId, courseError 
   const [questionCount, setQuestionCount] = useState(4);
 
   const [busy, setBusy] = useState(false);
+  const [extractingDocId, setExtractingDocId] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -83,7 +92,7 @@ function CourseExamView({ endpoint, courses, courseId, setCourseId, courseError 
       const res = await uploadCourseDocument(endpoint, courseId, file, { docType, yearTerm });
       if (res.document.course_id !== courseId) throw new Error('返回的备考资料与当前课程不匹配。');
       if (res.document.parse_status === 'pending' || res.document.parse_status === 'partial') {
-        setNotice('备考资料已保存。课件识别完成后会抽取考点，届时可刷新热力图。');
+        setNotice('备考资料已保存。课件识别完成后可点击「AI 抽取考点」或刷新热力图。');
       } else if (res.document.parse_status === 'failed') {
         setError('资料原件已保留，解析尚未成功。请检查文件后重新上传。');
       } else {
@@ -94,6 +103,26 @@ function CourseExamView({ endpoint, courses, courseId, setCourseId, courseError 
       setError(err instanceof Error ? err.message : '上传备考资料失败');
     } finally {
       setBusy(false);
+    }
+  }
+
+  // B6: Explicit opt-in cloud exam extraction per document
+  async function handleCloudExtractDoc(documentId: string) {
+    if (!courseId || extractingDocId) return;
+    setExtractingDocId(documentId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await extractDocumentExamItems(endpoint, courseId, documentId);
+      setNotice(
+        `已完成考点抽取（共 ${res.extracted_count} 题，来源：${labelOf(PARSE_SOURCE_LABELS, res.extraction_source, '本地')}）` +
+        (res.degraded ? ` · 降级原因：${labelOf(REASON_LABELS, res.degraded_reason)}` : '。'),
+      );
+      await loadDashboard();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'AI 抽取考题失败');
+    } finally {
+      setExtractingDocId('');
     }
   }
 
@@ -130,7 +159,7 @@ function CourseExamView({ endpoint, courses, courseId, setCourseId, courseError 
         `${generated}「${created.title}」（共 ${created.questions.length} 题）${skipped > 0 ? `，暂时跳过 ${skipped} 个未到期的已掌握考点` : ''}。`,
       );
       await loadDashboard();
-      setSelectedMockId(prev => prev && selectedMockId && prev !== selectedMockId ? prev : created.id);
+      setSelectedMockId(prev => (prev && selectedMockId && prev !== selectedMockId ? prev : created.id));
     } catch (err) {
       setError(err instanceof Error ? err.message : '生成模拟预测卷失败');
     } finally {
@@ -165,15 +194,25 @@ function CourseExamView({ endpoint, courses, courseId, setCourseId, courseError 
 
   return (
     <div className="workspace-stack">
-      <section className="card">
+      <section className="card space-y-2.5">
         <div className="section-row">
           <div>
             <h2>期中/期末考点预测与自进化刷题教练</h2>
-            <p className="hint">融合 4 维溯源权重（往年真题 40% + 作业 30% + 课堂口头考点 20% + 个人 ❓ 10%）与动态知识掌握度：做对自动升阶免重复，做错记录错因精准加练。</p>
+            <p className="hint">融合 4 维溯源权重（往年真题 40% + 作业 30% + 课堂口头考点 20% + 个人 ❓ 10%）与动态掌握度，精准靶向攻克薄弱项。</p>
           </div>
-          <button type="button" className="btn secondary" disabled={busy || !courseId} onClick={() => void handleAnalyzeProfile()}>
-            🧠 刷新教授出题画像
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="nav-tabs" role="tablist" aria-label="备考视图切换">
+              <button type="button" role="tab" aria-selected={subTab === 'practice'} onClick={() => setSubTab('practice')} className={`tab inline-flex items-center gap-1 ${subTab === 'practice' ? 'active' : ''}`}>
+                <Flame className="w-3.5 h-3.5" /> 考点热力图与刷题
+              </button>
+              <button type="button" role="tab" aria-selected={subTab === 'sprint'} onClick={() => setSubTab('sprint')} className={`tab inline-flex items-center gap-1 ${subTab === 'sprint' ? 'active' : ''}`}>
+                <Rocket className="w-3.5 h-3.5" /> 多 Agent 期末冲刺流
+              </button>
+            </div>
+            <button type="button" className="btn secondary small" disabled={busy || !courseId} onClick={() => void handleAnalyzeProfile()}>
+              🧠 刷新教授出题画像
+            </button>
+          </div>
         </div>
 
         <div className="review-toolbar">
@@ -204,143 +243,182 @@ function CourseExamView({ endpoint, courses, courseId, setCourseId, courseError 
       {notice ? <p role="status" className="banner info">{notice}</p> : null}
 
       {dashboard && hm ? (
-        <>
-          <section className="grid" aria-label="知识掌握度自进化概览">
-            <article className="card">
-              <h2>已解析考题样本</h2>
-              <p className="metric">{dashboard.exam_items.length} 道</p>
-              <p className="hint">来自 {dashboard.documents.length} 份作业/真题资料</p>
-            </article>
-            <article className="card">
-              <h2>🔥 薄弱必练考点</h2>
-              <p className="metric" style={{ color: '#dc2626' }}>{hm.weak_count} 个</p>
-              <p className="hint">下次刷题将优先靶向主攻</p>
-            </article>
-            <article className="card">
-              <h2>📘 巩固中考点</h2>
-              <p className="metric">{hm.learning_count} 个</p>
-              <p className="hint">连续做对 2 次将晋升为已掌握</p>
-            </article>
-            <article className="card">
-              <h2>✅ 已掌握考点</h2>
-              <p className="metric" style={{ color: '#16a34a' }}>{hm.mastered_count} 个</p>
-              <p className="hint">{hm.topics.filter(t => t.mastery_status === 'mastered' && t.due_for_review).length} 个已到复习时间</p>
-            </article>
-          </section>
-
-          <section className="card">
-            <h2>教授出题画像与备考建议</h2>
-            <p className="seg-en">{hm.professor_profile.style_summary_zh}</p>
-            <p className="seg-zh">{hm.professor_profile.advice_zh}</p>
-          </section>
-
-          <section className="card" aria-label="四维考点热力图与掌握度画像">
-            <div className="section-row">
-              <h2>四维溯源考点热力图 & 个人掌握度演进</h2>
-              <div className="live-controls">
-                <select aria-label="模拟卷出题模式" value={mode} onChange={e => setMode(e.target.value as typeof mode)}>
-                  <option value="weakness_sprint">🎯 薄弱与到期考点冲刺</option>
-                  <option value="full_mock">📝 全真模拟（未到期的已掌握考点 ≤10%）</option>
-                </select>
-                <select aria-label="模拟卷题型组合" value={mixedFinal ? 'mixed' : 'adaptive'} onChange={e => setMixedFinal(e.target.value === 'mixed')}>
-                  <option value="adaptive">默认题型（按历年分布）</option>
-                  <option value="mixed">🇬🇧 全英文期末组合（选择+判断+大题）</option>
-                </select>
-                <select aria-label="模拟卷题量" value={questionCount} onChange={e => setQuestionCount(Number(e.target.value))}>
-                  <option value={3}>3 题速刷</option>
-                  <option value={4}>4 题精练</option>
-                  <option value={6}>6 题标准</option>
-                  <option value={10}>10 题全真</option>
-                </select>
-                <button type="button" className="btn primary" disabled={busy || hm.topics.length === 0} onClick={() => void handleGenerateMock()}>
-                  {busy ? '生成中…' : '✨ 生成自进化预测卷'}
-                </button>
-              </div>
-            </div>
-
-            <div className="table-wrap" style={{ marginTop: 10 }}>
-              <table className="usage-table">
-                <thead>
-                  <tr>
-                    <th>考点主题</th>
-                    <th>4 维考试权重</th>
-                    <th>个人掌握度</th>
-                    <th>状态与历史错因</th>
-                    <th>溯源依据</th>
-                    <th>手动覆盖</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {hm.topics.map(t => {
-                    const badge = STATUS_BADGE[t.mastery_status] ?? STATUS_BADGE.learning;
-                    return (
-                      <tr key={t.topic}>
-                        <td>
-                          <strong>{t.topic}</strong>
-                          <div><small className="hint">自进化优先级 {t.adaptive_priority.toFixed(0)}</small></div>
-                        </td>
-                        <td>
-                          <strong>{t.exam_weight.toFixed(0)}%</strong>
-                          <div><small className="hint">真题 {t.past_exam_hits} · 作业 {t.homework_hits} · 口头 {t.lecture_cue_hits} · ❓{t.confused_hits}</small></div>
-                        </td>
-                        <td>
-                          <strong>{Math.round(t.mastery_score * 100)}%</strong>
-                          <div className="mastery-bar"><div className={`mastery-fill ${t.mastery_status}`} style={{ width: `${Math.round(t.mastery_score * 100)}%` }} /></div>
-                          <small className="hint">作答 {t.attempts} 次 · 连对 {t.consecutive_correct}</small>
-                        </td>
-                        <td>
-                          <span className={`status-pill ${badge.cls}`}>{t.mastery_status === 'mastered' && t.due_for_review ? '✅ 已掌握 · 到期复习' : badge.label}</span>
-                          {t.error_patterns.length > 0 ? (
-                            <div className="diff-chips">
-                              {t.error_patterns.map((ep, i) => <span key={i} className="diff-chip warn">错因：{ep}</span>)}
-                            </div>
-                          ) : null}
-                        </td>
-                        <td><small className="hint">{t.source_refs.slice(0, 3).join(' · ') || '-'}</small></td>
-                        <td>
-                          <div className="override-group">
-                            <button type="button" className="btn secondary small" onClick={() => void handleManualOverride(t.topic, 'force_mastered')}>标已掌握</button>
-                            <button type="button" className="btn secondary small" onClick={() => void handleManualOverride(t.topic, 'force_weak')}>标薄弱</button>
-                            <button type="button" className="btn secondary small" onClick={() => void handleManualOverride(t.topic, 'reset')}>重置</button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {hm.topics.length === 0 ? (
-                    <tr><td colSpan={6} className="hint">请先上传本课程的作业或往年真题 PDF，系统会自动抽取考点并建立可自进化的掌握度画像。</td></tr>
-                  ) : null}
-                </tbody>
-              </table>
-            </div>
-          </section>
-
+        subTab === 'sprint' ? (
           <ExamSprintPanel
             endpoint={endpoint}
             courseId={courseId}
             suggestedTopics={hm.topics.filter(t => t.mastery_status !== 'mastered' || t.due_for_review).map(t => t.topic)}
             onExamReady={examId => {
-              void loadDashboard().then(() => setSelectedMockId(examId));
+              void loadDashboard().then(() => {
+                setSelectedMockId(examId);
+                setSubTab('practice');
+              });
             }}
           />
+        ) : (
+          <>
+            <section className="grid" aria-label="知识掌握度自进化概览">
+              <article className="card">
+                <h2>已解析考题样本</h2>
+                <p className="metric">{dashboard.exam_items.length} 道</p>
+                <p className="hint">来自 {dashboard.documents.length} 份作业/真题资料</p>
+              </article>
+              <article className="card">
+                <h2>🔥 薄弱必练考点</h2>
+                <p className="metric" style={{ color: 'var(--ll-danger)' }}>{hm.weak_count} 个</p>
+                <p className="hint">下次刷题将优先靶向主攻</p>
+              </article>
+              <article className="card">
+                <h2>📘 巩固中考点</h2>
+                <p className="metric">{hm.learning_count} 个</p>
+                <p className="hint">连续做对 2 次将晋升为已掌握</p>
+              </article>
+              <article className="card">
+                <h2>✅ 已掌握考点</h2>
+                <p className="metric" style={{ color: 'var(--ll-success)' }}>{hm.mastered_count} 个</p>
+                <p className="hint">{hm.topics.filter(t => t.mastery_status === 'mastered' && t.due_for_review).length} 个已到复习时间</p>
+              </article>
+            </section>
 
-          {dashboard.mock_exams.length > 1 ? (
-            <div className="review-toolbar">
-              <span className="hint">历史模拟卷切换：</span>
-              <select aria-label="选择模拟卷" value={selectedMockId} onChange={e => setSelectedMockId(e.target.value)}>
-                {dashboard.mock_exams.map(m => (
-                  <option key={m.id} value={m.id}>{m.title}（{m.questions.length} 题 · {m.mode === 'weakness_sprint' ? '靶向冲刺' : '全真模拟'}）</option>
-                ))}
-              </select>
-            </div>
-          ) : null}
+            {/* Uploaded Exam Docs with explicit cloud extraction opt-in (B6) */}
+            {dashboard.documents.length > 0 ? (
+              <section className="card space-y-2" aria-label="已上传备考资料">
+                <h2 className="m-0 text-[14.5px]">已上传真题 / 作业资料（{dashboard.documents.length} 份）</h2>
+                <div className="flex flex-wrap gap-2">
+                  {dashboard.documents.map(doc => (
+                    <div key={doc.id} className="px-3 py-1.5 rounded-xl bg-[var(--ll-surface-subtle)] border border-[var(--ll-border)] flex flex-wrap items-center gap-2 text-[12px]">
+                      <strong>{doc.title}</strong>
+                      <span className="text-[var(--ll-muted)]">{doc.page_count} 页</span>
+                      {doc.extraction_source ? <Badge>{labelOf(PARSE_SOURCE_LABELS, doc.extraction_source)}</Badge> : null}
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        disabled={Boolean(extractingDocId) || doc.parse_status !== 'ready'}
+                        onClick={() => void handleCloudExtractDoc(doc.id)}
+                      >
+                        <Sparkles className="w-3 h-3" /> {extractingDocId === doc.id ? '抽题中…' : 'AI 精抽考点'}
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ) : null}
 
-          {activeMock ? (
-            <MockPracticePane endpoint={endpoint} exam={activeMock} onHeatmapEvolved={handleHeatmapEvolved} />
-          ) : null}
-        </>
+            <section className="card space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="m-0">教授出题画像与备考建议</h2>
+                {(hm.degraded || hm.professor_profile.degraded) ? (
+                  <Badge tone="warn">
+                    本地统计：{labelOf(REASON_LABELS, hm.professor_profile.degraded_reason || hm.degraded_reason, '未调用云端模型')}
+                  </Badge>
+                ) : null}
+              </div>
+              <MarkdownMath content={hm.professor_profile.style_summary_zh} />
+              <MarkdownMath content={hm.professor_profile.advice_zh} className="text-[var(--ll-accent)]" />
+            </section>
+
+            <section className="card" aria-label="四维考点热力图与掌握度画像">
+              <div className="section-row">
+                <h2>四维溯源考点热力图 & 个人掌握度演进</h2>
+                <div className="live-controls">
+                  <select aria-label="模拟卷出题模式" value={mode} onChange={e => setMode(e.target.value as typeof mode)}>
+                    <option value="weakness_sprint">🎯 薄弱与到期考点冲刺</option>
+                    <option value="full_mock">📝 全真模拟（未到期的已掌握考点 ≤10%）</option>
+                  </select>
+                  <select aria-label="模拟卷题型组合" value={mixedFinal ? 'mixed' : 'adaptive'} onChange={e => setMixedFinal(e.target.value === 'mixed')}>
+                    <option value="adaptive">默认题型（按历年分布）</option>
+                    <option value="mixed">🇬🇧 全英文期末组合（选择+判断+大题）</option>
+                  </select>
+                  <select aria-label="模拟卷题量" value={questionCount} onChange={e => setQuestionCount(Number(e.target.value))}>
+                    <option value={3}>3 题速刷</option>
+                    <option value={4}>4 题精练</option>
+                    <option value={6}>6 题标准</option>
+                    <option value={10}>10 题全真</option>
+                  </select>
+                  <button type="button" className="btn primary" disabled={busy || hm.topics.length === 0} onClick={() => void handleGenerateMock()}>
+                    {busy ? '生成中…' : '✨ 生成自进化预测卷'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="table-wrap" style={{ marginTop: 10 }}>
+                <table className="usage-table">
+                  <thead>
+                    <tr>
+                      <th>考点主题</th>
+                      <th>4 维考试权重</th>
+                      <th>个人掌握度</th>
+                      <th>状态与历史错因</th>
+                      <th>溯源依据</th>
+                      <th>手动覆盖</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {hm.topics.map(t => {
+                      const badge = STATUS_BADGE[t.mastery_status] ?? STATUS_BADGE.learning;
+                      return (
+                        <tr key={t.topic}>
+                          <td>
+                            <strong>{t.topic}</strong>
+                            <div><small className="hint">自进化优先级 {t.adaptive_priority.toFixed(0)}</small></div>
+                          </td>
+                          <td>
+                            <strong>{t.exam_weight.toFixed(0)}%</strong>
+                            <div><small className="hint">真题 {t.past_exam_hits} · 作业 {t.homework_hits} · 口头 {t.lecture_cue_hits} · ❓{t.confused_hits}</small></div>
+                          </td>
+                          <td>
+                            <strong>{Math.round(t.mastery_score * 100)}%</strong>
+                            <div className="mastery-bar"><div className={`mastery-fill ${t.mastery_status}`} style={{ width: `${Math.round(t.mastery_score * 100)}%` }} /></div>
+                            <small className="hint">作答 {t.attempts} 次 · 连对 {t.consecutive_correct}</small>
+                          </td>
+                          <td>
+                            <span className={`status-pill ${badge.cls}`}>{t.mastery_status === 'mastered' && t.due_for_review ? '✅ 已掌握 · 到期复习' : badge.label}</span>
+                            {t.error_patterns.length > 0 ? (
+                              <div className="diff-chips">
+                                {t.error_patterns.map((ep, i) => <span key={i} className="diff-chip warn">错因：{ep}</span>)}
+                              </div>
+                            ) : null}
+                          </td>
+                          <td><small className="hint">{t.source_refs.slice(0, 3).join(' · ') || '-'}</small></td>
+                          <td>
+                            <div className="override-group">
+                              <button type="button" className="btn secondary small" onClick={() => void handleManualOverride(t.topic, 'force_mastered')}>标已掌握</button>
+                              <button type="button" className="btn secondary small" onClick={() => void handleManualOverride(t.topic, 'force_weak')}>标薄弱</button>
+                              <button type="button" className="btn secondary small" onClick={() => void handleManualOverride(t.topic, 'reset')}>重置</button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {hm.topics.length === 0 ? (
+                      <tr><td colSpan={6} className="hint">请先上传本课程的作业或往年真题 PDF，系统会自动抽取考点并建立可自进化的掌握度画像。</td></tr>
+                    ) : null}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            {dashboard.mock_exams.length > 1 ? (
+              <div className="review-toolbar">
+                <span className="hint">历史模拟卷切换：</span>
+                <select aria-label="选择模拟卷" value={selectedMockId} onChange={e => setSelectedMockId(e.target.value)}>
+                  {dashboard.mock_exams.map(m => (
+                    <option key={m.id} value={m.id}>{m.title}（{m.questions.length} 题 · {m.mode === 'weakness_sprint' ? '靶向冲刺' : '全真模拟'}）</option>
+                  ))}
+                </select>
+              </div>
+            ) : null}
+
+            {activeMock ? (
+              <MockPracticePane endpoint={endpoint} exam={activeMock} onHeatmapEvolved={handleHeatmapEvolved} />
+            ) : null}
+          </>
+        )
       ) : (
-        <section className="card"><p className="hint">请先在「课程工作区」新建一门课程，再上传作业/往年真题开启自进化考点预测。</p></section>
+        <EmptyState
+          title="尚未选择课程"
+          description="请先在「课程工作区」新建一门课程，再上传作业/往年真题开启自进化考点预测。"
+        />
       )}
     </div>
   );

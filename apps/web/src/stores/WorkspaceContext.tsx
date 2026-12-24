@@ -3,14 +3,16 @@ import { listCourses, listLectures, type Course, type Lecture } from '../shared/
 import type { CoreEndpoint } from '../shared/desktop';
 
 export interface CitationTarget {
-  kind: 'slide' | 'transcript';
+  kind: 'slide' | 'transcript' | 'snapshot';
   citation: string;
   title?: string;
   snippet?: string;
   documentId?: string;
   pageNo?: number;
+  maxPageNo?: number;
   lectureId?: string;
   chunkId?: string;
+  snapshotId?: string;
   timestampMs?: number;
 }
 
@@ -30,6 +32,7 @@ interface WorkspaceContextValue {
   closeCitationPreview: () => void;
   recordingActive: boolean;
   hasProvider: boolean;
+  loadError?: string | null;
 }
 
 const DEFAULT_VALUE: WorkspaceContextValue = {
@@ -69,6 +72,8 @@ export function WorkspaceProvider({
   const [activeLectureId, setActiveLectureIdState] = useState('');
   const [citationPreview, setCitationPreview] = useState<CitationTarget | null>(null);
 
+  const [courseError, setCourseError] = useState<string | null>(null);
+  const [lectureError, setLectureError] = useState<string | null>(null);
   const courseReq = useRef(0);
   const lectureReq = useRef(0);
   const activeCourseRef = useRef(activeCourseId);
@@ -85,19 +90,23 @@ export function WorkspaceProvider({
     try {
       const list = await listCourses(endpoint);
       if (reqId !== courseReq.current) return list;
+      setCourseError(null);
       setCourses(list);
       setActiveCourseIdState(prev =>
         recordingRef.current || (prev && list.some(c => c.id === prev)) ? prev : (list[0]?.id ?? ''),
       );
       return list;
-    } catch {
+    } catch (err) {
+      if (reqId === courseReq.current) setCourseError(err instanceof Error ? err.message : '加载课程失败');
       return [];
     }
   }, [endpoint]);
 
   const refreshLectures = useCallback(async (explicitCourseId?: string) => {
     const targetCourse = explicitCourseId ?? activeCourseRef.current;
+    if (targetCourse !== activeCourseRef.current) return [];
     if (!endpoint || !targetCourse) {
+      setLectureError(null);
       setLectures([]);
       if (!recordingRef.current) setActiveLectureIdState('');
       return [];
@@ -106,12 +115,16 @@ export function WorkspaceProvider({
     try {
       const list = await listLectures(endpoint, targetCourse);
       if (reqId !== lectureReq.current || targetCourse !== activeCourseRef.current) return list;
+      setLectureError(null);
       setLectures(list);
       setActiveLectureIdState(prev =>
         recordingRef.current || (prev && list.some(l => l.id === prev)) ? prev : (list[0]?.id ?? ''),
       );
       return list;
-    } catch {
+    } catch (err) {
+      if (reqId === lectureReq.current && targetCourse === activeCourseRef.current) {
+        setLectureError(err instanceof Error ? err.message : '加载课时失败');
+      }
       return [];
     }
   }, [endpoint]);
@@ -143,7 +156,7 @@ export function WorkspaceProvider({
   }, []);
 
   const activeCourse = courses.find(c => c.id === activeCourseId) ?? null;
-  const activeLecture = lectures.find(l => l.id === activeLectureId) ?? null;
+  const activeLecture = lectures.find(l => l.id === activeLectureId && l.course_id === activeCourseId) ?? null;
 
   return (
     <WorkspaceContext.Provider
@@ -151,7 +164,8 @@ export function WorkspaceProvider({
         courses,
         lectures,
         activeCourseId,
-        activeLectureId,
+        activeLectureId: activeLecture?.id ?? '',
+        loadError: courseError ?? lectureError,
         activeCourse,
         activeLecture,
         setActiveCourseId,

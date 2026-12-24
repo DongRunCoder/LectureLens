@@ -67,25 +67,27 @@ type RouteTarget struct {
 }
 
 type Status struct {
-	CustomLLM               bool     `json:"custom_llm"`
-	BailianASRReusingVision bool     `json:"bailian_asr_reusing_vision"`
-	DeepSeek                bool     `json:"deepseek"`
-	SiliconFlow             bool     `json:"siliconflow"`
-	Vision                  bool     `json:"vision"`
-	CloudASR                bool     `json:"cloud_asr"`
-	BailianASRConfigured    bool     `json:"bailian_asr_configured"`
-	BailianASRWorkspace     string   `json:"bailian_asr_workspace"`
-	BailianASRRegion        string   `json:"bailian_asr_region"`
-	Embedding               bool     `json:"embedding"`
-	EmbeddingViaQwen        bool     `json:"embedding_via_qwen"`
-	EmbeddingViaSiliconFlow bool     `json:"embedding_via_siliconflow"`
-	CanvasToken             bool     `json:"canvas_token"`
-	EmbeddingBaseURL        string   `json:"embedding_base_url"`
-	EmbeddingModel          string   `json:"embedding_model"`
-	CanvasBaseURL           string   `json:"canvas_base_url"`
-	ChatChain               []string `json:"chat_chain"`
-	OCRChain                []string `json:"ocr_chain"`
-	EmbeddingChain          []string `json:"embedding_chain"`
+	CustomLLM                bool     `json:"custom_llm"`
+	SiliconFlowReuseDisabled bool     `json:"siliconflow_reuse_disabled"`
+	BailianASRReuseDisabled  bool     `json:"bailian_asr_reuse_disabled"`
+	BailianASRReusingVision  bool     `json:"bailian_asr_reusing_vision"`
+	DeepSeek                 bool     `json:"deepseek"`
+	SiliconFlow              bool     `json:"siliconflow"`
+	Vision                   bool     `json:"vision"`
+	CloudASR                 bool     `json:"cloud_asr"`
+	BailianASRConfigured     bool     `json:"bailian_asr_configured"`
+	BailianASRWorkspace      string   `json:"bailian_asr_workspace"`
+	BailianASRRegion         string   `json:"bailian_asr_region"`
+	Embedding                bool     `json:"embedding"`
+	EmbeddingViaQwen         bool     `json:"embedding_via_qwen"`
+	EmbeddingViaSiliconFlow  bool     `json:"embedding_via_siliconflow"`
+	CanvasToken              bool     `json:"canvas_token"`
+	EmbeddingBaseURL         string   `json:"embedding_base_url"`
+	EmbeddingModel           string   `json:"embedding_model"`
+	CanvasBaseURL            string   `json:"canvas_base_url"`
+	ChatChain                []string `json:"chat_chain"`
+	OCRChain                 []string `json:"ocr_chain"`
+	EmbeddingChain           []string `json:"embedding_chain"`
 }
 
 // Vault keeps API keys strictly in memory for the current Go Core session.
@@ -773,25 +775,27 @@ func (v *Vault) statusLocked() Status {
 
 	bailian := v.bailianASRCredentialsLocked()
 	return Status{
-		CustomLLM:               v.keys[ProviderCustom] != "",
-		BailianASRReusingVision: bailian.ReusingVision,
-		DeepSeek:                hasDS,
-		SiliconFlow:             hasSF,
-		Vision:                  hasQwen,
-		CloudASR:                hasASR,
-		BailianASRConfigured:    bailian.Configured(),
-		BailianASRWorkspace:     bailian.Workspace,
-		BailianASRRegion:        v.bailianASRRegion,
-		Embedding:               len(embTargets) > 0,
-		EmbeddingViaQwen:        viaQwen,
-		EmbeddingViaSiliconFlow: viaSF,
-		CanvasToken:             hasCanvas,
-		EmbeddingBaseURL:        baseURL,
-		EmbeddingModel:          model,
-		CanvasBaseURL:           canvasURL,
-		ChatChain:               chatChain,
-		OCRChain:                ocrChain,
-		EmbeddingChain:          embChain,
+		CustomLLM:                v.keys[ProviderCustom] != "",
+		BailianASRReusingVision:  bailian.ReusingVision,
+		SiliconFlowReuseDisabled: v.sfReuseDisabled,
+		BailianASRReuseDisabled:  v.bailianReuseDisabled,
+		DeepSeek:                 hasDS,
+		SiliconFlow:              hasSF,
+		Vision:                   hasQwen,
+		CloudASR:                 hasASR,
+		BailianASRConfigured:     bailian.Configured(),
+		BailianASRWorkspace:      bailian.Workspace,
+		BailianASRRegion:         v.bailianASRRegion,
+		Embedding:                len(embTargets) > 0,
+		EmbeddingViaQwen:         viaQwen,
+		EmbeddingViaSiliconFlow:  viaSF,
+		CanvasToken:              hasCanvas,
+		EmbeddingBaseURL:         baseURL,
+		EmbeddingModel:           model,
+		CanvasBaseURL:            canvasURL,
+		ChatChain:                chatChain,
+		OCRChain:                 ocrChain,
+		EmbeddingChain:           embChain,
 	}
 }
 

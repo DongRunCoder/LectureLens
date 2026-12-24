@@ -1,4 +1,5 @@
-import { BookmarkPlus, Download } from 'lucide-react';
+import { useWorkspace } from '../../stores/WorkspaceContext';
+import { BookmarkPlus, Check, Copy, Download } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   createGoldenCase,
@@ -19,10 +20,53 @@ import {
   type SkillProfile,
 } from '../../shared/agentApi';
 import type { CoreEndpoint } from '../../shared/desktop';
+import { AGENT_TYPE_LABELS, labelOf, USAGE_STATUS_LABELS } from '../../shared/labels';
 import { Badge, Button } from '../../ui/primitives';
 import { AccentEvolutionPanel } from './AccentEvolutionPanel';
 import { GoldenEvalPanel } from './GoldenEvalPanel';
 import { RSIPanel } from './RSIPanel';
+
+type OpsFocus = 'all' | 'eval' | 'rsi' | 'traces';
+
+function prettyJson(raw?: string): string {
+  if (!raw) return '{}';
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+function JsonPreviewBlock({ label, raw }: { label: string; raw?: string }) {
+  const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const formatted = prettyJson(raw);
+  return (
+    <div className="mt-1.5">
+      <div className="flex items-center justify-between text-[11px] text-[var(--ll-muted)] mb-0.5">
+        <span>{label}</span>
+        <button
+          type="button"
+          onClick={async () => {
+            setCopyFailed(false);
+            try {
+              await navigator.clipboard.writeText(formatted);
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1500);
+            } catch {
+              setCopyFailed(true);
+            }
+          }}
+          className="inline-flex items-center gap-1 bg-transparent border-0 text-[var(--ll-muted)] hover:text-[var(--ll-text)] cursor-pointer text-[11px]"
+        >
+          {copied ? <Check className="w-3 h-3 text-[var(--ll-success)]" /> : <Copy className="w-3 h-3" />}
+          {copyFailed ? '复制失败，请手动选择' : copied ? '已复制' : '复制 JSON'}
+        </button>
+      </div>
+      <pre className="code-box m-0">{formatted}</pre>
+    </div>
+  );
+}
 
 function evalScore(run: EvalRun) {
   return run.overall_score == null
@@ -31,6 +75,7 @@ function evalScore(run: EvalRun) {
 }
 
 export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
+  const [focus, setFocus] = useState<OpsFocus>('all');
   const [traces, setTraces] = useState<AgentRunV3[]>([]);
   const [agentFilter, setAgentFilter] = useState('');
   const [selectedRun, setSelectedRun] = useState<AgentRunV3 | null>(null);
@@ -40,7 +85,11 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
   const [evalRuns, setEvalRuns] = useState<EvalRun[]>([]);
   const [skills, setSkills] = useState<SkillProfile[]>([]);
   const [evalLabel, setEvalLabel] = useState('v2-stem-check');
+  const { activeCourse } = useWorkspace();
   const [evalSkill, setEvalSkill] = useState('cs-algorithms-systems');
+  useEffect(() => {
+    if (activeCourse) setEvalSkill(activeCourse.skill_id || 'general-academic');
+  }, [activeCourse?.id, activeCourse?.skill_id]);
   const [activeEval, setActiveEval] = useState<EvalRun | null>(null);
   const [compareA, setCompareA] = useState('');
   const [compareB, setCompareB] = useState('');
@@ -166,9 +215,29 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
 
   return (
     <div className="workspace-stack">
-      {notice ? <p role="status" className="banner info">{notice}</p> : null}
-      {loadError ? <p role="alert" className="banner">{loadError} <button type="button" onClick={() => void loadAll()}>重试</button></p> : null}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="m-0 text-[18px] font-semibold">AgentOps 评测、自进化与轨迹追踪台</h2>
+          <p className="mt-0.5 mb-0 text-[12.5px] text-[var(--ll-muted)]">自动化评测门禁、黄金集回归、教授口音与 RSI 进化、以及完整 Span 调用树。</p>
+        </div>
+        <div className="nav-tabs" role="tablist" aria-label="AgentOps 模块筛选">
+          {[
+            { id: 'all' as const, label: '全部模块' },
+            { id: 'eval' as const, label: '评测与黄金集' },
+            { id: 'rsi' as const, label: 'RSI 与口音进化' },
+            { id: 'traces' as const, label: '轨迹追踪' },
+          ].map(t => (
+            <button key={t.id} type="button" role="tab" aria-selected={focus === t.id} onClick={() => setFocus(t.id)} className={`tab ${focus === t.id ? 'active' : ''}`}>
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
 
+      {notice ? <p role="status" className="banner info">{notice}</p> : null}
+      {loadError ? <p role="alert" className="banner error">{loadError} <button type="button" className="btn secondary small ml-2" onClick={() => void loadAll()}>重试</button></p> : null}
+
+      {focus === 'all' || focus === 'eval' ? (
       <section className="card" aria-label="自动化评测台">
         <div className="section-head">
           <h2>自动化评测（Eval Harness）</h2>
@@ -245,6 +314,7 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
               </button>
             </div>
             {comparison ? (
+              <div className="table-wrap">
               <table className="data-table">
                 <thead>
                   <tr>
@@ -283,38 +353,48 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
                   ))}
                 </tbody>
               </table>
+              </div>
             ) : null}
           </div>
         ) : null}
       </section>
+      ) : null}
 
-      <GoldenEvalPanel endpoint={endpoint} skillId={evalSkill} onEvalCompleted={() => void loadAll()} />
+      {focus === 'all' || focus === 'eval' ? (
+        <GoldenEvalPanel endpoint={endpoint} skillId={evalSkill} onEvalCompleted={() => void loadAll()} />
+      ) : null}
 
-      <AccentEvolutionPanel endpoint={endpoint} />
+      {focus === 'all' || focus === 'rsi' ? (
+        <>
+          <AccentEvolutionPanel endpoint={endpoint} />
+          <RSIPanel endpoint={endpoint} skills={skills} onEvalSaved={() => void loadAll()} />
+        </>
+      ) : null}
 
-      <RSIPanel endpoint={endpoint} skills={skills} onEvalSaved={() => void loadAll()} />
-
+      {focus === 'all' || focus === 'traces' ? (
       <section className="split-two" aria-label="Agent 轨迹追踪器">
         <article className="card">
           <div className="section-head">
             <h2>Agent 运行轨迹列表（Trace Inspector）</h2>
             <select value={agentFilter} onChange={e => setAgentFilter(e.target.value)} aria-label="筛选 Agent 类型">
               <option value="">全部 Agent</option>
-              <option value="agentic_rag">agentic_rag</option>
-              <option value="socratic_tutor">socratic_tutor</option>
-              <option value="codeact_verifier">codeact_verifier</option>
-              <option value="repair_critic">repair_critic</option>
-              <option value="mcp_server">mcp_server (Codex)</option>
-              <option value="canvas_sync">canvas_sync</option>
-              <option value="eval_judge">eval_judge</option>
-              <option value="rsi_evolve">rsi_evolve</option>
+              <option value="agentic_rag">跨语言 RAG</option>
+              <option value="socratic_tutor">苏格拉底导师</option>
+              <option value="codeact_verifier">CodeAct 验算</option>
+              <option value="repair_critic">字幕精修校验</option>
+              <option value="mcp_server">Codex MCP 服务</option>
+              <option value="canvas_sync">Canvas 同步</option>
+              <option value="eval_judge">评测裁判</option>
+              <option value="rsi_evolve">RSI 自进化</option>
             </select>
           </div>
           <ul className="item-list">
             {traces.map(run => (
               <li key={run.id} className={selectedRun?.id === run.id ? 'list-item active' : 'list-item'}>
                 <button type="button" className="link-btn" onClick={() => void handleSelectTrace(run.id)}>
-                  <strong>{run.agent_type}</strong> · {run.status} · {run.total_steps} 步 · {run.latency_ms}ms
+                  <span>
+                    <strong>{labelOf(AGENT_TYPE_LABELS, run.agent_type)}</strong> · {labelOf(USAGE_STATUS_LABELS, run.status)} · {run.total_steps} 步 · {run.latency_ms}ms
+                  </span>
                   <span className="hint">{run.input_summary}</span>
                 </button>
               </li>
@@ -325,7 +405,7 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
 
         <article className="card">
           <h2>Span 瀑布流调用树</h2>
-          {traceError ? <p role="alert" className="banner">{traceError}</p> : null}
+          {traceError ? <p role="alert" className="banner error">{traceError}</p> : null}
           {selectedRun ? (
             <div className="stack-sm">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -394,9 +474,9 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
                       <span className="hint">{sp.status} · {sp.latency_ms}ms · {sp.tokens} tok</span>
                     </div>
                     <details>
-                      <summary className="hint">展开 Input / Output JSON</summary>
-                      <pre className="code-box">{sp.input_json}</pre>
-                      <pre className="code-box">{sp.output_json}</pre>
+                      <summary className="hint cursor-pointer">展开 Input / Output JSON</summary>
+                      <JsonPreviewBlock label="Input JSON" raw={sp.input_json} />
+                      <JsonPreviewBlock label="Output JSON" raw={sp.output_json} />
                     </details>
                   </li>
                 ))}
@@ -407,6 +487,7 @@ export function AgentOpsView({ endpoint }: { endpoint: CoreEndpoint }) {
           )}
         </article>
       </section>
+      ) : null}
     </div>
   );
 }

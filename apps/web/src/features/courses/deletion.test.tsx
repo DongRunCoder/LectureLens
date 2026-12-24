@@ -7,7 +7,7 @@ vi.mock('../live/LiveClassroomPanel', () => ({ LiveClassroomPanel: () => null })
 
 afterEach(() => vi.restoreAllMocks());
 
-it('sends deletion only after confirmation and keeps the confirmed target across course switches', async () => {
+it('sends deletion only after confirmation in modal and preserves the confirmed target', async () => {
   const courses = ['A', 'B'].map(code => ({ id: code, code, title: `Course ${code}`, lecture_count: 1 }));
   const lectures = ['A', 'B'].map(code => ({ id: `lesson-${code}`, course_id: code, title: `Lesson ${code}` }));
   const deleted: string[] = [];
@@ -35,8 +35,6 @@ it('sends deletion only after confirmation and keeps the confirmed target across
   expect(deleted).toEqual([]);
 
   await user.click(await screen.findByRole('button', { name: '删除课时 Lesson A' }));
-  await user.click(screen.getByRole('button', { name: /Course B/ }));
-  expect(await screen.findByRole('button', { name: '删除课时 Lesson B' })).toBeInTheDocument();
   confirmation = within(screen.getByRole('region', { name: '确认删除' }));
   expect(confirmation.getByRole('heading')).toHaveTextContent('Lesson A');
   expect(deleted).toEqual([]);

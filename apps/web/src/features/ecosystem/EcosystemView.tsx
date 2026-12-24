@@ -234,7 +234,7 @@ export function EcosystemView({ endpoint, onCanvasSync }: { endpoint: CoreEndpoi
           {displayedCanvasReport ? (
             <div className="stack-sm">
               <p className="hint">
-                上次同步：{canvasStatus?.last_sync_at || '刚刚'} · 模式：<code>{displayedCanvasReport.mode}</code>
+                上次同步：{canvasStatus?.last_sync_at || '刚刚'} · 模式：<code>{displayedCanvasReport.mode === 'demo' ? '演示沙盒' : '真实高校 Canvas'}</code>
               </p>
               <p>
                 课程 {displayedCanvasReport.courses_synced} 门 · 讲义页{' '}
@@ -290,7 +290,7 @@ export function EcosystemView({ endpoint, onCanvasSync }: { endpoint: CoreEndpoi
               <input type="checkbox" checked={newSkillVerify} onChange={e => setNewSkillVerify(e.target.checked)} />
               允许调用 CodeAct Python 验算沙盒
             </label>
-            <button type="submit" className="btn primary small" disabled={busy}>保存为 SKILL.md</button>
+            <button type="submit" className="btn primary small" disabled={busy || !newSkillId.trim() || !newSkillName.trim() || !newSkillInstr.trim()}>保存为 SKILL.md</button>
           </form>
         </div>
       </section>

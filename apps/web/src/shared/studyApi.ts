@@ -33,6 +33,7 @@ export interface KnowledgeHit {
   kind: 'slide' | 'transcript' | 'snapshot';
   source_id?: string;
   document_id?: string;
+  chunk_id?: string;
   doc_type?: string;
   citation: string;
   title: string;

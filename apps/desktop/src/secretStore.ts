@@ -297,9 +297,11 @@ export class SecretStore {
       ['siliconflow', 'embedding', canReuseSF, 'siliconflow_reuse_disabled'],
       ['bailian_asr', 'vision', merged.vision, 'bailian_asr_reuse_disabled'],
     ] as const) {
-      if (!allowed || merged[key] || merged[source] !== current[source]) delete merged[disabled];
+      // Explicit opt-outs can precede the first source key. A revocation tied to
+      // an existing source still expires when that source is replaced.
+      if (current[source] && merged[source] !== current[source]) delete merged[disabled];
       if (allowed && patch[key]?.trim() === '' && patch[source] === undefined) merged[disabled] = true;
-      if (allowed && typeof patch[disabled] === 'boolean') merged[disabled] = patch[disabled];
+      if (typeof patch[disabled] === 'boolean') merged[disabled] = patch[disabled];
     }
     return merged;
   }

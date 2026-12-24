@@ -47,16 +47,21 @@ describe('LectureLens Phase 1a Workbench & Usage Monitor', () => {
     });
     const user = userEvent.setup();
     render(<App bridge={makeBridge()} />);
-    expect(await screen.findByRole('button', { name: /Existing course/ })).toBeInTheDocument();
+    const courseSelect = await screen.findByLabelText('选择课程');
+    await waitFor(() => expect(courseSelect).toHaveValue('existing'));
+
     await user.click(screen.getByRole('button', { name: 'MCP 与生态' }));
     await user.click(screen.getByLabelText('真实高校 Canvas PAT 直连'));
     await waitFor(() => expect(screen.getByLabelText('Canvas 域名')).toHaveValue('https://school.example'));
     await user.click(screen.getByRole('button', { name: '只读同步学校 Canvas' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Canvas 部分同步完成');
     expect(screen.getByText(/课程 B 同步失败/)).toBeInTheDocument();
+
     await user.click(screen.getByRole('button', { name: '课程工作区' }));
-    expect(await screen.findByRole('button', { name: /Canvas applied course/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Existing course/ }).closest('li')).toHaveClass('active');
+    await waitFor(() => {
+      expect(screen.getAllByRole('option', { name: /Canvas applied course/ }).length).toBeGreaterThan(0);
+    });
+    expect(screen.getByLabelText('选择课程')).toHaveValue('existing');
   });
 
   it('passes explicit clearing values only after confirming key revocation', async () => {
@@ -95,6 +100,7 @@ describe('LectureLens Phase 1a Workbench & Usage Monitor', () => {
     const user = userEvent.setup();
     render(<App bridge={bridge} />);
     await user.click(screen.getByRole('button', { name: '设置与系统自检' }));
+    await user.click(await screen.findByRole('tab', { name: /语音与转写 ASR/ }));
     const key = await screen.findByLabelText('百炼实时 ASR（Fun-ASR-Realtime）API Key');
     await user.type(key, 'sk-bailian-fixture-only');
     await user.click(screen.getByRole('button', { name: '加密保存并同步' }));
@@ -109,8 +115,7 @@ describe('LectureLens Phase 1a Workbench & Usage Monitor', () => {
     });
     await waitFor(() => expect(key).toHaveValue(''));
 
-    await user.selectOptions(screen.getByLabelText('撤销本机密钥'), 'bailian_asr');
-    await user.click(screen.getByRole('button', { name: '撤销密钥' }));
+    await user.click(screen.getByRole('button', { name: '撤销百炼 ASR 配置' }));
     await user.click(screen.getByRole('button', { name: '确认撤销' }));
     expect(bridge.saveSecrets).toHaveBeenLastCalledWith({ bailian_asr: '', bailian_asr_workspace: '', bailian_asr_region: '' });
     expect(await screen.findByText('已撤销 百炼实时 ASR 的本机密钥，Go Core 已同步。')).toBeInTheDocument();
@@ -129,8 +134,8 @@ describe('LectureLens Phase 1a Workbench & Usage Monitor', () => {
 
       if (url.endsWith('/api/v1/system/status')) {
         return ok({
-          version: '0.1.0',
-          db: { ok: true, journal_mode: 'wal', fts5_enabled: true, schema_version: 1 },
+          version: '0.2.4',
+          db: { ok: true, journal_mode: 'wal', fts5_enabled: true, schema_version: 30 },
           worker: { state: 'ready', capabilities: { pptx: true, pdf: true } },
           providers: { deepseek: true, vision: true, cloud_asr: false },
           checked_at: '2026-12-18T00:00:00Z',
@@ -219,14 +224,18 @@ describe('LectureLens Phase 1a Workbench & Usage Monitor', () => {
     const bridge = makeBridge();
     render(<App bridge={bridge} />);
 
+    // Open Create Course Modal (D4)
+    await userEvent.click(await screen.findByRole('button', { name: '打开新建课程弹窗' }));
     await userEvent.type(await screen.findByLabelText('课程号'), 'CS 229');
     await userEvent.type(screen.getByLabelText('课程名'), 'Machine Learning');
     await userEvent.click(screen.getByRole('button', { name: '新建课程' }));
-    expect(await screen.findByText('CS 229')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText('选择课程')).toHaveValue('c1'));
 
-    await userEvent.type(screen.getByLabelText('课时标题'), 'Week 1 Linear Regression');
+    // Open Create Lecture Modal (D4)
+    await userEvent.click(screen.getByRole('button', { name: '打开新建课时弹窗' }));
+    await userEvent.type(await screen.findByLabelText('课时标题'), 'Week 1 Linear Regression');
     await userEvent.click(screen.getByRole('button', { name: '新建课时' }));
-    expect(await screen.findByText('Week 1 Linear Regression')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText('选择课时')).toHaveValue('l1'));
 
     await userEvent.type(screen.getByLabelText('打点备注'), 'Hessian matrix');
     await userEvent.click(screen.getByRole('button', { name: /❓ 没听懂/ }));

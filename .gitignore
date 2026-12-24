@@ -24,3 +24,6 @@ __pycache__/
 !evidence/*.log
 /.agent_design.md
 /.agent_progress.md
+
+# Internal engineering working notes
+docs/internal/

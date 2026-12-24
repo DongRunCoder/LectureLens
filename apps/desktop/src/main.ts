@@ -36,14 +36,22 @@ const windowAccessors = {
   overlayWindow: () => overlayWindow,
 };
 
+function notifyOverlayVisibility(): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('overlay:visibility', Boolean(overlayWindow?.isVisible()));
+  }
+}
+
 function toggleOverlay(): { visible: boolean } {
   if (!overlayWindow || overlayWindow.isDestroyed()) {
     overlayWindow = createOverlayWindow({
       preloadPath: resolvePreloadPath(__dirname),
       devServerUrl,
       webPagePath: resolveWebPage('overlay.html'),
-      onClosed: () => { overlayWindow = null; },
+      onClosed: () => { overlayWindow = null; notifyOverlayVisibility(); },
     });
+    overlayWindow.on('show', notifyOverlayVisibility);
+    overlayWindow.on('hide', notifyOverlayVisibility);
   }
   if (overlayWindow.isVisible()) {
     overlayWindow.hide();
@@ -173,6 +181,7 @@ if (!app.requestSingleInstanceLock()) {
         if (overlayWindow && !overlayWindow.isDestroyed()) overlayWindow.close();
       },
     });
+    mainWindow.webContents.on('did-finish-load', notifyOverlayVisibility);
     ipcMain.handle('shortcut:status', () => shortcuts.status());
   }).catch(err => {
     console.error('LectureLens desktop boot failed:', err);

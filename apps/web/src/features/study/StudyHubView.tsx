@@ -1,8 +1,10 @@
-import { Eye, Square } from 'lucide-react';
+import { citationTarget } from '../../shared/citation';
+import { Check, Copy, Eye, Printer, Square } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { streamGroundedQA } from '../../services/streamingApi';
 import type { Course } from '../../shared/api';
 import type { CoreEndpoint } from '../../shared/desktop';
+import { labelOf, REASON_LABELS } from '../../shared/labels';
 import type { DocumentItem } from '../../shared/reviewApi';
 import {
   askGroundedQuestion,
@@ -18,7 +20,7 @@ import {
 import { useSyncedCourse } from '../../stores/useSyncedCourse';
 import { useWorkspace } from '../../stores/WorkspaceContext';
 import { MarkdownMath } from '../../ui/MarkdownMath';
-import { Button } from '../../ui/primitives';
+import { Badge, Button } from '../../ui/primitives';
 
 export function StudyHubView({ endpoint }: { endpoint: CoreEndpoint }) {
   const { courses, courseId, setCourseId, courseError } = useSyncedCourse(endpoint);
@@ -46,7 +48,10 @@ function CourseStudyTools({ endpoint, courses, courseId, setCourseId, courseErro
   const [emailMode, setEmailMode] = useState<'email' | 'office_hour'>('email');
   const [studentName, setStudentName] = useState('');
   const [emailDraft, setEmailDraft] = useState<EmailDraftResult | null>(null);
+  const [copiedEmail, setCopiedEmail] = useState(false);
   const [cheatSheet, setCheatSheet] = useState('');
+  const [copiedCheat, setCopiedCheat] = useState(false);
+  const [ankiMathJax, setAnkiMathJax] = useState(false);
 
   const [busy, setBusy] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
@@ -140,6 +145,28 @@ function CourseStudyTools({ endpoint, courses, courseId, setCourseId, courseErro
     }
   }
 
+  async function handleCopyEmail() {
+    if (!emailDraft) return;
+    try {
+      await navigator.clipboard.writeText(`Subject: ${emailDraft.subject}\n\n${emailDraft.body_en}`);
+      setCopiedEmail(true);
+      setTimeout(() => setCopiedEmail(false), 1800);
+    } catch {
+      setNotice('请手动复制上方邮件内容。');
+    }
+  }
+
+  async function handleCopyCheatSheet() {
+    if (!cheatSheet) return;
+    try {
+      await navigator.clipboard.writeText(cheatSheet);
+      setCopiedCheat(true);
+      setTimeout(() => setCopiedCheat(false), 1800);
+    } catch {
+      setNotice('请手动复制上方 Cheat Sheet 内容。');
+    }
+  }
+
   async function handleLoadCheatSheet() {
     if (!courseId) return;
     setBusy('export');
@@ -159,7 +186,8 @@ function CourseStudyTools({ endpoint, courses, courseId, setCourseId, courseErro
     setBusy('anki');
     setError(null);
     try {
-      const csv = await fetchAnkiCsvText(endpoint, courseId);
+      // G10: fetchAnkiCsvText strips raw BOM; browser Blob adds single UTF-8 BOM once
+      const csv = await fetchAnkiCsvText(endpoint, courseId, { format: ankiMathJax ? 'mathjax' : 'plain' });
       if (!mounted.current) return;
       const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
       const url = URL.createObjectURL(blob);
@@ -168,7 +196,7 @@ function CourseStudyTools({ endpoint, courses, courseId, setCourseId, courseErro
       a.download = `lecturelens-${courseId.slice(0, 8)}-anki.csv`;
       a.click();
       URL.revokeObjectURL(url);
-      setNotice('已导出 Anki 闪卡 CSV（UTF-8 带 BOM，可直接导入 Anki）。');
+      setNotice(`已导出 Anki 闪卡 CSV（UTF-8 带 BOM${ankiMathJax ? ' · MathJax 公式格式' : ''}，可直接导入 Anki）。`);
     } catch (err) {
       setError(err instanceof Error ? err.message : '导出 Anki CSV 失败');
     } finally {
@@ -178,11 +206,11 @@ function CourseStudyTools({ endpoint, courses, courseId, setCourseId, courseErro
 
   return (
     <div className="workspace-stack">
-      <section className="card">
+      <section className="card ll-no-print">
         <div className="section-row">
           <div>
-            <h2>留学生学习工具箱 · 课前预习 · FTS5 溯源问答 · 教授邮件 · 考前导出</h2>
-            <p className="hint">打通课前→课中→课后→考前全流程：提前注入术语热词、有据可查的全课检索、礼貌英文学术沟通与一页纸 Cheat Sheet / Anki 导出。</p>
+            <h2>留学生学习工具箱 · 课前预习 · 全课溯源问答 · 教授邮件 · 考前导出</h2>
+            <p className="hint">打通课前→课中→课后→考前全流程：提前注入术语热词、课件+转写+板书全源检索、礼貌英文学术沟通与可打印 Cheat Sheet / Anki 导出。</p>
           </div>
           <select aria-label="选择工具箱课程" value={courseId} onChange={e => setCourseId(e.target.value)} className="term-input">
             {courses.map(c => <option key={c.id} value={c.id}>{c.code} · {c.title}</option>)}
@@ -191,11 +219,11 @@ function CourseStudyTools({ endpoint, courses, courseId, setCourseId, courseErro
         </div>
       </section>
 
-      {error || courseError ? <p role="alert" className="banner error">{error ?? courseError}</p> : null}
-      {notice ? <p role="status" className="banner info">{notice}</p> : null}
+      {error || courseError ? <p role="alert" className="banner error ll-no-print">{error ?? courseError}</p> : null}
+      {notice ? <p role="status" className="banner info ll-no-print">{notice}</p> : null}
 
-      <div className="two-col">
-        <section className="card pane" aria-label="课前 3 分钟预习与热词注入">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5 items-start">
+        <section className="card pane ll-no-print" aria-label="课前 3 分钟预习与热词注入">
           <h2>1. 课前 3 分钟预习 & ASR 热词注入</h2>
           <p className="hint">选择已上传的课件 PPT/PDF，自动生成中文导读并将专业术语写入课程热词表，提升上课识别与翻译准确率。</p>
           <div className="live-controls">
@@ -208,13 +236,21 @@ function CourseStudyTools({ endpoint, courses, courseId, setCourseId, courseErro
             </button>
           </div>
           {prep ? (
-            <div className="rubric-box">
-              <p><strong>核心导读：</strong>{prep.overview_zh}</p>
-              {prep.core_concepts.length > 0 ? <ul>{prep.core_concepts.map((c, i) => <li key={i}>{c}</li>)}</ul> : null}
+            <div className="rubric-box space-y-2">
+              {prep.degraded ? (
+                <Badge tone="warn">本地降级：{labelOf(REASON_LABELS, prep.degraded_reason, '未调用云端模型')}</Badge>
+              ) : null}
+              <div>
+                <strong>核心导读：</strong>
+                <MarkdownMath content={prep.overview_zh} className="mt-1" />
+              </div>
+              {prep.core_concepts.length > 0 ? (
+                <ul>{prep.core_concepts.map((c, i) => <li key={i}><MarkdownMath content={c} /></li>)}</ul>
+              ) : null}
               {prep.watch_questions.length > 0 ? (
                 <>
                   <p><strong>预习问题</strong></p>
-                  <ul>{prep.watch_questions.map((q, i) => <li key={i}>{q}</li>)}</ul>
+                  <ul>{prep.watch_questions.map((q, i) => <li key={i}><MarkdownMath content={q} /></li>)}</ul>
                 </>
               ) : null}
               <div className="glossary-pills">
@@ -224,14 +260,14 @@ function CourseStudyTools({ endpoint, courses, courseId, setCourseId, courseErro
           ) : null}
         </section>
 
-        <section className="card pane" aria-label="FTS5 全课溯源问答">
-          <h2>2. 全课溯源问答</h2>
-          <p className="hint">在本课程的课件和录音转写中检索，结果附对应的页码或录音时间。</p>
+        <section className="card pane ll-no-print" aria-label="FTS5 全课溯源问答">
+          <h2>2. 全课溯源问答（课件 + 录音 + 板书）</h2>
+          <p className="hint">支持中文短词与英文专业词检索，自动关联课件原页、课堂原声与黑板快照原图。</p>
           <form className="live-controls" onSubmit={e => void handleAskQA(e)}>
             <input
               className="note-input"
               aria-label="输入课程检索问题"
-              placeholder="输入英文术语或中文问题（如 Hessian matrix / Eigenvalue）"
+              placeholder="输入英文术语或中文问题（如 Hessian matrix / 特征值）"
               value={question}
               onChange={e => setQuestion(e.target.value)}
             />
@@ -251,33 +287,31 @@ function CourseStudyTools({ endpoint, courses, courseId, setCourseId, courseErro
             </div>
           ) : null}
           {qa ? (
-            <div className="rubric-box">
-              <p className="hint">资料摘录来自本地课程检索。</p>
+            <div className="rubric-box space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="hint">资料摘录来自本地课程检索。</span>
+                {qa.degraded ? (
+                  <Badge tone="warn">本地降级：{labelOf(REASON_LABELS, qa.degraded_reason, '未调用云端模型')}</Badge>
+                ) : null}
+              </div>
               <MarkdownMath content={qa.answer_zh} />
               {qa.citations.length > 0 ? (
-                <div className="diff-chips" style={{ marginTop: 8 }}>
-                  {qa.citations.map(c => (
-                    <details key={c.source_id ?? c.citation}>
-                      <summary className="diff-chip">{c.citation}</summary>
-                      <pre className="slide-pre">{c.snippet}</pre>
-                      {ws.hasProvider ? (
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          onClick={() => ws.openCitationPreview({
-                            kind: c.kind === 'transcript' ? 'transcript' : 'slide',
-                            citation: c.citation,
-                            title: c.title,
-                            snippet: c.snippet,
-                            documentId: c.document_id ?? c.source_id,
-                            pageNo: c.page_no,
-                            lectureId: c.lecture_id,
-                            timestampMs: c.timestamp_ms,
-                          })}
-                        >
-                          <Eye className="w-3 h-3" /> 打开原页/原声预览
-                        </Button>
-                      ) : null}
+                <div className="space-y-1.5 pt-1">
+                  {qa.citations.map((c, idx) => (
+                    <details key={c.source_id ?? `${c.citation}-${idx}`} className="rounded-lg border border-[var(--ll-border)] bg-[var(--ll-surface)] p-2">
+                      <summary className="cursor-pointer text-[12px] font-medium text-[var(--ll-accent)]">{c.citation}</summary>
+                      <div className="mt-2 space-y-2">
+                        <MarkdownMath content={c.snippet} className="text-[12.5px]" />
+                        {ws.hasProvider ? (
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            onClick={() => ws.openCitationPreview(citationTarget(c))}
+                          >
+                            <Eye className="w-3 h-3" /> {c.kind === 'snapshot' ? '查看板书原图' : '打开原页/原声预览'}
+                          </Button>
+                        ) : null}
+                      </div>
                     </details>
                   ))}
                 </div>
@@ -286,7 +320,7 @@ function CourseStudyTools({ endpoint, courses, courseId, setCourseId, courseErro
           ) : null}
         </section>
 
-        <section className="card pane" aria-label="教授英文邮件与 Office Hour 起草">
+        <section className="card pane ll-no-print" aria-label="教授英文邮件与 Office Hour 起草">
           <h2>3. ❓ 一键起草英文教授邮件 / Office Hour 提纲</h2>
           <p className="hint">自动汇总本课程尚未解决的 `❓ 没听懂` 打点，生成地道礼貌的学术英文邮件或 3 分钟口语提问提纲。</p>
           <div className="live-controls">
@@ -300,31 +334,58 @@ function CourseStudyTools({ endpoint, courses, courseId, setCourseId, courseErro
             </button>
           </div>
           {emailDraft ? (
-            <div className="rubric-box">
-              <p><strong>Subject：</strong><code>{emailDraft.subject}</code></p>
-              <pre className="slide-pre">{emailDraft.body_en}</pre>
-              <p className="hint" style={{ marginTop: 6 }}>{emailDraft.notes_zh}</p>
+            <div className="rubric-box space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="m-0"><strong>Subject：</strong><code>{emailDraft.subject}</code></p>
+                <Button size="xs" variant="secondary" onClick={() => void handleCopyEmail()}>
+                  {copiedEmail ? <Check className="w-3 h-3 text-[var(--ll-success)]" /> : <Copy className="w-3 h-3" />}
+                  {copiedEmail ? '已复制全文' : '一键复制邮件'}
+                </Button>
+              </div>
+              {emailDraft.degraded ? (
+                <Badge tone="warn">本地模板：{labelOf(REASON_LABELS, emailDraft.degraded_reason, '未调用云端模型')}</Badge>
+              ) : null}
+              <div className="p-3 rounded-lg bg-[var(--ll-surface)] border border-[var(--ll-border)]">
+                <MarkdownMath content={emailDraft.body_en} />
+              </div>
+              <p className="hint">{emailDraft.notes_zh}</p>
             </div>
           ) : null}
         </section>
 
         <section className="card pane" aria-label="考前一页纸与 Anki 导出">
-          <h2>4. 考前一页纸 Cheat Sheet & Anki 闪卡导出</h2>
-          <p className="hint">汇总薄弱考点、到期考点、历史错因与专业术语，支持打印或导入 Anki 复习。</p>
-          <div className="live-controls">
-            <button type="button" className="btn primary small" disabled={!courseId || busy === 'export'} onClick={() => void handleLoadCheatSheet()}>
-              📄 生成一页纸 Cheat Sheet
-            </button>
-            {cheatSheet ? (
-              <button type="button" className="btn secondary small" onClick={() => window.print()}>
-                🖨️ 打印 / 存为 PDF
+          <div className="ll-no-print space-y-2">
+            <h2>4. 考前一页纸 Cheat Sheet & Anki 闪卡导出</h2>
+            <p className="hint">汇总薄弱考点、到期考点、历史错因与专业术语，支持纯净 A4 打印或导入 Anki 复习。</p>
+            <div className="live-controls">
+              <button type="button" className="btn primary small" disabled={!courseId || busy === 'export'} onClick={() => void handleLoadCheatSheet()}>
+                📄 生成一页纸 Cheat Sheet
               </button>
-            ) : null}
-            <button type="button" className="btn secondary small" disabled={!courseId || busy === 'anki'} onClick={() => void handleDownloadAnki()}>
-              🗂️ 导出 Anki 闪卡 (.csv)
-            </button>
+              {cheatSheet ? (
+                <>
+                  <Button size="xs" variant="secondary" onClick={() => window.print()}>
+                    <Printer className="w-3.5 h-3.5" /> 打印 / 存为 PDF
+                  </Button>
+                  <Button size="xs" variant="secondary" onClick={() => void handleCopyCheatSheet()}>
+                    {copiedCheat ? <Check className="w-3 h-3 text-[var(--ll-success)]" /> : <Copy className="w-3 h-3" />}
+                    {copiedCheat ? '已复制' : '复制 Markdown'}
+                  </Button>
+                </>
+              ) : null}
+              <button type="button" className="btn secondary small" disabled={!courseId || busy === 'anki'} onClick={() => void handleDownloadAnki()}>
+                🗂️ 导出 Anki 闪卡 (.csv)
+              </button>
+            </div>
+            <label className="inline-check text-[12px]">
+              <input type="checkbox" checked={ankiMathJax} onChange={e => setAnkiMathJax(e.target.checked)} />
+              Anki 公式转为 MathJax 语法（`\( ... \)`，兼容 Anki 桌面与手机端）
+            </label>
           </div>
-          {cheatSheet ? <pre className="slide-pre">{cheatSheet}</pre> : null}
+          {cheatSheet ? (
+            <div className="ll-printable-sheet p-4 rounded-xl bg-[var(--ll-surface-subtle)] border border-[var(--ll-border)]">
+              <MarkdownMath content={cheatSheet} />
+            </div>
+          ) : null}
         </section>
       </div>
     </div>

@@ -30,8 +30,23 @@ export function OnboardingWizard({
   const [models, setModels] = useState<LocalModelProgress[]>([]);
 
   useEffect(() => {
-    if (!open || step !== 3 || !endpoint || !status?.features?.model_manager) return;
-    void fetchModelCatalog(endpoint).then(res => setModels(res.models ?? [])).catch(() => undefined);
+    if (!open) {
+      setStep(1);
+      setProviderChoice('deepseek');
+      setApiKey('');
+      setNotice(null);
+      setMicStatus('idle');
+      setAudioSourceCount(null);
+      return;
+    }
+    if (step !== 3 || !endpoint || !status?.features?.model_manager) return;
+    let current = true;
+    void fetchModelCatalog(endpoint).then(res => {
+      if (current) setModels(res.models ?? []);
+    }).catch(err => {
+      if (current) setNotice(err instanceof Error ? err.message : '本地模型列表加载失败');
+    });
+    return () => { current = false; };
   }, [open, step, endpoint, status?.features?.model_manager]);
 
   async function testAudioDevices() {
@@ -42,7 +57,8 @@ export function OnboardingWizard({
         for (const t of stream.getTracks()) t.stop();
         setMicStatus('ok');
       } else {
-        setMicStatus('ok');
+        setMicStatus('denied');
+        setNotice('当前环境无法检测麦克风。');
       }
       const sources = await bridge?.listAudioSources?.();
       if (sources) setAudioSourceCount(sources.length);
@@ -50,6 +66,13 @@ export function OnboardingWizard({
       setMicStatus('denied');
       setNotice('麦克风权限未授予，仍可使用系统内录或课后导入录音文件。');
     }
+  }
+
+  function selectProvider(next: typeof providerChoice) {
+    if (next === providerChoice) return;
+    setApiKey('');
+    setNotice(null);
+    setProviderChoice(next);
   }
 
   async function handleSaveStep2() {
@@ -151,13 +174,13 @@ export function OnboardingWizard({
               <span>选择推理服务（OS 钥匙串加密保存）</span>
             </div>
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant={providerChoice === 'deepseek' ? 'primary' : 'secondary'} onClick={() => setProviderChoice('deepseek')}>
+              <Button size="sm" variant={providerChoice === 'deepseek' ? 'primary' : 'secondary'} disabled={busy} onClick={() => selectProvider('deepseek')}>
                 DeepSeek 官方（推荐）
               </Button>
-              <Button size="sm" variant={providerChoice === 'siliconflow' ? 'primary' : 'secondary'} onClick={() => setProviderChoice('siliconflow')}>
+              <Button size="sm" variant={providerChoice === 'siliconflow' ? 'primary' : 'secondary'} disabled={busy} onClick={() => selectProvider('siliconflow')}>
                 硅基流动（含 OCR/向量）
               </Button>
-              <Button size="sm" variant={providerChoice === 'offline' ? 'primary' : 'secondary'} onClick={() => setProviderChoice('offline')}>
+              <Button size="sm" variant={providerChoice === 'offline' ? 'primary' : 'secondary'} disabled={busy} onClick={() => selectProvider('offline')}>
                 暂不填 Key（纯离线 / Ollama）
               </Button>
             </div>

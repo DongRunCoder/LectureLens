@@ -27,3 +27,13 @@ test('PAC refresh discards stale work and sends only changed proxy settings', as
   for (let i = 0; i < 2; i++) await refresh.run(async () => ({ a: 'http://127.0.0.1:8111' }), async value => sent.push(value));
   assert.deepEqual(sent, [{ system_proxies: { a: 'http://127.0.0.1:8111', b: '' } }]);
 });
+
+test('desktop accepts every Core billing site including Deepgram and refuses unknown origins', async () => {
+  const { isBillingLink } = await import('../dist/ipc/billing.js');
+  for (const site of ['bailian.console.aliyun.com', 'platform.deepseek.com', 'cloud.siliconflow.cn', 'console.deepgram.com']) {
+    assert.equal(isBillingLink('https://' + site + '/'), true);
+  }
+  for (const url of [null, 'https://qa.invalid/', 'http://console.deepgram.com/']) {
+    assert.equal(isBillingLink(url), false);
+  }
+});

@@ -133,17 +133,22 @@ export interface PDFPagePreview {
   render_kind: 'pdf_image';
   page_no: number;
   image_url: string;
+  thumbnail_url?: string;
 }
 
 export interface PPTXPagePreview {
   render_kind: 'pptx_structured';
   page_no: number;
   title: string;
-  bullets: Array<{ level: number; text: string }>;
+  bullets: Array<{ level: number; text: string }> | null;
   notes: string;
-  tables: string[][][];
+  tables: string[][][] | null;
   images: string[];
   image_urls: string[];
+  formulas?: string[] | null;
+  charts?: string[] | null;
+  smart_art?: string[] | null;
+  missing_reasons?: string[] | null;
 }
 
 export type DocumentPagePreview = PDFPagePreview | PPTXPagePreview;

@@ -169,3 +169,43 @@ describe('Tutor course and session ownership', () => {
     expect(writes).toBe(scenario === 'local completion' ? 2 : 1);
   });
 });
+
+it('submits hint and reveal actions after the previous turn cleared the composer', async () => {
+  const session = { id: 's', course_id: 'c', topic: 'Vectors', mode: 'socratic', hint_level: 0, status: 'active' };
+  const writes: Array<{ message: string; request_hint?: boolean; request_reveal?: boolean }> = [];
+  const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/courses')) return Response.json({ courses: [{ id: 'c', code: 'QA', title: 'Vectors' }] });
+    if (path.endsWith('/tutor/sessions')) return Response.json({ sessions: [session] });
+    if (path.endsWith('/tutor/sessions/s')) return Response.json({ session, messages: [] });
+    if (path.endsWith('/messages')) {
+      const turn = JSON.parse(String(init?.body));
+      writes.push(turn);
+      return Response.json({
+        session,
+        user_message: { id: 'u' + writes.length, session_id: 's', role: 'user', content: turn.message },
+        reply_message: { id: 'r' + writes.length, session_id: 's', role: 'assistant', content: 'Reply ' + writes.length },
+      });
+    }
+    return Response.json({ skills: [], nodes: [], edges: [], memories: [], mastery: [], due_count: 0 });
+  });
+  try {
+    const user = userEvent.setup();
+    render(<TutorGraphView endpoint={{ baseUrl: 'http://127.0.0.1:41234', token: 'tok' }} />);
+    const composer = await screen.findByLabelText('辅导回复输入');
+    await user.type(composer, 'My first idea');
+    await user.click(screen.getByRole('button', { name: '提交思路' }));
+    await screen.findByText('Reply 1');
+    expect(composer).toHaveValue('');
+    await user.click(screen.getByRole('button', { name: /再给一层提示/ }));
+    await screen.findByText('Reply 2');
+    await user.click(screen.getByRole('button', { name: /直接揭晓/ }));
+    await screen.findByText('Reply 3');
+    expect(writes.map(turn => turn.message.trim().length > 0)).toEqual([true, true, true]);
+    expect(writes[1].request_hint).toBe(true);
+    expect(writes[2].request_reveal).toBe(true);
+    for (const name of ['开启引导', '提交思路']) expect(screen.getByRole('button', { name })).toBeDisabled();
+  } finally {
+    spy.mockRestore();
+  }
+});

@@ -210,8 +210,8 @@ export function ExamSprintPanel({
         </Button>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-6 gap-2.5 text-[12.5px] mb-3">
-        <label className="md:col-span-2 flex flex-col gap-1">
+      <div className="ll-sprint-grid text-[12.5px] mb-3">
+        <label className="ll-sprint-topics flex flex-col gap-1">
           <span>聚焦考点（逗号分隔，留空自动从热力图选取）</span>
           <input value={topicsInput} onChange={e => setTopicsInput(e.target.value)} placeholder={suggestedTopics.slice(0, 3).join(', ') || 'Bayes theorem, Markov chain'} className="px-2.5 py-1.5 rounded-lg border" />
         </label>
@@ -224,29 +224,28 @@ export function ExamSprintPanel({
           <input type="number" min={1} max={30} value={days} onChange={e => setDays(Number(e.target.value) || 5)} className="px-2.5 py-1.5 rounded-lg border ll-mono" />
         </label>
         <label className="flex flex-col gap-1">
-          <span>难度 / 硬预算($)</span>
-          <div className="grid grid-cols-2 gap-1.5">
-            <select value={difficulty} onChange={e => setDifficulty(e.target.value)} className="px-2 py-1.5 rounded-lg border">
-              <option value="easy">基础</option>
-              <option value="medium">标准</option>
-              <option value="hard">冲刺</option>
-            </select>
-            <input value={maxCost} onChange={e => setMaxCost(e.target.value)} title="最大美元预算上限" className="px-2 py-1.5 rounded-lg border ll-mono" />
-          </div>
+          <span>难度</span>
+          <select value={difficulty} onChange={e => setDifficulty(e.target.value)} className="px-2 py-1.5 rounded-lg border">
+            <option value="easy">基础</option>
+            <option value="medium">标准</option>
+            <option value="hard">冲刺</option>
+          </select>
         </label>
-        <div className="flex items-end">
-          <Button variant="primary" size="sm" className="w-full" disabled={busy || !courseId} onClick={() => void handleStartSprint()}>
-            <Sparkles className="w-3.5 h-3.5" /> 启动冲刺包
-          </Button>
-        </div>
+        <label className="flex flex-col gap-1">
+          <span>硬预算 ($)</span>
+          <input value={maxCost} onChange={e => setMaxCost(e.target.value)} title="最大美元预算上限" className="px-2 py-1.5 rounded-lg border ll-mono" />
+        </label>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[12px] mb-3">
-        <input value={notes} onChange={e => setNotes(e.target.value)} placeholder="补充偏好（例如：重点排查易错符号和边界条件）" className="md:col-span-2 px-2.5 py-1.5 rounded-lg border" />
-        <label className="flex items-center gap-2">
-          <span className="text-[var(--ll-muted)] shrink-0">调用上限:</span>
-          <input type="number" min={5} max={80} value={maxCalls} onChange={e => setMaxCalls(Number(e.target.value) || 25)} className="w-full px-2 py-1 rounded-lg border ll-mono" />
+      <div className="flex flex-wrap items-center gap-2 text-[12px] mb-3">
+        <input value={notes} onChange={e => setNotes(e.target.value)} placeholder="补充偏好（例如：重点排查易错符号和边界条件）" className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg border" />
+        <label className="flex items-center gap-2 shrink-0">
+          <span className="text-[var(--ll-muted)]">调用上限:</span>
+          <input type="number" min={5} max={80} value={maxCalls} onChange={e => setMaxCalls(Number(e.target.value) || 25)} className="w-20 px-2 py-1 rounded-lg border ll-mono" />
         </label>
+        <Button variant="primary" size="sm" disabled={busy || !courseId} onClick={() => void handleStartSprint()}>
+          <Sparkles className="w-3.5 h-3.5" /> 启动冲刺包
+        </Button>
       </div>
 
       {error ? <p role="alert" className="banner error mb-2">{error}</p> : null}

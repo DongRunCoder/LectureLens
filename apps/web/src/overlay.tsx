@@ -1,16 +1,18 @@
-import { Lock, LockOpen, Sparkles, X } from 'lucide-react';
+import { Lock, LockOpen, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { streamLectureCatchup } from './services/streamingApi';
 import { createBookmark, type Bookmark, type BookmarkTag } from './shared/api';
 import { getDesktopBridge, type CoreEndpoint, type DesktopBridge, type OverlayPreferences } from './shared/desktop';
 import { requestActiveLiveCatchup, requestLectureCatchup, type CatchupResult } from './shared/intelApi';
+import { BOOKMARK_TAG_LABELS, labelOf, REASON_LABELS } from './shared/labels';
 import { durableASRDraft, type LiveASRDraft, type LiveSessionState, type TranscriptSegment } from './shared/liveApi';
 import { subscribeLiveEvents } from './shared/sse';
 import './styles.css';
 
 interface TranslationState {
   sentenceId: string;
+  startMs: number;
   zh: string;
   latencyMs?: number;
 }
@@ -31,8 +33,10 @@ export function FloatingOverlay({ bridge = getDesktopBridge() }: { bridge?: Desk
   const [catchupStreamText, setCatchupStreamText] = useState('');
   const [loadingCatchup, setLoadingCatchup] = useState(false);
   const [toast, setToast] = useState('');
+  const [prefsOpen, setPrefsOpen] = useState(false);
   const [prefs, setPrefs] = useState<OverlayPreferences>({ opacity: 0.92, fontSize: 'md', clickThrough: false });
 
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const lectureIdRef = useRef('');
   const catchupRequest = useRef(0);
 
@@ -49,6 +53,21 @@ export function FloatingOverlay({ bridge = getDesktopBridge() }: { bridge?: Desk
       unsub?.();
     };
   }, [bridge]);
+
+  // AUD-23 & F7: Report desired content height so main process expands overlay upward cleanly
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !bridge?.setOverlayContentHeight) return;
+    const report = () => {
+      const measured = Math.ceil(el.scrollHeight);
+      if (measured > 0) void bridge.setOverlayContentHeight?.(measured).catch(() => undefined);
+    };
+    report();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(report);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [bridge, catchup, catchupStreamText, prefs.fontSize, prefsOpen, prevSeg, latestSeg, latestDraft]);
 
   const updatePrefs = useCallback((patch: Partial<OverlayPreferences>) => {
     setPrefs(prev => ({ ...prev, ...patch }));
@@ -136,6 +155,7 @@ export function FloatingOverlay({ bridge = getDesktopBridge() }: { bridge?: Desk
           const segment = ev.data as TranscriptSegment;
           if (lectureIdRef.current && segment.lecture_id === lectureIdRef.current) {
             setLatestDraft(previous => (previous && durableASRDraft(previous, segment) ? null : previous));
+            setLiveTrans(previous => (previous && previous.sentenceId === segment.id ? null : previous));
             setLatestSeg(previous => {
               if (previous && (previous.start_ms > segment.start_ms ||
                 (previous.start_ms === segment.start_ms && previous.seq_index > segment.seq_index))) {
@@ -157,21 +177,36 @@ export function FloatingOverlay({ bridge = getDesktopBridge() }: { bridge?: Desk
             });
           }
         } else if (ev.type === 'asr_translation_delta') {
-          const d = ev.data as { lecture_id: string; sentence_id: string; delta?: string; text?: string; latency_ms?: number };
+          const d = ev.data as { lecture_id: string; sentence_id: string; start_ms?: number; delta?: string; text?: string; latency_ms?: number };
           if (lectureIdRef.current && d.lecture_id === lectureIdRef.current) {
-            setLiveTrans(prev => ({
-              sentenceId: d.sentence_id,
-              zh: prev && prev.sentenceId === d.sentence_id ? prev.zh + (d.delta ?? '') : (d.text ?? d.delta ?? ''),
-              latencyMs: d.latency_ms,
-            }));
+            const incomingStart = d.start_ms ?? 0;
+            setLiveTrans(prev => {
+              // AUD-54: Ignore late translation chunks from an older sentence
+              if (prev && prev.sentenceId !== d.sentence_id && incomingStart > 0 && prev.startMs > incomingStart) {
+                return prev;
+              }
+              return {
+                sentenceId: d.sentence_id,
+                startMs: incomingStart || (prev?.sentenceId === d.sentence_id ? prev.startMs : 0),
+                zh: prev && prev.sentenceId === d.sentence_id ? prev.zh + (d.delta ?? '') : (d.text ?? d.delta ?? ''),
+                latencyMs: d.latency_ms ?? (prev?.sentenceId === d.sentence_id ? prev.latencyMs : undefined),
+              };
+            });
           }
         } else if (ev.type === 'asr_translation_final') {
-          const d = ev.data as { lecture_id: string; sentence_id: string; zh_translation?: string; text?: string; latency_ms?: number };
+          const d = ev.data as { lecture_id: string; sentence_id: string; start_ms?: number; zh_translation?: string; text?: string; latency_ms?: number };
           if (lectureIdRef.current && d.lecture_id === lectureIdRef.current) {
-            setLiveTrans({
-              sentenceId: d.sentence_id,
-              zh: d.zh_translation ?? d.text ?? '',
-              latencyMs: d.latency_ms,
+            const incomingStart = d.start_ms ?? 0;
+            setLiveTrans(prev => {
+              if (prev && prev.sentenceId !== d.sentence_id && incomingStart > 0 && prev.startMs > incomingStart) {
+                return prev;
+              }
+              return {
+                sentenceId: d.sentence_id,
+                startMs: incomingStart || (prev?.sentenceId === d.sentence_id ? prev.startMs : 0),
+                zh: d.zh_translation ?? d.text ?? '',
+                latencyMs: d.latency_ms,
+              };
             });
           }
         } else if (ev.type === 'catchup') {
@@ -180,7 +215,8 @@ export function FloatingOverlay({ bridge = getDesktopBridge() }: { bridge?: Desk
         } else if (ev.type === 'bookmark') {
           const bookmark = ev.data as Bookmark;
           if (lectureIdRef.current && bookmark.lecture_id === lectureIdRef.current) {
-            setToast(`已打点 ${bookmark.tag} @ ${formatClock(bookmark.timestamp_ms)}`);
+            const meta = BOOKMARK_TAG_LABELS[bookmark.tag];
+            setToast(`已打点 ${meta ? meta.label : bookmark.tag} @ ${formatClock(bookmark.timestamp_ms)}`);
           }
         }
       });
@@ -189,10 +225,8 @@ export function FloatingOverlay({ bridge = getDesktopBridge() }: { bridge?: Desk
     const unsubCore = bridge.onCoreConnection?.(ep => { signaled = true; connect(ep); });
     void bridge.getCoreEndpoint().then(ep => { if (!signaled) connect(ep); }).catch(() => undefined);
     const unsubShortcut = bridge.onShortcutAction(action => {
-      if (action === 'live:catchup' && currentEp) {
-        void loadCatchup(currentEp);
-        return;
-      }
+      // The main window owns Alt+M. Its result arrives via the catchup SSE event.
+      if (action === 'live:catchup') return;
       setToast(`快捷指令：${action}`);
     });
     return () => {
@@ -211,13 +245,17 @@ export function FloatingOverlay({ bridge = getDesktopBridge() }: { bridge?: Desk
     }
     try {
       await createBookmark(endpoint, session.lecture_id, { tag, timestamp_ms: session.elapsed_ms, note: '悬浮条一键打点' });
-      if (session.lecture_id === lectureIdRef.current) setToast(`已标记 ${tag} @ ${formatClock(session.elapsed_ms)}`);
+      const meta = BOOKMARK_TAG_LABELS[tag];
+      if (session.lecture_id === lectureIdRef.current) {
+        setToast(`已标记 ${meta.label} @ ${formatClock(session.elapsed_ms)}`);
+      }
     } catch {
       if (session.lecture_id === lectureIdRef.current) setToast('打点失败');
     }
   }
 
   const dotClass =
+    session?.paused ? 'bg-amber-400' :
     session?.asr_mode === 'offline_queued' ? 'bg-amber-400' :
     session?.active ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400';
 
@@ -228,7 +266,6 @@ export function FloatingOverlay({ bridge = getDesktopBridge() }: { bridge?: Desk
   const matchedLiveZh = visibleDraft && liveTrans?.sentenceId === visibleDraft.sentence_id ? liveTrans.zh : '';
   const currentZh = matchedLiveZh || latestSeg?.zh_translation || toast || session?.notice || 'Alt+1 没听懂 · Alt+M 救场回溯 · Ctrl+Shift+U 解锁穿透';
 
-  // Anti-flash previous line: if a new draft arrived, show latestSeg above; otherwise show prevSeg!
   const historySeg = visibleDraft ? latestSeg : prevSeg;
 
   const fontClasses = prefs.fontSize === 'sm'
@@ -239,15 +276,18 @@ export function FloatingOverlay({ bridge = getDesktopBridge() }: { bridge?: Desk
 
   return (
     <div
+      ref={containerRef}
       role="region"
       aria-label="实时双语字幕条"
       style={{ backgroundColor: `rgba(15, 20, 30, ${prefs.opacity})` }}
-      className="group h-full rounded-2xl border border-white/15 px-3.5 py-2.5 text-slate-100 backdrop-blur-2xl shadow-2xl flex flex-col justify-between overflow-hidden"
+      className="group min-h-full rounded-2xl border border-white/15 px-3.5 py-2.5 text-slate-100 backdrop-blur-2xl shadow-2xl flex flex-col justify-between"
     >
       <div className="ll-drag flex items-center gap-2 text-[11.5px] text-slate-300">
         <span className={`w-2 h-2 rounded-full shrink-0 ${dotClass}`} />
         <strong className="font-semibold text-slate-100 truncate">
-          {session?.lecture_title ? `${session.lecture_title} · ${formatClock(session.elapsed_ms)}` : 'LectureLens 悬浮字幕'}
+          {session?.lecture_title
+            ? `${session.lecture_title} · ${formatClock(session.elapsed_ms)}${session.paused ? '（已暂停）' : ''}`
+            : 'LectureLens 悬浮字幕'}
         </strong>
         {liveTrans?.latencyMs ? (
           <span className="ll-mono px-1.5 py-0.5 rounded bg-white/10 text-[10px] text-emerald-300 shrink-0">
@@ -269,29 +309,16 @@ export function FloatingOverlay({ bridge = getDesktopBridge() }: { bridge?: Desk
             </button>
           ) : (
             <>
-              <div className="hidden group-hover:flex items-center gap-1 mr-1 bg-white/8 px-1.5 py-0.5 rounded-md">
-                {(['sm', 'md', 'lg'] as const).map(sz => (
-                  <button
-                    key={sz}
-                    type="button"
-                    onClick={() => updatePrefs({ fontSize: sz })}
-                    className={`px-1 text-[10px] uppercase rounded border-0 cursor-pointer ${
-                      prefs.fontSize === sz ? 'bg-blue-500 text-white' : 'bg-transparent text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    {sz}
-                  </button>
-                ))}
-                <input
-                  type="range"
-                  aria-label="悬浮条透明度"
-                  min={45}
-                  max={100}
-                  value={Math.round(prefs.opacity * 100)}
-                  onChange={e => updatePrefs({ opacity: Number(e.target.value) / 100 })}
-                  className="w-12 accent-blue-400 cursor-pointer"
-                />
-              </div>
+              <button
+                type="button"
+                onClick={() => setPrefsOpen(v => !v)}
+                aria-expanded={prefsOpen}
+                aria-label="外观设置"
+                title="调整字号与透明度"
+                className={`p-1 rounded-md border-0 cursor-pointer ${prefsOpen ? 'bg-blue-500/40 text-white' : 'bg-white/10 hover:bg-white/20 text-slate-200'}`}
+              >
+                <SlidersHorizontal className="w-3 h-3" />
+              </button>
               <button
                 type="button"
                 onClick={() => updatePrefs({ clickThrough: true })}
@@ -325,7 +352,39 @@ export function FloatingOverlay({ bridge = getDesktopBridge() }: { bridge?: Desk
         </div>
       </div>
 
-      <div className="space-y-1 my-1 min-h-0 overflow-hidden">
+      {!prefs.clickThrough && prefsOpen ? (
+        <div className="ll-no-drag mt-1.5 px-2 py-1 rounded-lg bg-white/10 flex items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center gap-1">
+            <span className="text-slate-300">字号</span>
+            {(['sm', 'md', 'lg'] as const).map(sz => (
+              <button
+                key={sz}
+                type="button"
+                onClick={() => updatePrefs({ fontSize: sz })}
+                className={`px-1.5 py-0.5 text-[10.5px] rounded border-0 cursor-pointer ${
+                  prefs.fontSize === sz ? 'bg-blue-500 text-white' : 'bg-transparent text-slate-300 hover:text-white'
+                }`}
+              >
+                {sz === 'sm' ? '小' : sz === 'md' ? '中' : '大'}
+              </button>
+            ))}
+          </div>
+          <label className="flex items-center gap-1.5 text-slate-300">
+            <span>透明度</span>
+            <input
+              type="range"
+              aria-label="悬浮条透明度"
+              min={45}
+              max={100}
+              value={Math.round(prefs.opacity * 100)}
+              onChange={e => updatePrefs({ opacity: Number(e.target.value) / 100 })}
+              className="w-20 accent-blue-400 cursor-pointer"
+            />
+          </label>
+        </div>
+      ) : null}
+
+      <div className="space-y-1 my-1.5 min-h-0">
         {historySeg ? (
           <p className={`m-0 truncate text-slate-400/85 ${fontClasses.prev}`}>
             {historySeg.repaired_text || historySeg.raw_text}
@@ -343,10 +402,13 @@ export function FloatingOverlay({ bridge = getDesktopBridge() }: { bridge?: Desk
       {catchup || catchupStreamText ? (
         <div role="status" aria-label="悬浮条救场回溯" className="ll-no-drag mt-1 pt-1.5 border-t border-white/15 text-[12px]">
           <div className="flex items-center justify-between text-blue-300 text-[11px] font-semibold">
-            <span>⚡ 最近 {catchup?.window_minutes ?? 3} 分钟救场</span>
+            <span>
+              ⚡ 最近 {catchup?.window_minutes ?? 3} 分钟救场
+              {catchup?.degraded ? ` · ${labelOf(REASON_LABELS, catchup.degraded_reason, '本地降级')}` : ''}
+            </span>
             <button type="button" aria-label="关闭悬浮救场卡" onClick={() => { setCatchup(null); setCatchupStreamText(''); }} className="bg-transparent border-0 text-slate-300 cursor-pointer">×</button>
           </div>
-          <p className="m-0 mt-0.5 text-slate-100 line-clamp-2">{catchup?.summary_zh || catchupStreamText}</p>
+          <p className="m-0 mt-0.5 text-slate-100">{catchup?.summary_zh || catchupStreamText}</p>
         </div>
       ) : null}
     </div>

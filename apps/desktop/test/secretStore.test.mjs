@@ -253,3 +253,21 @@ test('full profile replacement validates every field before changing disk or Cor
   assert.equal(calls, 0);
   assert.deepEqual(store.load(), { deepseek: 'original' });
 });
+
+test('explicit opt-outs survive before the first source key and through unrelated saves', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lecture-lens-reuse-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  new SecretStore(dir).save({ siliconflow_reuse_disabled: true, bailian_asr_reuse_disabled: true });
+  const store = new SecretStore(dir);
+  for (const patch of [
+    { deepseek_chat_model: 'lesson-chat' },
+    { vision: 'first-source', embedding: 'first-source', embedding_base_url: 'https://api.siliconflow.cn/v1' },
+  ]) {
+    const { syncPayload } = store.save(patch);
+    assert.equal(syncPayload.siliconflow_reuse_disabled, true);
+    assert.equal(syncPayload.bailian_asr_reuse_disabled, true);
+  }
+  const cleared = store.save({ siliconflow_reuse_disabled: false, bailian_asr_reuse_disabled: false });
+  assert.equal(cleared.syncPayload.siliconflow_reuse_disabled, false);
+  assert.equal(cleared.syncPayload.bailian_asr_reuse_disabled, false);
+});

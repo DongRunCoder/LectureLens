@@ -8,9 +8,9 @@
   --ll-bg: #f5f5f7;
   --ll-surface: #ffffff;
   --ll-surface-subtle: #fafafc;
-  --ll-surface-elevated: rgba(255, 255, 255, 0.86);
-  --ll-sidebar: rgba(242, 243, 247, 0.82);
-  --ll-titlebar: rgba(245, 245, 247, 0.78);
+  --ll-surface-elevated: rgba(255, 255, 255, 0.88);
+  --ll-sidebar: rgba(242, 243, 247, 0.84);
+  --ll-titlebar: rgba(245, 245, 247, 0.8);
   --ll-border: rgba(15, 23, 42, 0.09);
   --ll-border-strong: rgba(15, 23, 42, 0.16);
   --ll-text: #111318;
@@ -19,9 +19,9 @@
   --ll-accent: #0071e3;
   --ll-accent-hover: #0062c4;
   --ll-accent-soft: rgba(0, 113, 227, 0.1);
-  --ll-success: #16a34a;
+  --ll-success: #15803d;
   --ll-success-soft: rgba(22, 163, 74, 0.12);
-  --ll-warn: #d97706;
+  --ll-warn: #b45309;
   --ll-warn-soft: rgba(217, 119, 6, 0.12);
   --ll-danger: #dc2626;
   --ll-danger-soft: rgba(220, 38, 38, 0.1);
@@ -29,7 +29,7 @@
   --ll-shadow-md: 0 8px 24px -6px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
   --ll-shadow-lg: 0 20px 48px -12px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.06);
 
-  /* Legacy CSS variable bridges so existing feature styles stay crisp */
+  /* Legacy CSS variable bridges */
   --bg: var(--ll-bg);
   --surface: var(--ll-surface);
   --border: var(--ll-border);
@@ -46,20 +46,20 @@
   --ll-bg: #111317;
   --ll-surface: #181b21;
   --ll-surface-subtle: #1e222a;
-  --ll-surface-elevated: rgba(28, 31, 38, 0.88);
-  --ll-sidebar: rgba(21, 24, 30, 0.84);
-  --ll-titlebar: rgba(17, 19, 23, 0.82);
-  --ll-border: rgba(255, 255, 255, 0.09);
-  --ll-border-strong: rgba(255, 255, 255, 0.16);
+  --ll-surface-elevated: rgba(28, 31, 38, 0.9);
+  --ll-sidebar: rgba(21, 24, 30, 0.86);
+  --ll-titlebar: rgba(17, 19, 23, 0.84);
+  --ll-border: rgba(255, 255, 255, 0.1);
+  --ll-border-strong: rgba(255, 255, 255, 0.18);
   --ll-text: #f3f4f6;
   --ll-text-secondary: #cbd5e1;
   --ll-muted: #94a3b8;
   --ll-accent: #2997ff;
   --ll-accent-hover: #47a6ff;
   --ll-accent-soft: rgba(41, 151, 255, 0.16);
-  --ll-success: #22c55e;
+  --ll-success: #4ade80;
   --ll-success-soft: rgba(34, 197, 94, 0.16);
-  --ll-warn: #f59e0b;
+  --ll-warn: #fbbf24;
   --ll-warn-soft: rgba(245, 158, 11, 0.16);
   --ll-danger: #f87171;
   --ll-danger-soft: rgba(248, 113, 113, 0.16);
@@ -97,6 +97,27 @@
   textarea {
     font-family: inherit;
   }
+
+  /* AUD-22: Eliminate ugly orange/yellow click focus boxes while preserving keyboard accessibility */
+  button:focus:not(:focus-visible),
+  [role="button"]:focus:not(:focus-visible),
+  summary:focus:not(:focus-visible) {
+    outline: none;
+    box-shadow: none;
+  }
+
+  button:focus-visible,
+  [role="button"]:focus-visible,
+  a:focus-visible,
+  summary:focus-visible {
+    outline: 2px solid var(--ll-accent);
+    outline-offset: 2px;
+  }
+}
+
+.ll-main-container {
+  container-type: inline-size;
+  container-name: main;
 }
 
 .ll-drag {
@@ -140,4 +161,37 @@
 
 .ll-scrollbar::-webkit-scrollbar-thumb:hover {
   background: var(--ll-muted);
+}
+
+/* AUD-30: Clean printable Cheat Sheet without sidebar / scroll clipping */
+@media print {
+  html,
+  body,
+  #root {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #111318 !important;
+  }
+
+  header,
+  aside,
+  .ll-no-print {
+    display: none !important;
+  }
+
+  main,
+  .ll-main-container {
+    overflow: visible !important;
+    height: auto !important;
+    max-width: none !important;
+  }
+
+  .ll-printable-sheet {
+    border: none !important;
+    box-shadow: none !important;
+    max-height: none !important;
+    overflow: visible !important;
+    padding: 0 !important;
+  }
 }

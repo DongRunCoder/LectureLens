@@ -69,7 +69,9 @@ describe('LectureLens macOS UI & Phase 1–3 Integration', () => {
     const user = userEvent.setup();
     render(<App bridge={makeBridge()} />);
     await user.click(await screen.findByRole('button', { name: '设置与系统自检' }));
+    await user.click(await screen.findByRole('tab', { name: /系统自检与备份/ }));
     expect(await screen.findByText('实时路由与熔断器健康状态')).toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: /本地引擎与代理/ }));
     expect(await screen.findByText('whisper-small.en-int8')).toBeInTheDocument();
     expect(screen.getByText(/qwen3:8b/)).toBeInTheDocument();
 

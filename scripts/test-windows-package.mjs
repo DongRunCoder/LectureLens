@@ -262,7 +262,6 @@ try {
     '-I', '-B', join(ROOT, 'scripts', 'windows', 'check-offline-runtime.py'), join(install, 'resources', 'worker'), fixture,
   ], { cwd: unrelated, env: cleanEnv, windowsHide: true, stdio: 'inherit', timeout: 120_000 });
   const window = await launch();
-  await until(() => window.evaluate('Boolean(document.querySelector(\'input[aria-label="课程号"]\'))'), 'the course creation form');
   const initial = await waitForBundledWorker(window);
   assert.equal(initial.onboarding_needed, true);
   const catalog = await rendererRequest(window, '/api/v1/models/catalog');
@@ -277,10 +276,15 @@ try {
   await until(() => window.evaluate('!document.querySelector(\'[role="dialog"]\')'), 'dismissal of onboarding');
   assert.equal(await window.evaluate('document.querySelectorAll(\'[role="alert"]\').length'), 0);
 
+  await window.evaluate(`document.querySelector('[aria-label="打开新建课程弹窗"]').click()`);
+  await until(() => window.evaluate('Boolean(document.querySelector(\'input[aria-label="课程号"]\'))'), 'the course creation form');
   await setFormValue(window, '课程号', 'PKG-101');
   await setFormValue(window, '课程名', 'Isolated Windows install');
   await window.evaluate('document.querySelector(\'input[aria-label="课程号"]\').form.requestSubmit()');
   await until(() => window.evaluate('document.body.textContent.includes("PKG-101")'), 'the saved course');
+  await until(() => window.evaluate(`Boolean(document.querySelector('[aria-label="打开新建课时弹窗"]:enabled'))`), 'lecture action');
+  await window.evaluate(`document.querySelector('[aria-label="打开新建课时弹窗"]').click()`);
+  await until(() => window.evaluate(`Boolean(document.querySelector('input[aria-label="课时标题"]'))`), 'lecture form');
   await setFormValue(window, '课时标题', 'Packaged fixture lecture');
   await window.evaluate('document.querySelector(\'input[aria-label="课时标题"]\').form.requestSubmit()');
   await until(() => window.evaluate('document.body.textContent.includes("Packaged fixture lecture")'), 'the saved lecture');

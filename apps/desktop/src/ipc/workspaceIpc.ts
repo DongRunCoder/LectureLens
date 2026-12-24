@@ -2,6 +2,7 @@ import { captureImages, captureSize, chooseSource } from '../display';
 import { app, type BrowserWindow, desktopCapturer, dialog, ipcMain, session, shell, screen } from 'electron';
 import { join, resolve } from 'node:path';
 import { ProxyRefresh } from './proxy';
+import { isBillingLink } from './billing';
 import { registerProxyIpc, withSystemProxy, monitorProxies } from './proxyIpc';
 import { holdWorkspace, runDataBackup, type DataBackupReport } from '../dataBackup';
 import { CaptureGate, type CapturePhase } from '../shortcuts';
@@ -90,6 +91,8 @@ export async function checkWakeSession() {
 
 export function abandonCapture(): Promise<void> {
   const lectureId = recordingLectureId;
+  const captureId = captureSelection.captureId;
+  const through = captureThrough;
   setCaptureIntent(false);
   captureRecovery = captureRecovery.then(async () => {
     if (dataMaintenance) return;
@@ -101,7 +104,15 @@ export function abandonCapture(): Promise<void> {
     if (!lectureId || !sidecar) return;
     try {
       const ep = sidecar.getEndpoint();
-      await captureRequest(ep, lectureId, 'stop', AbortSignal.timeout(5000));
+      // Promotion is durable before the asynchronous upload. Include the pending
+      // tail in the stop boundary so Core can accept it even if stop wins.
+      let durationMs = through;
+      try {
+        durationMs = Math.max(through, recordingSpool?.getPendingPosition(lectureId).endMs ?? 0);
+      } catch (err) {
+        console.error('Cannot inspect the pending recording. Stopping at the last checkpoint.', err);
+      }
+      await captureRequest(ep, lectureId, 'stop', AbortSignal.timeout(5000), { capture_id: captureId, duration_ms: durationMs });
     } catch {
       // When Core is unavailable its next startup recovers interrupted lectures.
     }
@@ -109,12 +120,13 @@ export function abandonCapture(): Promise<void> {
   return captureRecovery;
 }
 
-async function captureRequest(endpoint: { baseUrl: string; token: string }, lectureId: string, action: 'start' | 'pause' | 'stop', signal: AbortSignal) {
+async function captureRequest(endpoint: { baseUrl: string; token: string }, lectureId: string, action: 'start' | 'pause' | 'stop', signal: AbortSignal,
+  stop?: { capture_id?: string; duration_ms: number }) {
   const response = await fetch(`${endpoint.baseUrl}/api/v1/lectures/${encodeURIComponent(lectureId)}/live/${action}`, {
     method: 'POST', headers: { Authorization: `Bearer ${endpoint.token}`, 'Content-Type': 'application/json' }, signal,
     body: action === 'start' ? JSON.stringify({ capture_id: captureSelection.captureId,
       audio_local_only: captureSelection.audioLocalOnly, paused: capturePhase === 'paused' }) : action === 'pause'
-      ? JSON.stringify({ capture_id: captureSelection.captureId, duration_ms: captureThrough }) : undefined,
+      ? JSON.stringify({ capture_id: captureSelection.captureId, duration_ms: captureThrough }) : JSON.stringify(stop),
     redirect: 'error',
   });
   await response.body?.cancel();
@@ -390,8 +402,7 @@ export async function startWorkspaceIpc(
   ipcMain.handle('secrets:recover', (event, confirmed: boolean) =>
     writeSecrets(event, () => secretStore!.recover(confirmed)));
   ipcMain.handle('shell:open-external', async (_event, rawUrl: string) => {
-    const allowed = ['https://bailian.console.aliyun.com/', 'https://platform.deepseek.com/', 'https://cloud.siliconflow.cn/'];
-    if (typeof rawUrl !== 'string' || !allowed.some(prefix => rawUrl.startsWith(prefix))) {
+    if (!isBillingLink(rawUrl)) {
       return { opened: false };
     }
     await shell.openExternal(rawUrl);

@@ -149,6 +149,7 @@ export interface DesktopBridge {
   getPlatformInfo?(): Promise<PlatformInfo>;
   onWindowStateChange?(handler: (state: { isMaximized: boolean }) => void): () => void;
   onSystemThemeChange?(handler: (state: { systemTheme: 'light' | 'dark' }) => void): () => void;
+  onOverlayVisibilityChange?(handler: (visible: boolean) => void): () => void;
   getOverlayPreferences?(): Promise<OverlayPreferences>;
   setOverlayPreferences?(prefs: Partial<OverlayPreferences>): Promise<OverlayPreferences>;
   setOverlayMousePassthrough?(ignore: boolean): Promise<void>;

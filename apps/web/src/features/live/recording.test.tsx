@@ -99,7 +99,19 @@ function setup(stopFailures = 0, persistDurationOnStop = true, liveStartMS = 900
     if (path.endsWith('/glossary')) return ok({ terms: [] });
     if (path.endsWith('/intel')) return ok({ outline: [], radar: [] });
     if (path.endsWith('/live/stream')) return new Response(new ReadableStream({ start(controller) { sse = controller; } }));
-    if (path.endsWith('/live/start')) return ok({ active: true, elapsed_ms: liveStartMS, next_seq_index: 4, bailian_asr_configured: bailianConfigured });
+    if (path.endsWith('/live/start')) {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      return ok({
+        active: true,
+        elapsed_ms: liveStartMS,
+        next_seq_index: 4,
+        bailian_asr_configured: bailianConfigured,
+        capture_id: parsed.capture_id,
+        audio_local_only: parsed.audio_local_only ?? false,
+        text_cloud_allowed: true,
+        paused: false,
+      });
+    }
     if (path.endsWith('/live/stop')) {
       if (stopFailures-- > 0) return new Response('{}', { status: 503 });
       const lecture = lectureFixtures.find(item => path.includes(`/lectures/${item.id}/`));
@@ -146,19 +158,29 @@ afterEach(() => {
   Reflect.deleteProperty(navigator, 'mediaDevices');
 });
 
-it('streams microphone PCM with an independent final subtitle and durable recording', async () => {
+it('streams microphone PCM with F1 capture_id handshake, independent final subtitle and durable recording', async () => {
   const fixture = setup(0, true, 9000, true);
-  fireEvent.click(await screen.findByRole('checkbox', { name: '百炼实时字幕' }));
-  fireEvent.click(screen.getByRole('checkbox', { name: '句尾术语纠偏' }));
+  fireEvent.change(await screen.findByLabelText('实时流式引擎'), { target: { value: 'bailian' } });
+  fireEvent.click(screen.getByRole('button', { name: '更多课堂工具' }));
+  fireEvent.click(await screen.findByRole('checkbox', { name: '句尾术语实时纠偏' }));
   fireEvent.click(screen.getByRole('button', { name: /开始上课录制/ }));
   await screen.findByRole('button', { name: /结束录制/ });
   const socket = fixture.sockets[0];
   expect(socket.url.href).toBe('ws://127.0.0.1:41234/api/v1/lectures/lecture-a/live/asr');
   expect(socket.protocols).toEqual(['lecture-lens-asr', 'test']);
   act(() => socket.onopen?.());
-  expect(socket.sent).toEqual([JSON.stringify({ start_ms: 12000, hotwords: true, correction: false, translate: true })]);
+  expect(JSON.parse(String(socket.sent[0]))).toMatchObject({
+    start_ms: 12000,
+    hotwords: true,
+    correction: false,
+    translate: true,
+    provider: 'bailian',
+    audio_local_only: false,
+  });
+  expect(JSON.parse(String(socket.sent[0])).capture_id).toBeTruthy();
+
   act(() => socket.receive({ type: 'ready', hotwords: true }));
-  expect(screen.getByRole('status', { name: '百炼连接状态' })).toHaveAttribute('data-asr-hotwords', 'on');
+  expect(screen.getByRole('status', { name: '实时语音连接状态' })).toHaveAttribute('data-asr-hotwords', 'on');
   expect(socket.sent).toHaveLength(1);
   act(() => fixture.captureSamples(1600));
   const pcm = socket.sent[1] as ArrayBuffer;
@@ -186,7 +208,7 @@ it('streams microphone PCM with an independent final subtitle and durable record
 it('reconnects only the live subtitle branch at the first newly sent frame after a drop', async () => {
   const fixture = setup(0, true, 9000, true);
   const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
-  fireEvent.click(await screen.findByRole('checkbox', { name: '百炼实时字幕' }));
+  fireEvent.change(await screen.findByLabelText('实时流式引擎'), { target: { value: 'bailian' } });
   fireEvent.click(screen.getByRole('button', { name: /开始上课录制/ }));
   await screen.findByRole('button', { name: /结束录制/ });
   act(() => fixture.captureSamples(1600));
@@ -308,7 +330,7 @@ it('keeps the original recording alive across workspaces and flushes its tail be
   const fixture = setup();
   fireEvent.click(await screen.findByRole('button', { name: /开始上课录制/ }));
   await screen.findByRole('button', { name: /结束录制/ });
-  expect(screen.getByRole('button', { name: /^Lecture B/ })).toBeDisabled();
+  expect(screen.getByLabelText('选择课时')).toBeDisabled();
 
   fireEvent.click(screen.getByRole('button', { name: '学习工具箱' }));
   expect(screen.getByRole('button', { name: '返回录音控制' })).toBeInTheDocument();
@@ -330,7 +352,9 @@ it('keeps the original recording alive across workspaces and flushes its tail be
     completeSave?.();
     expect(await closed).toBe(true);
   });
-  expect(fixture.posts.at(-1)).toMatchObject({ path: '/api/v1/lectures/lecture-a/live/stop', body: '{"duration_ms":17250}' });
+  const stopPost = fixture.posts.at(-1)!;
+  expect(stopPost.path).toBe('/api/v1/lectures/lecture-a/live/stop');
+  expect(JSON.parse(String(stopPost.body))).toMatchObject({ duration_ms: 17250 });
   expect(fixture.tracks.mic.stop).toHaveBeenCalledOnce();
 });
 
@@ -341,7 +365,7 @@ it('leaves Core idle when media permission is denied', async () => {
   expect(await screen.findByText('录音权限被拒绝')).toBeInTheDocument();
   expect(fixture.posts).toEqual([]);
   expect(fixture.bridge.setRecordingActive).toHaveBeenLastCalledWith(false);
-  expect(screen.getByRole('button', { name: /^Lecture B/ })).toBeEnabled();
+  expect(screen.getByLabelText('选择课时')).toBeEnabled();
 });
 
 it('allows an idempotent stop retry without recording the final chunk twice', async () => {
@@ -351,14 +375,14 @@ it('allows an idempotent stop retry without recording the final chunk twice', as
   act(() => fixture.captureSamples(4000));
   fireEvent.click(stop);
   const retry = await screen.findByRole('button', { name: '重试结束录制' });
-  expect(screen.getByRole('button', { name: /^Lecture B/ })).toBeDisabled();
+  expect(screen.getByLabelText('选择课时')).toBeDisabled();
   fireEvent.click(retry);
   expect(await screen.findByRole('button', { name: /开始上课录制/ })).toBeEnabled();
   expect(fixture.bridge.saveRecordingChunk).toHaveBeenCalledOnce();
-  expect(fixture.posts.filter(post => post.path.endsWith('/live/stop'))).toMatchObject([
-    { path: '/api/v1/lectures/lecture-a/live/stop', body: '{"duration_ms":12250}' },
-    { path: '/api/v1/lectures/lecture-a/live/stop', body: '{"duration_ms":12250}' },
-  ]);
+  const stopPosts = fixture.posts.filter(post => post.path.endsWith('/live/stop'));
+  expect(stopPosts).toHaveLength(2);
+  expect(JSON.parse(String(stopPosts[0].body))).toMatchObject({ duration_ms: 12250 });
+  expect(JSON.parse(String(stopPosts[1].body))).toMatchObject({ duration_ms: 12250 });
 });
 
 it('prevents a new recording while an audio import is waiting for pending chunks', async () => {
@@ -366,7 +390,8 @@ it('prevents a new recording while an audio import is waiting for pending chunks
   let finishCheck: ((value: { nextSeqIndex: number; endMs: number; count: number }) => void) | undefined;
   fixture.bridge.getPendingRecordingPosition.mockImplementationOnce(() => new Promise(resolve => { finishCheck = resolve; }));
   const start = await screen.findByRole('button', { name: /开始上课录制/ });
-  const input = screen.getByLabelText(/导入录音文件/);
+  fireEvent.click(screen.getByRole('button', { name: '更多课堂工具' }));
+  const input = await screen.findByLabelText(/导入录音\/录像/);
   fireEvent.change(input, { target: { files: [new File(['audio'], 'lecture.wav')] } });
   expect(start).toBeDisabled();
   await act(async () => { finishCheck?.({ nextSeqIndex: 6, endMs: 12000, count: 1 }); });
@@ -375,7 +400,6 @@ it('prevents a new recording while an audio import is waiting for pending chunks
 });
 
 it('saves the captured tail before finishing a disconnected microphone and resumes from the durable position', async () => {
-  // Core may acknowledge stop after a restart while the latest local-only chunk is still queued.
   const fixture = setup(0, false);
   fireEvent.click(await screen.findByRole('button', { name: /开始上课录制/ }));
   await screen.findByRole('button', { name: /结束录制/ });
@@ -389,9 +413,9 @@ it('saves the captured tail before finishing a disconnected microphone and resum
   expect(fixture.bridge.saveRecordingChunk).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     lectureId: 'lecture-a', seqIndex: 6, startMs: 12000, endMs: 12250,
   }));
-  expect(fixture.posts).toContainEqual(expect.objectContaining({
-    path: '/api/v1/lectures/lecture-a/live/stop', body: '{"duration_ms":12250}',
-  }));
+  const stopPost = fixture.posts.find(p => p.path === '/api/v1/lectures/lecture-a/live/stop');
+  expect(stopPost).toBeDefined();
+  expect(JSON.parse(String(stopPost!.body))).toMatchObject({ duration_ms: 12250 });
   expect(screen.getByRole('region', { name: '实时课堂转写工作台' })).toHaveTextContent(/时长 00:12/);
 
   fixture.bridge.getPendingRecordingPosition.mockResolvedValue({ nextSeqIndex: 7, endMs: 12250, count: 3 });
@@ -444,9 +468,9 @@ it.each(['suspended', 'no callbacks'])('stops after the audio pipeline stalls (%
   act(() => vi.advanceTimersByTime(1500));
   expect(await screen.findByText('音频采集已中断。恢复输入后可继续录制。', { selector: 'div' })).toBeVisible();
   expect(fixture.bridge.saveRecordingChunk).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ endMs: 12300 }));
-  expect(fixture.posts).toContainEqual(expect.objectContaining({
-    path: '/api/v1/lectures/lecture-a/live/stop', body: '{"duration_ms":12300}',
-  }));
+  const stopPost = fixture.posts.find(p => p.path === '/api/v1/lectures/lecture-a/live/stop');
+  expect(stopPost).toBeDefined();
+  expect(JSON.parse(String(stopPost!.body))).toMatchObject({ duration_ms: 12300 });
   fireEvent.click(screen.getByRole('button', { name: '返回录音控制' }));
   expect(screen.getByRole('button', { name: '继续录制' })).toBeEnabled();
 });
@@ -471,7 +495,7 @@ it('preserves the remaining channel before ending a mixed capture with a persist
   expect(fixture.bridge.saveRecordingChunk).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ endMs: 12300 }));
   expect(fixture.tracks.mic.stop).toHaveBeenCalledOnce();
   expect(fixture.tracks.system.stop).toHaveBeenCalledOnce();
-  fireEvent.click(screen.getByRole('button', { name: /^Lecture B/ }));
+  fireEvent.change(screen.getByLabelText('选择课时'), { target: { value: 'lecture-b' } });
   expect(screen.queryByText(/系统音频输入已中断/)).toBeNull();
   expect(screen.getByRole('button', { name: /开始上课录制/ })).toBeEnabled();
 });
@@ -483,8 +507,46 @@ it('warns about retained failed chunks and refreshes the count when switching le
   }));
   expect(await screen.findByText(/本课时有 1 个录音分片未能同步/)).toHaveTextContent(/2 个异常录音分片无法确定所属课时/);
   expect(screen.getByRole('button', { name: /开始上课录制/ })).toBeEnabled();
-  fireEvent.click(screen.getByRole('button', { name: /^Lecture B/ }));
+  fireEvent.change(screen.getByLabelText('选择课时'), { target: { value: 'lecture-b' } });
   await waitFor(() => expect(fixture.bridge.getRecordingSpoolIssues).toHaveBeenCalledWith('lecture-b'));
   expect(screen.queryByText(/本课时有 1 个录音分片未能同步/)).toBeNull();
   expect(screen.getByText(/2 个异常录音分片无法确定所属课时/)).toBeVisible();
+});
+
+it('keeps local-only audio private on the short WAV upload path', async () => {
+  const fixture = setup();
+  fixture.bridge.getPendingRecordingPosition.mockResolvedValue({ count: 0, endMs: 0, nextSeqIndex: 0 });
+  fireEvent.change(await screen.findByLabelText('实时流式引擎'), { target: { value: 'local_vad' } });
+  fireEvent.click(screen.getByRole('button', { name: '更多课堂工具' }));
+  const input = await screen.findByLabelText(/导入录音\/录像/);
+  fireEvent.change(input, { target: { files: [new File(['audio'], 'short.wav')] } });
+  await waitFor(() => expect(fixture.posts.some(p => p.path.endsWith('/import-audio'))).toBe(true));
+  const upload = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith('/import-audio'));
+  expect((upload?.[1]?.body as FormData).get('audio_local_only')).toBe('true');
+});
+
+it('serializes duplicate pause commands and waits for pause before stopping', async () => {
+  const fixture = setup();
+  fireEvent.click(await screen.findByRole('button', { name: /开始上课录制/ }));
+  const pause = await screen.findByRole('button', { name: '暂停静音' });
+  fireEvent.click(pause);
+  fireEvent.click(pause);
+  fireEvent.click(screen.getByRole('button', { name: /结束录制/ }));
+  await waitFor(() => expect(fixture.posts.some(p => p.path.endsWith('/live/stop'))).toBe(true));
+  expect(fixture.posts.filter(p => p.path.endsWith('/live/pause'))).toHaveLength(1);
+  expect(await screen.findByRole('button', { name: /开始上课录制/ })).toBeEnabled();
+});
+
+it('refreshes overlay bookmarks on the active lecture only and after an SSE history gap', async () => {
+  const { emitLiveEvent } = setup();
+  await screen.findByRole('button', { name: /开始上课录制/ });
+  const reads = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/lectures/lecture-a/bookmarks')).length;
+  const before = reads();
+  expect(before).toBeGreaterThan(0);
+  await act(async () => emitLiveEvent('bookmark', { lecture_id: 'lecture-b' }));
+  expect(reads()).toBe(before);
+  await act(async () => emitLiveEvent('bookmark', { lecture_id: 'lecture-a' }));
+  await waitFor(() => expect(reads()).toBe(before + 1));
+  await act(async () => emitLiveEvent('resync_required', { reason: 'history_gap' }));
+  await waitFor(() => expect(reads()).toBe(before + 2));
 });

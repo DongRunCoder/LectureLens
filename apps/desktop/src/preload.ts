@@ -16,6 +16,11 @@ contextBridge.exposeInMainWorld('lectureLens', {
     return () => ipcRenderer.removeListener('core:connection', listener);
   },
   toggleOverlay: () => ipcRenderer.invoke('overlay:toggle'),
+  onOverlayVisibilityChange: (handler: (visible: boolean) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, visible: boolean) => handler(visible);
+    ipcRenderer.on('overlay:visibility', listener);
+    return () => ipcRenderer.removeListener('overlay:visibility', listener);
+  },
   listProfiles: () => ipcRenderer.invoke('secrets:profiles-list'),
   saveProfile: (name: string) => ipcRenderer.invoke('secrets:save-profile', name),
   activateProfile: (name: string) => ipcRenderer.invoke('secrets:activate-profile', name),
