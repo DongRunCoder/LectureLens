@@ -237,6 +237,12 @@ export async function startWorkspaceIpc(
     if (!recordingSpool) throw new Error('录音队列暂不可用。');
     return recordingSpool.getPendingPosition(lectureId);
   });
+  ipcMain.handle('recording:quarantine-drafts', (event, lectureId: string) => {
+    if (event.sender !== mainWindow()?.webContents || recordingLectureId === lectureId || dataMaintenance || !recordingSpool) {
+      throw new Error('请在课程窗口结束录音并等待工作区就绪后隔离草稿。');
+    }
+    return recordingSpool.quarantineDrafts(lectureId);
+  });
   ipcMain.handle('recording:spool-issues', (event, lectureId: string) => {
     if (event.sender !== mainWindow()?.webContents) throw new Error('录音请求必须来自课程窗口。');
     if (!recordingSpool) throw new Error('录音队列暂不可用。');

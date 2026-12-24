@@ -70,6 +70,12 @@ export interface ShortcutStatus {
   conflicts: string[];
 }
 
+export interface RecordingIssues {
+  lectureChunks: number;
+  unassignedChunks: number;
+  drafts?: { seqIndex: number; reason: string; quarantinable: boolean }[];
+}
+
 export interface RecordingChunkPayload {
   lectureId: string;
   seqIndex: number;
@@ -115,7 +121,8 @@ export interface DesktopBridge {
   saveRecordingChunk?(chunk: RecordingChunkPayload): Promise<void>;
   saveRecordingCheckpoint?(chunk: RecordingChunkPayload): Promise<void>;
   getPendingRecordingPosition?(lectureId: string): Promise<{ nextSeqIndex: number; endMs: number; count: number }>;
-  getRecordingSpoolIssues?(lectureId: string): Promise<{ lectureChunks: number; unassignedChunks: number }>;
+  quarantineRecordingDrafts?(lectureId: string): Promise<{ moved: number; issues: RecordingIssues }>;
+  getRecordingSpoolIssues?(lectureId: string): Promise<RecordingIssues>;
   setRecordingActive?(active: boolean, lectureId?: string, phase?: 'starting' | 'capturing' | 'paused' | 'saving', selection?: { captureId?: string; audioLocalOnly?: boolean }): Promise<void>;
   setShortcutBindings?(bindings: Record<string, string>): Promise<ShortcutStatus>;
   notifyRecordingInterrupted?(): Promise<void>;

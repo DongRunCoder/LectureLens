@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld('lectureLens', {
   saveRecordingChunk: (chunk: unknown) => ipcRenderer.invoke('recording:save-chunk', chunk),
   saveRecordingCheckpoint: (chunk: unknown) => ipcRenderer.invoke('recording:checkpoint', chunk),
   getPendingRecordingPosition: (lectureId: string) => ipcRenderer.invoke('recording:pending-position', lectureId),
+  quarantineRecordingDrafts: (lectureId: string) => ipcRenderer.invoke('recording:quarantine-drafts', lectureId),
   getRecordingSpoolIssues: (lectureId: string) => ipcRenderer.invoke('recording:spool-issues', lectureId),
   setRecordingActive: (active: boolean, lectureId?: string, phase?: string, selection?: { captureId?: string; audioLocalOnly?: boolean }) =>
     ipcRenderer.invoke('recording:set-active', active, lectureId, phase, selection),

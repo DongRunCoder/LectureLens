@@ -281,3 +281,47 @@ test('a damaged recording does not block later chunks and retains its position a
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('coalesced checkpoint waiters share a durable latest write, never skip a final or hide failure', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'lecture-lens-coalesce-'));
+  const spool = new RecordingSpool(dir, () => { throw Error(); });
+  t.after(async () => { await spool.stop(); await rm(dir, { recursive: true, force: true }); });
+  await spool.start();
+  const writes = [];
+  const write = spool.writeJSON.bind(spool);
+  spool.writeJSON = async (...args) => { writes.push(args[2].endMs); await write(...args); };
+  await Promise.all([spool.checkpoint(recording(0, 1000)), spool.checkpoint(recording(0, 3000)),
+    spool.checkpoint(recording(0, 2000)), spool.save(recording(0, 5000))]);
+  assert.deepEqual(writes, [3000, 5000]);
+  spool.writeJSON = async () => { throw new Error('disk full'); };
+  const results = await Promise.allSettled([spool.checkpoint(recording(1)), spool.checkpoint(recording(1, 2000))]);
+  assert.deepEqual(results.map(r => r.status), ['rejected', 'rejected']);
+  assert.equal((await spool.quarantineDrafts('lecture-a')).moved, 0);
+  spool.writeJSON = write;
+  await spool.checkpoint(recording(1, 3000));
+  await spool.recoverDrafts();
+  assert.equal(spool.getPendingPosition('lecture-a').count, 2);
+});
+
+test('only damaged drafts move after revalidation, preserving healthy copies and other lectures', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'lecture-lens-quarantine-'));
+  const offline = () => { throw Error(); };
+  const writer = new RecordingSpool(dir, offline);
+  const spool = new RecordingSpool(dir, offline);
+  t.after(async () => { await writer.stop(); await spool.stop(); await rm(dir, { recursive: true, force: true }); });
+  await writer.start();
+  await writer.checkpoint(recording());
+  await writer.stop();
+  await writeFile(join(dir, 'lecture-a~0.draft-123.tmp'), '{');
+  await writeFile(join(dir, 'lecture-b~3.draft'), '{');
+  await spool.start();
+  assert.equal(spool.getRecordingIssues('lecture-a').drafts[0].reason, 'invalid_json');
+  assert.equal((await spool.quarantineDrafts('lecture-a')).moved, 1);
+  assert.equal((await spool.quarantineDrafts('lecture-a')).moved, 0);
+  assert.equal(await readFile(join(dir, 'lecture-b~3.draft'), 'utf8'), '{');
+  assert.throws(() => spool.getPendingPosition('lecture-b'));
+  assert.equal(spool.getPendingPosition('lecture-a').endMs, 1000);
+  const [file] = await readdir(join(dir, 'quarantine'));
+  assert.match(file, /^lecture-a~0.*invalid_json/);
+  assert.equal(await readFile(join(dir, 'quarantine', file), 'utf8'), '{');
+});

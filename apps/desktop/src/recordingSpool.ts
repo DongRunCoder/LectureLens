@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CoreEndpoint } from './sidecar';
 
@@ -68,7 +68,11 @@ function decodeAudio(chunk: StoredChunk): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(audio);
 }
 
+class DamagedDraft extends Error {}
+type DraftIssue = { seqIndex: number; reason: string; quarantinable: boolean };
 export class RecordingSpool {
+  private readonly draftIssues = new Map<string, DraftIssue>();
+  private readonly queued = new Map<string, { latest: StoredChunk; done: Promise<void> }>();
   private readonly pending = new Map<string, ChunkTimeline | null>();
   private readonly issues = new Set<string>();
   private readonly saving = new Map<string, Promise<void>>();
@@ -126,7 +130,7 @@ export class RecordingSpool {
     return { nextSeqIndex, endMs, count: sequences.size };
   }
 
-  getRecordingIssues(lectureId: string): { lectureChunks: number; unassignedChunks: number } {
+  getRecordingIssues(lectureId: string): { lectureChunks: number; unassignedChunks: number; drafts?: DraftIssue[] } {
     let lectureChunks = 0;
     let unassignedChunks = 0;
     for (const name of this.issues) {
@@ -135,23 +139,38 @@ export class RecordingSpool {
       if (!owner) unassignedChunks++;
       else if (owner === lectureId) lectureChunks++;
     }
-    return { lectureChunks, unassignedChunks };
+    const drafts = Array.from(this.draftIssues).filter(([name]) => draftFileName.exec(name)?.[1] === lectureId)
+      .map(([, issue]) => ({ ...issue }));
+    return { lectureChunks, unassignedChunks, ...(drafts.length ? { drafts } : {}) };
   }
 
   async save(chunk: RecordingChunk): Promise<void> {
     const stored = this.encodeChunk(chunk);
+    this.queued.delete(chunkKey(stored));
     return this.serialize(chunkKey(stored), () => this.writeFinal(stored));
   }
 
   async checkpoint(chunk: RecordingChunk): Promise<void> {
     const stored = this.encodeChunk(chunk);
     const key = chunkKey(stored);
-    return this.serialize(key, async () => {
+    const pending = this.queued.get(key);
+    if (pending) {
+      const prior = pending.latest;
+      if (prior.startMs !== stored.startMs || prior.captureId !== stored.captureId ||
+          prior.audioLocalOnly !== stored.audioLocalOnly) throw new Error('录音暂存位置或代次不一致。');
+      if (prior.endMs < stored.endMs) pending.latest = stored;
+      return pending.done;
+    }
+    const batch = { latest: stored, done: Promise.resolve() };
+    this.queued.set(key, batch);
+    batch.done = this.serialize(key, async () => {
+      if (this.queued.get(key) === batch) this.queued.delete(key);
+      const stored = batch.latest;
       if (stored.seqIndex <= (this.finalizedThrough.get(stored.lectureId) ?? -1)) return;
       const name = `${key}.draft`;
       if (this.draftFiles.get(key)?.has(name)) {
         const previous = await this.readDraft(key, name);
-        if (previous && previous.startMs !== stored.startMs) throw new Error('录音暂存位置不一致。');
+        if (!previous || previous.startMs !== stored.startMs || previous.captureId !== stored.captureId || previous.audioLocalOnly !== stored.audioLocalOnly) throw new Error('录音暂存位置不一致。');
         if (previous && previous.endMs >= stored.endMs) return;
       }
       const temporary = `${key}.draft-${randomUUID()}.tmp`;
@@ -159,37 +178,79 @@ export class RecordingSpool {
       try {
         await this.writeJSON(name, temporary, stored);
       } catch (err) {
-        this.issues.add(temporary);
+        const missing = await lstat(join(this.dir, temporary)).then(() => false,
+          (failure: NodeJS.ErrnoException) => failure.code === 'ENOENT');
+        if (missing) this.draftFiles.get(key)?.delete(temporary);
+        else this.issues.add(temporary);
+        if (!this.draftFiles.get(key)?.size) this.draftFiles.delete(key);
         throw err;
       }
       this.draftFiles.get(key)?.delete(temporary);
       this.trackDraft(key, name);
       this.issues.delete(name);
     });
+    return batch.done;
   }
 
   async recoverDrafts(): Promise<void> {
     await Promise.allSettled(this.saving.values());
     for (const [key, names] of this.draftFiles) {
-      try {
-        const existing = await this.findFinal(key);
-        if (existing) {
-          await this.removeDrafts(existing);
-          continue;
-        }
-        let latest: StoredChunk | undefined;
-        for (const name of names) {
-          const candidate = await this.readDraft(key, name);
-          if (candidate && (!latest || candidate.endMs > latest.endMs)) latest = candidate;
-        }
-        if (!latest) throw new Error('没有完整的录音暂存。');
-        await this.writeFinal(latest);
-      } catch {
-        this.blockedDrafts.add(key);
-        for (const name of names) this.issues.add(name);
-      }
+      await this.serialize(key, () => this.recoverKey(key, names));
     }
     this.scheduleDrain();
+  }
+
+  private async recoverKey(key: string, names: Set<string>) {
+    try {
+      const existing = await this.findFinal(key);
+      if (existing) {
+        await this.removeDrafts(existing);
+        return;
+      }
+      let latest: StoredChunk | undefined;
+      for (const name of names) {
+        const candidate = await this.readDraft(key, name);
+        if (!candidate) continue;
+        if (!latest || candidate.endMs > latest.endMs) latest = candidate;
+      }
+      if (!latest || [...names].some(name => this.draftIssues.has(name))) throw new Error('没有完整的录音暂存。');
+      await this.writeFinal(latest);
+    } catch {
+      this.blockedDrafts.add(key);
+      for (const name of names) this.issues.add(name);
+    }
+  }
+
+  async quarantineDrafts(lectureId: string) {
+    if (typeof lectureId !== 'string' || !/^[\w-]{1,128}$/.test(lectureId)) throw new Error('无效课时。');
+    let moved = 0;
+    const dir = join(this.dir, 'quarantine');
+    for (const [key, names] of this.draftFiles) {
+      if (!key.startsWith(lectureId + '~') || !this.blockedDrafts.has(key)) continue;
+      await this.serialize(key, async () => {
+        for (const name of names) {
+          if (!this.draftIssues.get(name)?.quarantinable || draftFileName.exec(name)?.[1] !== lectureId) continue;
+          if (await this.readDraft(key, name)) continue;
+          const issue = this.draftIssues.get(name);
+          if (!issue?.quarantinable) continue;
+          await mkdir(dir, { recursive: true, mode: 0o700 });
+          if (!(await lstat(dir)).isDirectory() || !(await lstat(join(this.dir, name))).isFile()) continue;
+          await rename(join(this.dir, name), join(dir, [name, issue.reason, randomUUID()].join('.')));
+          this.draftIssues.delete(name);
+          this.issues.delete(name);
+          names.delete(name);
+          moved++;
+        }
+        if (names.size) await this.recoverKey(key, names);
+        else {
+          this.draftFiles.delete(key);
+          this.blockedDrafts.delete(key);
+        }
+      });
+    }
+    if (moved) await this.syncDirectory();
+    this.scheduleDrain();
+    return { moved, issues: this.getRecordingIssues(lectureId) };
   }
 
   private encodeChunk(chunk: RecordingChunk): StoredChunk {
@@ -276,9 +337,9 @@ export class RecordingSpool {
   private async readStored(name: string): Promise<StoredChunk> {
     const file = await open(join(this.dir, name), 'r');
     try {
-      if ((await file.stat()).size > MAX_CHUNK_FILE_BYTES) throw new Error('本地录音分片过大。');
+      if ((await file.stat()).size > MAX_CHUNK_FILE_BYTES) throw new DamagedDraft('oversized');
       const chunk = JSON.parse(await file.readFile('utf8')) as StoredChunk;
-      if (!validTimeline(chunk)) throw new Error('本地录音分片位置无效。');
+      if (!validTimeline(chunk)) throw new DamagedDraft('invalid_timeline');
       return chunk;
     } finally { await file.close(); }
   }
@@ -286,10 +347,14 @@ export class RecordingSpool {
   private async readDraft(key: string, name: string): Promise<StoredChunk | undefined> {
     try {
       const chunk = await this.readStored(name);
-      if (chunkKey(chunk) !== key) throw new Error('录音暂存的课时或序号不一致。');
-      decodeAudio(chunk);
+      if (chunkKey(chunk) !== key) throw new Error('owner_mismatch');
+      try { decodeAudio(chunk); } catch { throw new DamagedDraft('invalid_audio'); }
+      this.draftIssues.delete(name);
+      this.issues.delete(name);
       return chunk;
-    } catch {
+    } catch (err) {
+      const reason = err instanceof SyntaxError ? 'invalid_json' : err instanceof DamagedDraft ? err.message : 'unverified';
+      this.draftIssues.set(name, { seqIndex: Number(draftFileName.exec(name)?.[2]), reason, quarantinable: reason !== 'unverified' });
       this.issues.add(name);
       return undefined;
     }
@@ -301,7 +366,8 @@ export class RecordingSpool {
     if (!names) return;
     for (const name of names) {
       const draft = await this.readDraft(key, name);
-      if (draft && (draft.startMs !== final.startMs || draft.endMs > final.endMs)) {
+      if (!draft || draft.captureId !== final.captureId || draft.startMs !== final.startMs || draft.endMs > final.endMs) {
+        this.blockedDrafts.add(key);
         this.issues.add(name);
         throw new Error('录音暂存超出已提交的时间范围。');
       }
@@ -314,6 +380,7 @@ export class RecordingSpool {
         }
       }
       this.issues.delete(name);
+      names.delete(name);
     }
     await this.syncDirectory();
     this.draftFiles.delete(key);
