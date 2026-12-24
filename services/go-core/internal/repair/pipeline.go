@@ -157,7 +157,7 @@ func (p *Pipeline) RunLectureRepair(ctx context.Context, lectureID, documentID, 
 	recordFailure := func(code string) {
 		mu.Lock()
 		defer mu.Unlock()
-		if firstErrCode == "" {
+		if firstErrCode == "" || code == repo.ErrMonthlyLimit.Error() || code == repo.ErrUnknownRate.Error() {
 			firstErrCode = code
 		}
 	}
@@ -170,6 +170,14 @@ func (p *Pipeline) RunLectureRepair(ctx context.Context, lectureID, documentID, 
 		segs := grouped[pg.PageNo]
 		wg.Add(1)
 		sem <- struct{}{}
+		mu.Lock()
+		paused := firstErrCode == repo.ErrMonthlyLimit.Error() || firstErrCode == repo.ErrUnknownRate.Error() || firstErrCode == repo.ErrBudgetUnavailable.Error()
+		mu.Unlock()
+		if paused {
+			<-sem
+			wg.Done()
+			break
+		}
 		go func(pageIdx int, page repo.DocumentPage, pageSegs []repo.TranscriptSegment) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -320,6 +328,9 @@ func (p *Pipeline) preparePageRepairs(
 				{Role: "user", Content: string(userPayload)},
 			},
 		})
+		if code := repo.SpendPause(err); code != "" {
+			return preparedPageRepairs{}, code
+		}
 		if err != nil {
 			return preparedPageRepairs{}, "llm_repair_partial"
 		}

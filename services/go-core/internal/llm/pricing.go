@@ -142,6 +142,9 @@ func WithUsageKind(ctx context.Context, kind string) context.Context {
 	return context.WithValue(ctx, usageKindKey{}, kind)
 }
 func UsageKind(ctx context.Context, feature string) string {
+	if strings.HasPrefix(feature, "sprint_") {
+		return "batch"
+	}
 	if kind, _ := ctx.Value(usageKindKey{}).(string); kind != "" {
 		return kind
 	}
@@ -167,4 +170,27 @@ func PriceAttempt(r *repo.Repository, row *repo.UsageLog) {
 		}
 	}
 	PriceUsage(row, nil)
+}
+
+// ReserveAttempt uses serialized bytes as a conservative token bound and
+// includes the actual wire output limit. Interactive and local calls bypass
+// the monthly gate. A custom endpoint needs an explicit rate under a cap.
+func ReserveAttempt(ctx context.Context, r *repo.Repository, row *repo.UsageLog, job string, inputLimit, outputLimit int64) error {
+	if r == nil || row.RequestKind != "batch" || row.UsageSource == "local" || row.IsProbe {
+		return nil
+	}
+	rate, known := tokenRate(row.Model)
+	if row.Provider == "custom" || row.Provider == "embedding" {
+		hit, miss, out, currency, _, err := r.UsageRate(ctx, row.Provider, row.Model)
+		rate = ModelRate{hit, miss, out, currency}
+		known = err == nil && rate.Valid()
+	}
+	rate.InputCacheMissPer1M = max(rate.InputCacheMissPer1M, rate.InputCacheHitPer1M)
+	upper := rate.cost(inputLimit, 0, outputLimit)
+	if rate.Currency == "USD" {
+		upper *= repo.ReferenceCNYPerUSD
+	}
+	id, err := r.ReserveBatch(ctx, job, row.Capability, upper, known)
+	row.AttemptID = id
+	return err
 }

@@ -51,7 +51,35 @@ export interface RoutingSettings {
   rerank_enabled: boolean;
 }
 
+export interface BudgetConfig {
+  monthly_hard_cny: number;
+  monthly_soft_cny?: number;
+  daily_hard_cny?: 0;
+  custom_rates?: Array<{
+    provider: 'custom' | 'embedding';
+    model: string;
+    currency: 'USD' | 'CNY';
+    input_cache_hit_per_1m: number;
+    input_cache_miss_per_1m: number;
+    output_per_1m: number;
+  }>;
+}
+
+export interface SpendGuard extends BudgetConfig {
+  billing_month: string;
+  tz_offset_min: number;
+  fx_version: string;
+  cny_per_usd: number;
+  used_cny: number;
+  reserved_cny: number;
+  unresolved: number;
+  paused: boolean;
+  pause_reason?: string;
+  soft_exceeded: boolean;
+}
+
 export interface SystemStatus {
+  spend_guard?: SpendGuard;
   routing_settings?: RoutingSettings;
   effective_models?: Array<{
     provider: string; capability: string; model: string;
@@ -323,6 +351,9 @@ export const fetchUsageSummary = (ep: CoreEndpoint, courseId = '', filter: Usage
   }
   return request<UsageSummary>(ep, '/api/v1/usage/summary' + (query.size ? '?' + query.toString() : ''));
 };
+export const setUsageBudget = (ep: CoreEndpoint, config: BudgetConfig) =>
+  request<SpendGuard>(ep, '/api/v1/usage/budget', { method: 'PUT', body: JSON.stringify(config) });
+
 export const fetchUsageBalance = (ep: CoreEndpoint, force = false) =>
   request<UsageBalanceResponse>(ep, `/api/v1/usage/balance${force ? '?force=true' : ''}`);
 export interface ProviderTestResult {

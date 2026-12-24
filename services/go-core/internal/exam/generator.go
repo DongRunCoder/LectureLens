@@ -370,6 +370,9 @@ func (e *Engine) GenerateAdaptiveMockExamWithOptions(
 				{Role: "user", Content: string(payload)},
 			},
 		})
+		if repo.SpendPause(err) != "" {
+			return MockExamView{}, err
+		}
 		if err != nil || !parseMockResp(resp.Content) {
 			// Fallback to deepseek-chat (higher JSON compliance & no CoT token budget pressure) before degrading to offline templates.
 			temp := 0.25
@@ -381,6 +384,9 @@ func (e *Engine) GenerateAdaptiveMockExamWithOptions(
 					{Role: "user", Content: string(payload)},
 				},
 			}); chatErr != nil {
+				if repo.SpendPause(chatErr) != "" {
+					return MockExamView{}, chatErr
+				}
 				fallback = llm.Failed(chatErr)
 			} else if !parseMockResp(chatResp.Content) {
 				fallback = llm.Failed(nil)

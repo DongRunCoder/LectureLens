@@ -192,7 +192,13 @@ func (c *EmbeddingClient) embedBatch(ctx context.Context, apiKey, baseURL, model
 	}
 
 	row := repo.UsageLog{Provider: provCode, Model: llm.ScrubSecrets(model), FeatureTag: "rag_embed", Capability: "embedding", RequestKind: llm.UsageKind(ctx, "rag_embed"), CourseID: courseID, Status: "network_error", UsageSource: "missing"}
+	if err := llm.ReserveAttempt(ctx, c.repo, &row, courseID, int64(len(payload)+128), 0); err != nil {
+		return EmbedResult{}, err
+	}
 	resp, err := c.breaker.Do(c.httpClient, req, route, apiKey)
+	if errors.Is(err, llm.ErrCircuitOpen) && row.AttemptID != "" {
+		_ = c.repo.ReleaseUnsent(context.Background(), row.AttemptID)
+	}
 	defer permit.FinishHTTP(resp)
 	if c.repo != nil && !errors.Is(err, llm.ErrCircuitOpen) {
 		defer func() {
@@ -520,6 +526,9 @@ func (e *Engine) indexCourse(ctx context.Context, courseID, apiKey, baseURL, mod
 		}
 		tryRep, failErr := e.indexCourseWithTarget(ctx, run, candidates, target, refresh, guard)
 		rep.PromptTokens += tryRep.PromptTokens
+		if repo.SpendPause(failErr) != "" {
+			return rep, failErr
+		}
 		if failErr == nil {
 			tryRep.PromptTokens = rep.PromptTokens
 			tryRep.FailoverLog = failoverLog

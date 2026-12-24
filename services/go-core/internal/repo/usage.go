@@ -103,6 +103,7 @@ func (r *Repository) RecordUsage(ctx context.Context, entry UsageLog) (UsageLog,
 		}
 		entry.ID = id
 	}
+	reserved := entry.AttemptID != ""
 	if entry.AttemptID == "" {
 		entry.AttemptID = entry.ID
 	}
@@ -147,6 +148,9 @@ func (r *Repository) RecordUsage(ctx context.Context, entry UsageLog) (UsageLog,
 		n, err := result.RowsAffected()
 		if err == nil && n == 0 {
 			entry, err = scanUsage(tx.QueryRowContext(ctx, `SELECT `+usageColumns+` FROM api_usage_logs WHERE attempt_id=?`, entry.AttemptID))
+		}
+		if err == nil && reserved {
+			return settleUsage(ctx, tx, entry)
 		}
 		return err
 	})

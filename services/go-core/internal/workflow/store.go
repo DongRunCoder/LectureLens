@@ -277,6 +277,8 @@ func (e *Engine) run(id string, generation int) {
 	if err = x.execute(ctx); err != nil {
 		status, reason := "paused", "interrupted"
 		switch {
+		case repo.SpendPause(err) != "":
+			reason = repo.SpendPause(err)
 		case errors.Is(err, errBudget):
 			status, reason = "budget_exhausted", "budget_exhausted"
 		case errors.Is(err, errSandbox):

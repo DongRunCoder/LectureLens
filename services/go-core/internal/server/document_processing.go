@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -292,11 +293,20 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 	if err := ocr.admit(ctx, s.quota, "batch"); err != nil {
 		return false, err
 	}
-	if err := caller.PostJSONWithHeaders(ctx, "/v1/documents/parse", map[string]any{
+	reservations, err := s.reserveOCR(ctx, ocr, doc, job.ID)
+	if reason := repo.SpendPause(err); reason != "" {
+		return false, s.deps.Repo.FinishDocumentProcessing(ctx, job, "paused", reason)
+	}
+	if err != nil {
+		return false, err
+	}
+	err = caller.PostJSONWithHeaders(ctx, "/v1/documents/parse", map[string]any{
 		"file_path": source, "page_numbers": []int{page.PageNo},
 		"vision_base_url": os.Getenv("LECTURE_LENS_VISION_BASE_URL"),
 		"vision_model":    os.Getenv("LECTURE_LENS_VISION_MODEL"),
-	}, headers, &result); err != nil {
+	}, headers, &result)
+	s.accountOCR(doc, reservations, result, err)
+	if err != nil {
 		return false, err
 	}
 	if len(result.Pages) != 1 || result.Pages[0].PageNo != page.PageNo {
@@ -312,14 +322,6 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 	nextCheckpoint, _ := json.Marshal(checkpoint)
 	if err := s.deps.Repo.SaveDocumentOCRPage(ctx, job, page, string(nextCheckpoint), guard); err != nil {
 		return false, err
-	}
-	for _, usage := range result.Usage {
-		cost, currency := llm.EstimateCost(usage.Model, usage.PromptTokens, 0, usage.CompletionTokens)
-		_, _ = s.deps.Repo.RecordUsage(ctx, repo.UsageLog{
-			Provider: usage.Provider, Model: usage.Model, FeatureTag: "ppt_vision",
-			CourseID: doc.CourseID, LectureID: doc.LectureID, PromptTokens: usage.PromptTokens,
-			CompletionTokens: usage.CompletionTokens, EstimatedCost: cost, Currency: currency, Status: "ok",
-		})
 	}
 	return true, nil
 }
@@ -361,5 +363,56 @@ func (s *Server) publishJob(job repo.Job) {
 	if job.JobType == repo.DocumentProcessingJob {
 		progress["document_id"] = job.TargetID
 		s.deps.Hub.Publish("document_progress", progress)
+	}
+}
+
+// The legacy worker can try more than one model on a page. Reserve each
+// possible paid attempt before dispatch and release only known unused routes.
+func (s *Server) reserveOCR(ctx context.Context, ocr ocrRequest, doc repo.Document, job string) (map[string]repo.UsageLog, error) {
+	pending := map[string]repo.UsageLog{}
+	for _, t := range ocr.targets {
+		row := repo.UsageLog{Provider: t.route.Provider, Model: t.route.Model, RequestKind: "batch", Capability: "ocr", FeatureTag: "ppt_vision", CourseID: doc.CourseID, LectureID: doc.LectureID, UsageSource: "missing"}
+		if err := llm.ReserveAttempt(ctx, s.deps.Repo, &row, job, 16384, 2400); err != nil {
+			for _, p := range pending {
+				_ = s.deps.Repo.ReleaseUnsent(context.Background(), p.AttemptID)
+			}
+			return nil, err
+		}
+		pending[row.Provider+":"+row.Model] = row
+	}
+	return pending, nil
+}
+func (s *Server) accountOCR(doc repo.Document, pending map[string]repo.UsageLog, result parsedDocumentBatch, workerErr error) {
+	ctx := context.Background()
+	for _, u := range result.Usage {
+		id := u.Provider + ":" + u.Model
+		row, ok := pending[id]
+		if !ok {
+			row = repo.UsageLog{Provider: u.Provider, Model: u.Model, RequestKind: "batch", Capability: "ocr", FeatureTag: "ppt_vision", CourseID: doc.CourseID, LectureID: doc.LectureID}
+		}
+		row.UsageSource = "provider"
+		row.PromptTokens = u.PromptTokens
+		row.CompletionTokens = u.CompletionTokens
+		llm.PriceAttempt(s.deps.Repo, &row)
+		_, _ = s.deps.Repo.RecordUsage(ctx, row)
+		delete(pending, id)
+	}
+	for id, row := range pending {
+		status, attempted := result.OCRAttempts[id]
+		if !attempted && workerErr == nil && len(result.OCRAttempts) > 0 {
+			_ = s.deps.Repo.ReleaseUnsent(ctx, row.AttemptID)
+			continue
+		}
+		if !attempted && row.AttemptID == "" {
+			continue
+		}
+		row.Status = "unknown"
+		if status == 200 {
+			row.Status = "ok"
+		} else if status > 0 {
+			row.Status = fmt.Sprintf("http_%d", status)
+		}
+		llm.PriceAttempt(s.deps.Repo, &row)
+		_, _ = s.deps.Repo.RecordUsage(ctx, row)
 	}
 }

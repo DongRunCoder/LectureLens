@@ -128,6 +128,9 @@ func (s *Server) handleGenerateMockExam(w http.ResponseWriter, r *http.Request) 
 		r.Context(), courseID, body.Title, body.Mode, body.QuestionCount, body.Format, dsKey,
 	)
 	if err != nil {
+		if writeSpendPause(w, err) {
+			return
+		}
 		if errors.Is(err, exam.ErrNoReviewTopics) {
 			writeError(w, http.StatusConflict, "no_review_topics", "当前考点均已掌握且尚未到期。到期后会自动重新加入复习和出题。")
 			return

@@ -39,6 +39,9 @@ func (s *Server) handleRAGIndex(w http.ResponseWriter, r *http.Request) {
 		target = targets[0]
 	}
 	rep, err := s.deps.RAG.RebuildCourseIndexGuarded(r.Context(), courseID, target.APIKey, target.BaseURL, target.Model, guard)
+	if writeSpendPause(w, err) {
+		return
+	}
 	if err != nil {
 		writeCourseResultError(w, err)
 		return

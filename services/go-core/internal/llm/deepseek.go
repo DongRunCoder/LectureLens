@@ -382,6 +382,9 @@ func (c *DeepSeekClient) chat(ctx context.Context, apiKey string, in ChatRequest
 		if errors.As(err, &pe) && (pe.Code == "credential_changed" || pe.Code == "local_simple_mode") {
 			return ChatResponse{}, err
 		}
+		if repo.SpendPause(err) != "" {
+			return ChatResponse{}, err
+		}
 		if errors.Is(err, secrets.ErrChatCredentialsChanged) || errors.Is(err, secrets.ErrEmbeddingCredentialsChanged) || errors.Is(err, repo.ErrResultInputsChanged) {
 			return ChatResponse{}, err
 		}
@@ -549,6 +552,9 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 	row := repo.UsageLog{Provider: target.Provider, Model: model, FeatureTag: in.FeatureTag, CourseID: in.CourseID, LectureID: in.LectureID, Capability: target.route(requestedModel, in.FeatureTag).Capability, RequestKind: UsageKind(ctx, in.FeatureTag), UsageSource: "missing"}
 	if target.local() {
 		row.UsageSource = "local"
+	}
+	if err := ReserveAttempt(ctx, c.repo, &row, in.CourseID, int64(len(bodyBytes)+256), int64(maxTok)); err != nil {
+		return ChatResponse{}, err
 	}
 	captureUsage := func() {
 		if secrets.SafeModel(parsed.Model) && !strings.Contains(parsed.Model, target.APIKey) {

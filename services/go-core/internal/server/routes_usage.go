@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 const qwenBillingConsoleURL = "https://bailian.console.aliyun.com/"
 
 func (s *Server) registerUsageRoutes() {
+	s.mux.HandleFunc("PUT /api/v1/usage/budget", s.requireAuth(s.handleUsageBudget))
 	s.mux.HandleFunc("GET /api/v1/usage/summary", s.requireAuth(s.handleUsageSummary))
 	s.mux.HandleFunc("GET /api/v1/usage/balance", s.requireAuth(s.handleUsageBalance))
 	s.mux.HandleFunc("POST /api/v1/providers/test", s.requireAuth(s.handleProviderTest))
@@ -140,4 +142,44 @@ func (s *Server) embeddingClient() *rag.EmbeddingClient {
 		return s.deps.RAG.Embedder()
 	}
 	return rag.NewEmbeddingClient(s.deps.Repo)
+}
+
+func writeSpendPause(w http.ResponseWriter, err error) bool {
+	if reason := repo.SpendPause(err); reason != "" {
+		writeError(w, 409, reason, "后台任务已暂停，请检查本月预算和模型费率。")
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleUsageBudget(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		MonthlyHard *float64          `json:"monthly_hard_cny"`
+		MonthlySoft float64           `json:"monthly_soft_cny"`
+		DailyHard   float64           `json:"daily_hard_cny"`
+		Rates       []repo.CustomRate `json:"custom_rates"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil || body.MonthlyHard == nil || decoder.Decode(new(any)) != io.EOF {
+		writeError(w, 400, "invalid_budget", "请输入月度上限，填写 0 可关闭。")
+		return
+	}
+	for _, rate := range body.Rates {
+		if !secrets.SafeModel(rate.Model) || secrets.LooksLikeSecret(rate.Model) {
+			writeError(w, 400, "invalid_model", "模型名称无效。")
+			return
+		}
+	}
+	cfg := repo.BudgetConfig{MonthlyHardCNY: *body.MonthlyHard, MonthlySoftCNY: body.MonthlySoft, DailyHardCNY: body.DailyHard, CustomRates: body.Rates}
+	if err := s.deps.Repo.SetBudget(r.Context(), cfg); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	guard, err := s.deps.Repo.SpendGuard(r.Context())
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, 200, guard)
 }

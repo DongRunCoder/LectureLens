@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 	"strings"
 	"time"
 
@@ -108,6 +109,18 @@ func (n *node) chat(reason bool, system string, input, output any) error {
 	n.reserved = reserve
 	span := n.run.StartSpan("llm", n.step.Name, "", map[string]string{"model": model})
 	response, err := n.client.ChatComplete(n.ctx, key, llm.ChatRequest{FeatureTag: "sprint_" + n.step.Name, CourseID: n.CourseID, Model: model, JSONMode: true, SingleAttempt: true, MaxTokens: limit, CheckCredential: n.check, Messages: []llm.ChatMessage{{Role: "system", Content: system}, {Role: "user", Content: data}}})
+	if repo.SpendPause(err) != "" {
+		// The provider was not called. Revert only this Sprint reservation.
+		span.End(n.ctx, "paused", nil, 0)
+		undo, stop := context.WithTimeout(context.WithoutCancel(n.ctx), 3*time.Second)
+		defer stop()
+		if undoErr := n.store.WriteDurableTx(undo, func(tx *sql.Tx) error {
+			return changed(tx.ExecContext(undo, `UPDATE workflow_runs SET llm_calls=max(0,llm_calls-1),cost_usd=max(0,cost_usd-?) WHERE id=? AND generation=?`, reserve, n.ID, n.Generation))
+		}); undoErr != nil {
+			return undoErr
+		}
+		return err
+	}
 	if err != nil || n.check() != nil {
 		span.End(n.ctx, "error", nil, 0)
 		return errModel

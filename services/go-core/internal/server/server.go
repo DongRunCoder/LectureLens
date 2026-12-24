@@ -312,6 +312,11 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	dbHealth := s.deps.Store.HealthCheck(ctx)
 	s.refreshLocal(ctx, false)
 	courses, err := s.deps.Repo.ListCourses(ctx)
+	spend, spendErr := s.deps.Repo.SpendGuard(ctx)
+	if spendErr != nil {
+		spend.Paused = true
+		spend.PauseReason = repo.ErrBudgetUnavailable.Error()
+	}
 	providers := s.deps.Vault.Status()
 	health := s.routeHealth()
 	cfg := s.deps.Vault.Settings()
@@ -322,13 +327,13 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		workerStatus = worker.Status{State: "disabled"}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":               Version,
-		"db":                    dbHealth,
-		"worker":                workerStatus,
-		"providers":             providers,
-		"features":              features,
-		"routes_health":         health,
-		"routing_settings":      cfg,
+		"version":          Version,
+		"db":               dbHealth,
+		"worker":           workerStatus,
+		"providers":        providers,
+		"features":         features,
+		"routes_health":    health,
+		"routing_settings": cfg, "spend_guard": spend,
 		"effective_models":      effectiveModels(cfg, health),
 		"deepseek_ocr_disabled": cfg.DeepSeekOCRModel != "",
 		"local_llm":             s.deps.Vault.LocalInfo(),
