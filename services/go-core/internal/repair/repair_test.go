@@ -301,3 +301,24 @@ func TestRepairPausesWithAudioIntactAndResumesOnlyIncompletePages(t *testing.T) 
 	}
 	assertAudioIntact()
 }
+
+func TestGuardCriticalChangesInLongAndShortStatements(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"not convex", "convex"}, {"minimize", "maximize"}, {"x ≤ 2", "x > 2"}, {"x < 3", "x <= 3"},
+		{"1e-8", "1e-9"}, {"-12.5%", "12.5%"}, {"x=3 and y=4", "x=4 and y=3"},
+		{"decreasing", "increasing"}, {"不大于", "大于"}, {"not convex and smooth", "convex and not smooth"},
+		{"x > 1 and y < 1", "x < 1 and y > 1"}, {"negative", "positive"}, {"isn’t zero", "is zero"},
+	} {
+		for _, prefix := range []string{"", "For the optimization case we have seen the following first order condition in the lecture on Monday "} {
+			result := EvaluateRepair(prefix+pair[0], prefix+pair[1], .99, nil)
+			if !result.NeedsReview || result.Confidence >= .7 {
+				t.Errorf("%v accepted", pair)
+			}
+		}
+	}
+	for _, pair := range [][2]string{{"x ≤ 1.00", "x<=1"}, {"1e-3", "0.001"}, {"−42", "-42.0"}, {"x ≥ 1", "x \\geq 1.0"}, {"1,000", "1000"}, {"3.5%", "3.50%"}} {
+		if out := EvaluateRepair(pair[0], pair[1], .97, nil); out.NeedsReview {
+			t.Errorf("equivalent %v: %+v", pair, out)
+		}
+	}
+}
