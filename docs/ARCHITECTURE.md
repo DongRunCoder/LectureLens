@@ -1,6 +1,6 @@
 # LectureLens Technical Architecture
 
-> **Version**: `0.3.1` · **SQLite Schema**: `v30` · **Runtime**: Electron + React 19 + Go 1.24 + Python 3.12
+> **Version**: `0.3.2` · **SQLite Schema**: `v30` · **Runtime**: Electron + React 19 + Go 1.24 + Python 3.12
 
 LectureLens is a **local-first, three-process desktop AI workbench** designed to deliver sub-second bilingual lecture assistance, verifiable STEM tutoring, and production-grade multi-agent workflows without locking student data into a cloud SaaS.
 

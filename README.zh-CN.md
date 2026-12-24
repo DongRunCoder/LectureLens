@@ -9,7 +9,7 @@
 [English](./README.md) | **简体中文**
 
 [![CI](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml/badge.svg)](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v0.3.1-2563eb)](https://github.com/DongRunCoder/LectureLens/releases)
+[![Release](https://img.shields.io/badge/Release-v0.3.2-2563eb)](https://github.com/DongRunCoder/LectureLens/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569)
 ![Stack](https://img.shields.io/badge/Stack-Electron%20%7C%20React%2019%20%7C%20Go%20%7C%20Python-0ea5e9)
@@ -222,7 +222,7 @@ codex mcp add lecturelens -- "<路径>/lecture-lens-core" --mcp-stdio --data-dir
 <details>
 <summary><strong>数据库迁移与历史版本说明</strong></summary>
 
-- 当前源码版本 **`0.3.1`** · SQLite 结构 **`v30`**（可通过 `GET /api/v1/system/status` 核对运行版本、功能开关、路由熔断健康度与本机模型探测结果）。
+- 当前源码版本 **`0.3.2`** · SQLite 结构 **`v30`**（可通过 `GET /api/v1/system/status` 核对运行版本、功能开关、路由熔断健康度与本机模型探测结果）。
 - 从早期结构（`v5` / `v7` / `v8`）升级：旧版无端点归属的向量缓存会在升级时安全清理（原始课件与转写完整保留，可在 **AI 导师与图谱** 一键重建）；精修确认按修订版本绑定；跨课复习提示按课程独立保存。
 - 早期演示原型基线归档在分支 `archive/anna-demo` 及标签 `v0.1.0` / `v0.1.1`。
 

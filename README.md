@@ -9,7 +9,7 @@
 **English** | [简体中文](./README.zh-CN.md)
 
 [![CI](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml/badge.svg)](https://github.com/DongRunCoder/LectureLens/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v0.3.1-2563eb)](https://github.com/DongRunCoder/LectureLens/releases)
+[![Release](https://img.shields.io/badge/Release-v0.3.2-2563eb)](https://github.com/DongRunCoder/LectureLens/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569)
 ![Stack](https://img.shields.io/badge/Stack-Electron%20%7C%20React%2019%20%7C%20Go%20%7C%20Python-0ea5e9)
@@ -222,7 +222,7 @@ Copy the exact OS-specific command and `config.toml` block—and run a live stdi
 <details>
 <summary><strong>Schema Migration & Legacy History Notes</strong></summary>
 
-- Current source version: **`0.3.1`** · SQLite schema **`v30`** (inspect live runtime capabilities via `GET /api/v1/system/status`).
+- Current source version: **`0.3.2`** · SQLite schema **`v30`** (inspect live runtime capabilities via `GET /api/v1/system/status`).
 - Upgrading from early schemas (`v5` / `v7` / `v8`): legacy unattributed vector caches are cleared cleanly while preserving all source slides/transcripts (rebuild cloud vectors from **AI Tutor & Graph**); repaired transcript approvals are version-bound per revision; cross-course transfer hints are tracked independently per course.
 - The original demo baseline is archived on branch `archive/anna-demo` (`v0.1.0` / `v0.1.1`).
 
