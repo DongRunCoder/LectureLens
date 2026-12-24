@@ -528,6 +528,46 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 	if in.emit != nil {
 		req.Header.Set("Accept", "text/event-stream")
 	}
+	var parsed completion
+	row := repo.UsageLog{Provider: target.Provider, Model: model, FeatureTag: in.FeatureTag, CourseID: in.CourseID, LectureID: in.LectureID, Capability: target.route(requestedModel, in.FeatureTag).Capability, RequestKind: UsageKind(ctx, in.FeatureTag), UsageSource: "missing"}
+	if target.local() {
+		row.UsageSource = "local"
+	}
+	captureUsage := func() {
+		if secrets.SafeModel(parsed.Model) && !strings.Contains(parsed.Model, target.APIKey) {
+			row.Model = parsed.Model
+		}
+		if u := parsed.Usage; u != nil {
+			if !target.local() {
+				row.UsageSource = "provider"
+			}
+			row.PromptTokens = max(0, u.PromptTokens)
+			row.CompletionTokens = max(0, u.CompletionTokens)
+			row.ReasoningTokens = min(row.CompletionTokens, max(0, u.CompletionTokensDetails.ReasoningTokens))
+			hit := u.PromptCacheHitTokens
+			if hit == 0 {
+				hit = u.PromptTokensDetails.CachedTokens
+			}
+			row.CacheHitTokens = min(row.PromptTokens, max(0, hit))
+		}
+		PriceAttempt(c.repo, &row)
+	}
+	defer func() {
+		if c.repo == nil {
+			return
+		}
+		row.LatencyMS = time.Since(start).Milliseconds()
+		if failure != nil {
+			captureUsage()
+			row.Status = Failed(failure).DegradedReason
+			if code := timeoutCode(reqCtx); code != "" {
+				row.Status = code
+			} else if ctx.Err() != nil {
+				row.Status = "cancelled"
+			}
+		}
+		_, _ = c.repo.RecordUsage(context.Background(), row)
+	}()
 	resp, err := c.send(req, target)
 	received()
 	if err != nil {
@@ -540,13 +580,7 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 		if code := timeoutCode(reqCtx); code != "" {
 			errCode = code
 		}
-		if c.repo != nil {
-			_, _ = c.repo.RecordUsage(context.Background(), repo.UsageLog{
-				Provider: target.Provider, Model: model, FeatureTag: in.FeatureTag,
-				CourseID: in.CourseID, LectureID: in.LectureID,
-				LatencyMS: time.Since(start).Milliseconds(), Status: errCode,
-			})
-		}
+
 		return ChatResponse{}, &ProviderError{Code: errCode, Message: "连接 " + target.Label + " 接口失败", Status: http.StatusBadGateway}
 	}
 	if in.CheckCredential != nil {
@@ -560,21 +594,14 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 		return ChatResponse{}, &ProviderError{Code: "credential_changed", Message: "服务商密钥已撤销或更新。", Status: 400}
 	}
 	defer resp.Body.Close()
-	latency := time.Since(start).Milliseconds()
 
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		perr := classifyHTTPStatus(target.Label, resp.StatusCode, ExtractUpstreamError(bytes.ReplaceAll(errBody, []byte(target.APIKey), []byte("***"))))
-		if c.repo != nil {
-			_, _ = c.repo.RecordUsage(context.Background(), repo.UsageLog{
-				Provider: target.Provider, Model: model, FeatureTag: in.FeatureTag,
-				CourseID: in.CourseID, LectureID: in.LectureID, LatencyMS: latency, Status: perr.Code,
-			})
-		}
+
 		return ChatResponse{}, perr
 	}
 
-	var parsed completion
 	if in.emit != nil && (target.Provider == "ollama" || !strings.Contains(resp.Header.Get("Content-Type"), "application/json")) {
 		parsed, err = readStream(reqCtx, resp.Body, target.Provider == "ollama", in.emit)
 		if err != nil {
@@ -603,45 +630,15 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 	if err != nil || len(parsed.Choices) == 0 {
 		return ChatResponse{}, &ProviderError{Code: "invalid_response", Message: target.Label + " 返回了无效的响应格式。", Status: http.StatusBadGateway}
 	}
-	latency = time.Since(start).Milliseconds()
-
-	usedModel := parsed.Model
-	if !secrets.SafeModel(usedModel) || strings.Contains(usedModel, target.APIKey) {
-		usedModel = model
-	}
-	if parsed.Usage == nil {
-		parsed.Usage = &completionUsage{}
-	}
-	cacheHitTokens := parsed.Usage.PromptCacheHitTokens
-	if cacheHitTokens == 0 {
-		cacheHitTokens = parsed.Usage.PromptTokensDetails.CachedTokens
-	}
-	cost, currency := EstimateCost(usedModel, parsed.Usage.PromptTokens, cacheHitTokens, parsed.Usage.CompletionTokens)
-	if target.local() {
-		cost = 0
-	}
+	captureUsage()
 	out := ChatResponse{
 		Content:          parsed.Choices[0].Message.Content,
 		ReasoningContent: parsed.Choices[0].Message.ReasoningContent,
 		ToolCalls:        parsed.Choices[0].Message.ToolCalls,
 		FinishReason:     parsed.Choices[0].FinishReason,
 		Provider:         target.Provider,
-		Model:            usedModel,
-		PromptTokens:     parsed.Usage.PromptTokens,
-		CacheHitTokens:   cacheHitTokens,
-		CompletionTokens: parsed.Usage.CompletionTokens,
-		ReasoningTokens:  parsed.Usage.CompletionTokensDetails.ReasoningTokens,
-		EstimatedCost:    cost,
-		Currency:         currency,
-	}
-	if c.repo != nil {
-		_, _ = c.repo.RecordUsage(context.Background(), repo.UsageLog{
-			Provider: target.Provider, Model: usedModel, FeatureTag: in.FeatureTag,
-			CourseID: in.CourseID, LectureID: in.LectureID,
-			PromptTokens: out.PromptTokens, CacheHitTokens: out.CacheHitTokens,
-			CompletionTokens: out.CompletionTokens, ReasoningTokens: out.ReasoningTokens,
-			EstimatedCost: cost, Currency: currency, LatencyMS: latency, Status: "ok",
-		})
+		Model:            row.Model, PromptTokens: row.PromptTokens, CacheHitTokens: row.CacheHitTokens, CompletionTokens: row.CompletionTokens, ReasoningTokens: row.ReasoningTokens,
+		EstimatedCost: UsageUSD(row), Currency: "USD",
 	}
 	return out, nil
 }

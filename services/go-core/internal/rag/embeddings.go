@@ -180,23 +180,29 @@ func (c *EmbeddingClient) embedBatch(ctx context.Context, apiKey, baseURL, model
 		return EmbedResult{}, errors.New("编码模型密钥或端点已撤销或更新。")
 	}
 
+	row := repo.UsageLog{Provider: provCode, Model: llm.ScrubSecrets(model), FeatureTag: "rag_embed", Capability: "embedding", RequestKind: llm.UsageKind(ctx, "rag_embed"), CourseID: courseID, Status: "network_error", UsageSource: "missing"}
 	resp, err := c.breaker.Do(c.httpClient, req, embeddingRoute(endpoint, model), apiKey)
+	if c.repo != nil && !errors.Is(err, llm.ErrCircuitOpen) {
+		defer func() {
+			row.LatencyMS = time.Since(start).Milliseconds()
+			if row.Status == "network_error" && ctx.Err() != nil {
+				row.Status = "cancelled"
+			}
+			llm.PriceAttempt(c.repo, &row)
+			_, _ = c.repo.RecordUsage(context.Background(), row)
+		}()
+	}
 	if err != nil {
 		return EmbedResult{}, fmt.Errorf("%s 网络请求失败或端点正在冷却", provLabel)
 	}
 	defer resp.Body.Close()
-	latency := time.Since(start).Milliseconds()
+	row.Status = "invalid_response"
 
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		detail := llm.ExtractUpstreamError(bytes.ReplaceAll(errBody, []byte(apiKey), []byte("***")))
 		safeModel := llm.ScrubSecrets(model)
-		if c.repo != nil {
-			_, _ = c.repo.RecordUsage(context.Background(), repo.UsageLog{
-				Provider: provCode, Model: safeModel, FeatureTag: "rag_embed",
-				CourseID: courseID, LatencyMS: latency, Status: fmt.Sprintf("http_%d", resp.StatusCode),
-			})
-		}
+		row.Status = fmt.Sprintf("http_%d", resp.StatusCode)
 		if detail != "" {
 			return EmbedResult{}, fmt.Errorf("%s(%s) HTTP %d: %s", provLabel, safeModel, resp.StatusCode, detail)
 		}
@@ -246,17 +252,13 @@ func (c *EmbeddingClient) embedBatch(ctx context.Context, apiKey, baseURL, model
 	if !secrets.SafeModel(usedModel) || strings.Contains(usedModel, apiKey) {
 		usedModel = model
 	}
-	cost, currency := llm.EstimateCost(usedModel, tokens, 0, 0)
-	status := "ok"
-	if !valid {
-		status = "invalid_response"
+	row.Model = usedModel
+	row.PromptTokens = tokens
+	if tokens > 0 {
+		row.UsageSource = "provider"
 	}
-	if c.repo != nil {
-		_, _ = c.repo.RecordUsage(context.Background(), repo.UsageLog{
-			Provider: provCode, Model: usedModel, FeatureTag: "rag_embed",
-			CourseID: courseID, PromptTokens: tokens, EstimatedCost: cost,
-			Currency: currency, LatencyMS: latency, Status: status,
-		})
+	if valid {
+		row.Status = "ok"
 	}
 	if !valid {
 		return EmbedResult{PromptTokens: tokens, Model: usedModel}, fmt.Errorf("%s 返回了无效向量（缺失、重复或维度不一致）", provLabel)
@@ -531,6 +533,7 @@ func (e *Engine) indexCourse(ctx context.Context, courseID, apiKey, baseURL, mod
 }
 
 func (e *Engine) indexCourseWithTarget(ctx context.Context, run embeddingRun, candidates []indexCandidate, target EmbeddingRouteTarget, refresh bool, guard embeddingGuard) (IndexReport, error) {
+	ctx = llm.WithUsageKind(ctx, "batch")
 	courseID := run.courseID
 	rep := IndexReport{
 		CourseID:   courseID,

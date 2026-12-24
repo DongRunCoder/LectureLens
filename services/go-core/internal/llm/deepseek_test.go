@@ -133,3 +133,39 @@ func TestExplicitModelIsNeverRenamed(t *testing.T) {
 		}
 	}
 }
+
+func TestUsageKeepsPaidInvalidResponseAndRetry(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	r := repo.New(store)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer first" {
+			w.Write([]byte(`{"usage":{"prompt_tokens":1000}}`))
+			return
+		}
+		w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+	c := NewDeepSeekClient(srv.URL, r)
+	c.SetChainResolver(func(string) []ChatRouteTarget {
+		return []ChatRouteTarget{
+			{Provider: "qwen", Model: "deepseek-v4.1-flash", BaseURL: srv.URL, APIKey: "first"},
+			{Provider: "siliconflow", Model: "unknown", BaseURL: srv.URL, APIKey: "second"},
+		}
+	})
+	if _, err := c.ChatComplete(t.Context(), "key", ChatRequest{Model: "deepseek-chat", FeatureTag: "live_translate", Messages: []ChatMessage{{Role: "user", Content: "hello"}}}); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := r.GetUsageSummary(t.Context(), "")
+	if err != nil || len(sum.Recent) != 2 || sum.Recent[0].AttemptID == sum.Recent[1].AttemptID {
+		t.Fatal(sum, err)
+	}
+	for _, row := range sum.Recent {
+		if row.RequestKind != "realtime" || (row.Provider == "qwen" && (row.EstimatedCost != .002 || row.Currency != "CNY" || row.Status != "invalid_response")) || (row.Provider == "siliconflow" && (row.UsageSource != "missing" || row.Status != "ok")) {
+			t.Fatal(row)
+		}
+	}
+}

@@ -125,10 +125,12 @@ func (b *Breaker) Begin(k Route, credential string) func(int) {
 
 // Do handles non-streaming HTTP routes. A canceled caller does not count
 // against the upstream, but a network timeout does.
+var ErrCircuitOpen = errors.New("endpoint cooling down")
+
 func (b *Breaker) Do(client *http.Client, req *http.Request, route Route, credential string) (*http.Response, error) {
 	finish := b.Begin(route, credential)
 	if finish == nil {
-		return nil, errors.New("endpoint cooling down")
+		return nil, ErrCircuitOpen
 	}
 	resp, err := client.Do(req)
 	switch {

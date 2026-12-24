@@ -170,6 +170,15 @@ export interface BreakdownItem {
 }
 
 export interface UsageLogRow {
+  audio_seconds?: number;
+  attempt_id?: string;
+  capability?: string;
+  request_kind?: string;
+  is_probe?: boolean;
+  usage_source?: string;
+  price_status?: string;
+  rate_source?: string;
+  rate_version?: string;
   id: string;
   provider: string;
   model: string;

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -59,7 +60,8 @@ type Bookmark struct {
 }
 
 type Repository struct {
-	store *db.Store
+	usageFailures atomic.Uint64
+	store         *db.Store
 }
 
 func New(store *db.Store) *Repository {

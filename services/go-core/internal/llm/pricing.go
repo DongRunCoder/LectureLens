@@ -1,6 +1,10 @@
 package llm
 
 import (
+	"context"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
+	"math"
+	"regexp"
 	"strings"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
@@ -14,16 +18,14 @@ type ModelRate struct {
 	Currency            string
 }
 
-const referenceCNYPerUSD = 7.0
-
 // Reference Beijing DashScope and SiliconFlow peak list rates for DeepSeek V4.1 Flash.
 // https://help.aliyun.com/zh/model-studio/deepseek-v4-1-flash
 // https://www.siliconflow.cn/pricing
 var deepSeekFlashChinaPeakRate = ModelRate{
-	InputCacheHitPer1M:  0.04 / referenceCNYPerUSD,
-	InputCacheMissPer1M: 2 / referenceCNYPerUSD,
-	OutputPer1M:         8 / referenceCNYPerUSD,
-	Currency:            "USD",
+	InputCacheHitPer1M:  0.04,
+	InputCacheMissPer1M: 2,
+	OutputPer1M:         8,
+	Currency:            "CNY",
 }
 
 var defaultRates = map[string]ModelRate{
@@ -44,85 +46,125 @@ var defaultRates = map[string]ModelRate{
 	},
 	secrets.DefaultDashScopeChatModel:                    deepSeekFlashChinaPeakRate,
 	strings.ToLower(secrets.DefaultSiliconFlowChatModel): deepSeekFlashChinaPeakRate,
-	// Reference Alibaba Cloud DashScope Qwen-VL rates (USD equivalent per 1M tokens).
-	"qwen-vl-plus": {
-		InputCacheHitPer1M:  0.21,
-		InputCacheMissPer1M: 0.21,
-		OutputPer1M:         0.63,
-		Currency:            "USD",
-	},
-	"qwen-vl-max": {
-		InputCacheHitPer1M:  0.42,
-		InputCacheMissPer1M: 0.42,
-		OutputPer1M:         1.26,
-		Currency:            "USD",
-	},
-	// Reference Cloud Embedding rates (USD per 1M input tokens).
-	"text-embedding-v3": {
-		InputCacheHitPer1M:  0.07,
-		InputCacheMissPer1M: 0.07,
-		OutputPer1M:         0,
-		Currency:            "USD",
-	},
-	"text-embedding-v4": {
-		InputCacheHitPer1M:  0.07,
-		InputCacheMissPer1M: 0.07,
-		OutputPer1M:         0,
-		Currency:            "USD",
-	},
-	"text-embedding-3-small": {
-		InputCacheHitPer1M:  0.02,
-		InputCacheMissPer1M: 0.02,
-		OutputPer1M:         0,
-		Currency:            "USD",
-	},
-	"baai/bge-m3": {
-		InputCacheHitPer1M:  0.01,
-		InputCacheMissPer1M: 0.01,
-		OutputPer1M:         0,
-		Currency:            "USD",
-	},
-	"deepseek-ai/deepseek-ocr": {
-		InputCacheHitPer1M:  0.10,
-		InputCacheMissPer1M: 0.10,
-		OutputPer1M:         0.30,
-		Currency:            "USD",
-	},
+	// https://help.aliyun.com/zh/model-studio/model-pricing (Beijing)
+	"text-embedding-v3": {.5, .5, 0, "CNY"},
+	"text-embedding-v4": {.5, .5, 0, "CNY"},
+	"gte-rerank-v2":     {.8, .8, 0, "CNY"},
+	// Standard (non-Pro) models listed at https://www.siliconflow.cn/pricing
+	"baai/bge-m3":             {0, 0, 0, "CNY"},
+	"baai/bge-reranker-v2-m3": {0, 0, 0, "CNY"},
+	// International reference only. https://www.siliconflow.com/models/qwen3-vl-8b-instruct
+	"qwen/qwen3-vl-8b-instruct": {.18, .18, .68, "USD"},
+	// Legacy USD reference estimates, not verified invoice prices.
+	"qwen-vl-plus":             {.21, .21, .63, "USD"},
+	"qwen-vl-max":              {.42, .42, 1.26, "USD"},
+	"text-embedding-3-small":   {.02, .02, 0, "USD"},
+	"deepseek-ai/deepseek-ocr": {.10, .10, .30, "USD"},
+}
+
+var datedModel = regexp.MustCompile(`-[0-9]{4}$`)
+
+func tokenRate(model string) (ModelRate, bool) {
+	key := strings.ToLower(strings.TrimSpace(model))
+	if parent := datedModel.ReplaceAllString(key, ""); parent == secrets.DefaultDashScopeChatModel || parent == strings.ToLower(secrets.DefaultSiliconFlowChatModel) {
+		key = parent
+	}
+	rate, ok := defaultRates[key]
+	return rate, ok
 }
 
 func EstimateCost(model string, promptTokens, cacheHitTokens, completionTokens int64) (float64, string) {
-	key := strings.ToLower(strings.TrimSpace(model))
-	rate, ok := defaultRates[key]
+	rate, ok := tokenRate(model)
 	if !ok {
-		switch {
-		case strings.HasPrefix(key, secrets.DefaultDashScopeChatModel+"-") ||
-			strings.HasPrefix(key, strings.ToLower(secrets.DefaultSiliconFlowChatModel)+"-"):
-			rate = deepSeekFlashChinaPeakRate
-		case strings.Contains(key, "reasoner") || strings.Contains(key, "deepseek-r1"):
-			rate = defaultRates["deepseek-reasoner"]
-		case strings.Contains(key, "deepseek-ocr"):
-			rate = defaultRates["deepseek-ai/deepseek-ocr"]
-		case strings.Contains(key, "deepseek"):
-			rate = defaultRates["deepseek-chat"]
-		case strings.Contains(key, "bge") || strings.Contains(key, "embedding"):
-			rate = defaultRates["text-embedding-v3"]
-		case strings.Contains(key, "qwen") && strings.Contains(key, "max"):
-			rate = defaultRates["qwen-vl-max"]
-		case strings.Contains(key, "qwen"):
-			rate = defaultRates["qwen-vl-plus"]
-		default:
-			rate = defaultRates["deepseek-chat"]
-		}
+		return 0, ""
 	}
-	if cacheHitTokens < 0 {
-		cacheHitTokens = 0
-	}
-	if cacheHitTokens > promptTokens {
-		cacheHitTokens = promptTokens
-	}
+	return rate.cost(promptTokens, cacheHitTokens, completionTokens), rate.Currency
+}
+
+func (rate ModelRate) cost(promptTokens, cacheHitTokens, completionTokens int64) float64 {
+	promptTokens = max(0, promptTokens)
+	completionTokens = max(0, completionTokens)
+	cacheHitTokens = min(promptTokens, max(0, cacheHitTokens))
 	missTokens := promptTokens - cacheHitTokens
 	cost := (float64(cacheHitTokens)*rate.InputCacheHitPer1M +
 		float64(missTokens)*rate.InputCacheMissPer1M +
 		float64(completionTokens)*rate.OutputPer1M) / 1_000_000.0
-	return cost, rate.Currency
+	return cost
+}
+
+func (rate ModelRate) Valid() bool {
+	for _, v := range []float64{rate.InputCacheHitPer1M, rate.InputCacheMissPer1M, rate.OutputPer1M} {
+		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return false
+		}
+	}
+	return rate.Currency == "USD" || rate.Currency == "CNY"
+}
+
+func PriceUsage(row *repo.UsageLog, custom *ModelRate) {
+	row.EstimatedCost, row.Currency, row.RateSource, row.RateVersion = 0, "", "", ""
+	if row.UsageSource == "local" || row.IsProbe {
+		row.PriceStatus = "local"
+		if row.IsProbe {
+			row.PriceStatus = "probe"
+		}
+		return
+	}
+	rate, ok := tokenRate(row.Model)
+	if custom != nil && custom.Valid() {
+		rate, ok = *custom, true
+		row.RateSource = "custom"
+	} else if row.Provider == "custom" || row.Provider == "embedding" || custom != nil || !ok {
+		row.PriceStatus = "unknown_rate"
+		return
+	} else {
+		row.RateSource = "reference"
+	}
+	row.RateVersion = "rates-v1"
+	row.Currency = rate.Currency
+	if row.UsageSource == "missing" && (rate.InputCacheMissPer1M > 0 || rate.InputCacheHitPer1M > 0 || rate.OutputPer1M > 0) {
+		row.PriceStatus = "missing_usage"
+		return
+	}
+	row.EstimatedCost = rate.cost(row.PromptTokens, row.CacheHitTokens, row.CompletionTokens)
+	row.PriceStatus = "estimated"
+}
+
+// Keep existing per-call workflow budgets and traces in USD. The ledger
+// stores the unconverted amount for currency-aware reporting.
+func UsageUSD(row repo.UsageLog) float64 {
+	return repo.ToUSD(row.Currency, row.EstimatedCost)
+}
+
+type usageKindKey struct{}
+
+func WithUsageKind(ctx context.Context, kind string) context.Context {
+	return context.WithValue(ctx, usageKindKey{}, kind)
+}
+func UsageKind(ctx context.Context, feature string) string {
+	if kind, _ := ctx.Value(usageKindKey{}).(string); kind != "" {
+		return kind
+	}
+	switch feature {
+	case "live_translate", "live_catchup", "live_outline_radar":
+		return "realtime"
+	case "ppt_repair", "exam_predict_reasoner", "exam_predict_chat", "vision_ocr":
+		return "batch"
+	}
+	return "interactive"
+}
+
+// PriceAttempt is independent of business validation. A malformed response
+// can still carry billable tokens.
+func PriceAttempt(r *repo.Repository, row *repo.UsageLog) {
+	row.IsProbe = row.RequestKind == "probe"
+	if r != nil && (row.Provider == "custom" || row.Provider == "embedding") {
+		hit, miss, out, cur, version, err := r.UsageRate(context.Background(), row.Provider, row.Model)
+		if err == nil {
+			PriceUsage(row, &ModelRate{hit, miss, out, cur})
+			row.RateVersion = version
+			return
+		}
+	}
+	PriceUsage(row, nil)
 }

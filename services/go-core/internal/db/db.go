@@ -20,6 +20,9 @@ import (
 //go:embed workflow_v22.sql
 var workflowSchema string
 
+//go:embed usage_v25.sql
+var usageSchema string
+
 //go:embed jobs_v24.sql
 var jobsSchema string
 
@@ -80,7 +83,7 @@ var ragAccentSchema string
 //go:embed context_v21.sql
 var contextSchema string
 
-const currentSchemaVersion = 24
+const currentSchemaVersion = 25
 
 // CurrentSchemaVersion is the newest schema this build can open and migrate.
 const CurrentSchemaVersion = currentSchemaVersion
@@ -174,6 +177,14 @@ func applyAdditiveMigrations(ctx context.Context, conn *sql.Conn) error {
 		column string
 		ddl    string
 	}{
+		{"api_usage_logs", "attempt_id", `ALTER TABLE api_usage_logs ADD COLUMN attempt_id TEXT`},
+		{"api_usage_logs", "capability", `ALTER TABLE api_usage_logs ADD COLUMN capability TEXT NOT NULL DEFAULT 'unknown'`},
+		{"api_usage_logs", "request_kind", `ALTER TABLE api_usage_logs ADD COLUMN request_kind TEXT NOT NULL DEFAULT 'unknown'`},
+		{"api_usage_logs", "is_probe", `ALTER TABLE api_usage_logs ADD COLUMN is_probe INTEGER NOT NULL DEFAULT 0`},
+		{"api_usage_logs", "usage_source", `ALTER TABLE api_usage_logs ADD COLUMN usage_source TEXT NOT NULL DEFAULT 'unknown'`},
+		{"api_usage_logs", "price_status", `ALTER TABLE api_usage_logs ADD COLUMN price_status TEXT NOT NULL DEFAULT 'unknown'`},
+		{"api_usage_logs", "rate_source", `ALTER TABLE api_usage_logs ADD COLUMN rate_source TEXT NOT NULL DEFAULT 'unknown'`},
+		{"api_usage_logs", "rate_version", `ALTER TABLE api_usage_logs ADD COLUMN rate_version TEXT NOT NULL DEFAULT 'unknown'`},
 		{"jobs", "generation", `ALTER TABLE jobs ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`},
 		{"jobs", "lease_until_ms", `ALTER TABLE jobs ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0`},
 		{"jobs", "retry_at_ms", `ALTER TABLE jobs ADD COLUMN retry_at_ms INTEGER NOT NULL DEFAULT 0`},

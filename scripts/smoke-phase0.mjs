@@ -73,7 +73,7 @@ try {
   assert.equal(status.db.ok, true, 'SQLite DB must be healthy');
   assert.equal(status.db.journal_mode, 'wal', 'SQLite must run in WAL mode');
   assert.equal(status.db.fts5_enabled, true, 'SQLite FTS5 must be enabled');
-  assert.equal(status.db.schema_version, 24);
+  assert.equal(status.db.schema_version, 25);
   assert.equal(status.version, require(join(ROOT, 'package.json')).version);
   assert.equal(status.worker.version, status.version, 'Worker banner must match the Core build');
   for (const feature of ['streaming_llm', 'deepgram_live', 'circuit_breaker', 'local_ollama',
