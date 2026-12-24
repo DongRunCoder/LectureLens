@@ -296,3 +296,81 @@ def test_extract_keywords_strips_instructor_campus_and_generic_unigrams() -> Non
     for noise in ("yuantian", "miao", "antoni", "chan", "dong", "guan", "dong guan", "learning", "methods"):
         assert noise not in kws, f"noise {noise!r} leaked into keywords: {kws}"
     assert any("support vector" in k or "kernel density" in k for k in kws), f"expected ML phrase in {kws}"
+
+
+def test_global_index_batched_selection_and_graphics(tmp_path, monkeypatch):
+    from app.documents import parse_document, _looks_like_math_corruption
+    path = tmp_path / "builds.pdf"
+    with pymupdf.open() as doc:
+        for n in range(19):
+            page = doc.new_page()
+            title = str(chr(65 + n)) + " basic algorithm"
+            if n >= 15:
+                title = "Sorting with swaps\nfirst rule" + ("\nsecond rule" if n >= 16 else "")
+            page.insert_text((50, 40), "Dept of CS\n" + title + f"\nPage {n + 1} of 19")
+            if n >= 17:
+                page.draw_rect((50, 200, 100, 300), fill=(n-17, 0, 0))
+        doc.save(path)
+    old_open, calls = pymupdf.open, []
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return old_open(*args, **kwargs)
+    monkeypatch.setattr(pymupdf, "open", counted)
+    def read(start):
+        return parse_document(str(path), text_only=True, page_start=start,
+                              page_limit=16, page_from=1, page_to=19)["pages"]
+    first, last = read(1), read(17)
+    assert len(calls) == 1
+    assert first[15]["is_overlay_frame"] and first[15]["representative_page_no"] == 17
+    assert first[15]["needs_vision"] is False
+    assert last[0]["slide_title"] == "Sorting with swaps"
+    assert "Dept" in last[0]["raw_text"] and "Dept" not in last[0]["clean_text"]
+    assert "Page " not in last[0]["clean_text"]
+    assert not any(p["is_overlay_frame"] for p in last)
+    assert not _looks_like_math_corruption("αβγδεζπΩ ≥ ∫")
+    assert _looks_like_math_corruption("x (cid:42)")
+
+def test_encrypted_and_large_pdf_pages(tmp_path):
+    from app.documents import parse_document, DocumentValidationError
+    path = tmp_path / "wide.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page(width=12000, height=1400)
+        doc.save(path)
+        locked = tmp_path / "locked.pdf"
+        doc.save(locked, encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="test", owner_pw="test")
+    with pytest.raises(DocumentValidationError) as err:
+        parse_document(str(locked), text_only=True)
+    assert err.value.code == "encrypted_pdf"
+    class Capture(_StubVision):
+        def enhance_image(self, image_bytes, **kwargs):
+            img = pymupdf.Pixmap(image_bytes)
+            assert max(img.width, img.height) <= 2048
+            return "formula", "vision_api", None
+    assert parse_document(str(path), enhancer=Capture())["pages"][0]["enhanced_markdown"] == "formula"
+
+def test_oversized_book_accepts_only_bounded_slice(tmp_path):
+    from app.documents import parse_document, DocumentValidationError
+    path = tmp_path / "book.pdf"
+    with pymupdf.open() as doc:
+        for _ in range(302):
+            doc.new_page()
+        doc.save(path)
+    with pytest.raises(DocumentValidationError):
+        parse_document(str(path), text_only=True)
+    result = parse_document(str(path), text_only=True, page_start=301, page_from=301, page_to=302)
+    assert [p["page_no"] for p in result["pages"]] == [301, 302]
+
+
+def test_only_matching_scans_can_share_a_representative(tmp_path):
+    from app.documents import parse_document
+    path = tmp_path / "scans.pdf"
+    with pymupdf.open() as doc:
+        for color in (0, 0, 220):
+            page = doc.new_page()
+            pix = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 100, 100), False)
+            pix.clear_with(color)
+            page.insert_image(page.rect, stream=pix.tobytes())
+        doc.save(path)
+    pages = parse_document(str(path), text_only=True)["pages"]
+    assert [p["representative_page_no"] for p in pages] == [2, 2, 3]
+    assert [p["needs_vision"] for p in pages] == [False, True, True]

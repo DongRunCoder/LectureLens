@@ -42,13 +42,16 @@ class ParseDocumentPayload(BaseModel):
     vision_model: str = Field(default="", max_length=128)
     text_only: bool = False
     page_numbers: list[int] | None = Field(default=None, min_length=1, max_length=8)
-    page_start: int | None = Field(default=None, ge=1, le=300)
+    page_start: int | None = Field(default=None, ge=1, le=100000)
+    page_from: int = Field(default=1, ge=1, le=100000)
+    page_to: int = Field(default=0, ge=0, le=100000)
     page_limit: int = Field(default=16, ge=1, le=16)
 
 
 class PreviewPayload(BaseModel):
     file_path: str = Field(min_length=1, max_length=4096)
-    page_no: int = Field(ge=1, le=300)
+    page_no: int = Field(ge=1, le=100000)
+    thumbnail: bool = False
     image_no: int | None = Field(default=None, ge=1, le=1000)
 
 
@@ -167,7 +170,7 @@ def create_app(
     def preview_endpoint(payload: PreviewPayload) -> dict[str, object]:
         from app.preview import preview
         try:
-            return preview(payload.file_path, payload.page_no, payload.image_no)
+            return preview(payload.file_path, payload.page_no, payload.image_no, payload.thumbnail)
         except Exception:
             raise HTTPException(status_code=400, detail="invalid_preview") from None
 
@@ -196,7 +199,7 @@ def create_app(
                 text_only=payload.text_only,
                 page_numbers=payload.page_numbers,
                 page_start=payload.page_start,
-                page_limit=payload.page_limit,
+                page_limit=payload.page_limit, page_from=payload.page_from, page_to=payload.page_to,
             )
             return {**result, "ocr_attempts": scoped.attempts,
                 "ocr_route_errors": scoped.route_errors, "attempts_usage": scoped.attempts_usage}

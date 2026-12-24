@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -410,10 +411,10 @@ func (p *rangeParser) PostJSONWithHeaders(ctx context.Context, path string, payl
 	}
 	_ = json.Unmarshal(raw, &fields)
 	var pages []repo.DocumentPage
-	for i := fields.Start; i < fields.Start+fields.Limit && i <= 10; i++ {
-		pages = append(pages, repo.DocumentPage{PageNo: i, RawText: "slide"})
+	for i := fields.Start; i < fields.Start+fields.Limit && i <= 402; i++ {
+		pages = append(pages, repo.DocumentPage{PageNo: i, RawText: "noise slide", CleanText: "slide", SlideTitle: "Math"})
 	}
-	data, _ := json.Marshal(map[string]any{"pages": pages, "page_count": 10})
+	data, _ := json.Marshal(map[string]any{"pages": pages, "page_count": 402})
 	return json.Unmarshal(data, out)
 }
 
@@ -471,6 +472,16 @@ func TestUploadRangeDoesNotHoldLockDuringParsing(t *testing.T) {
 	}
 	if result.Code != 201 || json.Unmarshal(result.Body.Bytes(), &body) != nil || len(body.Pages) != 2 || body.Pages[0].PageNo != 7 || body.Pages[1].PageNo != 8 || body.Doc.PageCount != 2 {
 		t.Fatal(result.Code, result.Body)
+	}
+	if got := upload("401", "402"); got.Code != 201 || json.Unmarshal(got.Body.Bytes(), &body) != nil || len(body.Pages) != 2 || body.Pages[1].CleanText != "slide" || body.Pages[1].SlideTitle != "Math" {
+		t.Fatal(got.Code, got.Body)
+	}
+	req := httptest.NewRequest("GET", "/api/v1/documents/"+body.Doc.ID+"/pages/402/preview", nil)
+	req.Header.Set("Authorization", "Bearer range")
+	res := httptest.NewRecorder()
+	api.Handler().ServeHTTP(res, req)
+	if res.Code != 200 || !strings.Contains(res.Body.String(), "thumbnail_url") {
+		t.Fatal(res.Code, res.Body)
 	}
 	if bad := upload("9", "7"); bad.Code != 400 {
 		t.Fatal(bad.Code)

@@ -84,7 +84,7 @@ type documentScopeQuery interface {
 }
 
 func validateDocumentScope(ctx context.Context, q documentScopeQuery, doc Document) error {
-	if doc.PageFrom < 0 || doc.PageFrom > 300 || doc.PageTo < 0 || doc.PageTo > 300 || doc.PageTo > 0 && doc.PageTo < doc.PageFrom {
+	if doc.PageFrom < 0 || doc.PageFrom > 100000 || doc.PageTo < 0 || doc.PageTo > 100000 || doc.PageTo > 0 && (doc.PageTo < doc.PageFrom || doc.PageTo-max(1, doc.PageFrom) >= 300) {
 		return ErrInvalidInput
 	}
 	if doc.ReplaceDocumentID != "" {

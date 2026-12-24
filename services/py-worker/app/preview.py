@@ -3,7 +3,7 @@ import base64
 from io import BytesIO
 from pathlib import Path
 
-from app.documents import detect_doc_kind, MAX_PAGES
+from app.documents import detect_doc_kind, MAX_SOURCE_PAGES, render_page, _pdf_lock
 
 
 def _png(data):
@@ -20,13 +20,15 @@ def _shapes(group):
             yield shape
 
 
-def preview(path: str, page_no: int, image_no: int | None):
+def preview(path: str, page_no: int, image_no: int | None, thumbnail: bool = False):
     if detect_doc_kind(Path(path)) == "pdf":
         import pymupdf
-        with pymupdf.open(path) as doc:
-            if image_no or not 1 <= page_no <= len(doc) <= MAX_PAGES:
+        with _pdf_lock, pymupdf.open(path) as doc:
+            if doc.needs_pass or image_no or not 1 <= page_no <= len(doc) <= MAX_SOURCE_PAGES:
                 raise ValueError("invalid page")
             page = doc[page_no - 1]
+            if thumbnail:
+                return _png(render_page(page, 240))
             zoom = min(2.5, 2600 / max(page.rect.width, page.rect.height))
             for factor in (1, 0.7, 0.45):
                 scale = zoom * factor
@@ -38,7 +40,7 @@ def preview(path: str, page_no: int, image_no: int | None):
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
     slides = Presentation(path).slides
-    if not 1 <= page_no <= len(slides) <= MAX_PAGES:
+    if not 1 <= page_no <= len(slides) <= MAX_SOURCE_PAGES:
         raise ValueError("invalid slide")
     slide = slides[page_no - 1]
     title = slide.shapes.title

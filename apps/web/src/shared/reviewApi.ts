@@ -131,3 +131,10 @@ export const verifySegmentRepair = (ep: CoreEndpoint, segmentId: string, revisio
   revRequest<{ verified: boolean }>(ep, `/api/v1/segments/${segmentId}/verify`, {
     method: 'POST', body: JSON.stringify({ repair_revision: revision }),
   });
+
+export interface PdfPagePreview {
+  render_kind: 'pdf_image';
+  page_no: number;
+  image_url: string;
+  thumbnail_url?: string;
+}

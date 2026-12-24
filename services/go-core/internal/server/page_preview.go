@@ -14,7 +14,7 @@ import (
 
 func (s *Server) registerPagePreviews() {
 	const path = "GET /api/v1/documents/{docId}/pages/{pageNo}/"
-	for _, part := range []string{"preview", "render", "images/{imageNo}"} {
+	for _, part := range []string{"preview", "render", "thumbnail", "images/{imageNo}"} {
 		s.mux.HandleFunc(path+part, s.requireAuth(s.pagePreview))
 	}
 }
@@ -28,7 +28,7 @@ func (s *Server) pagePreview(w http.ResponseWriter, r *http.Request) {
 	file := s.reusableDocumentFile(doc)
 	info, statErr := os.Lstat(file)
 	hash, hashErr := hex.DecodeString(doc.SHA256)
-	if err != nil || n < 1 || n > doc.PageCount || statErr != nil || !info.Mode().IsRegular() || hashErr != nil || len(hash) != 32 {
+	if err != nil || n < max(1, doc.PageFrom) || n >= max(1, doc.PageFrom)+doc.PageCount || statErr != nil || !info.Mode().IsRegular() || hashErr != nil || len(hash) != 32 {
 		http.NotFound(w, r)
 		return
 	}
@@ -38,7 +38,7 @@ func (s *Server) pagePreview(w http.ResponseWriter, r *http.Request) {
 	body := map[string]any{"file_path": file, "page_no": n}
 	w.Header().Set("Cache-Control", "private, no-store")
 	if pdf && metadata {
-		writeJSON(w, 200, map[string]any{"render_kind": "pdf_image", "page_no": n, "image_url": base + "render"})
+		writeJSON(w, 200, map[string]any{"render_kind": "pdf_image", "page_no": n, "image_url": base + "render", "thumbnail_url": base + "thumbnail"})
 		return
 	}
 	if !metadata {
@@ -57,6 +57,14 @@ func (s *Server) pagePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	dir := filepath.Join(s.deps.DataDir, "cache", "page-renders")
 	name := fmt.Sprintf("%s_p%d.png", doc.SHA256, n)
+	if strings.HasSuffix(r.URL.Path, "/thumbnail") {
+		if !pdf {
+			http.NotFound(w, r)
+			return
+		}
+		body["thumbnail"] = true
+		name = fmt.Sprintf("%s_p%d_thumb.png", doc.SHA256, n)
+	}
 	serve := func(data []byte) {
 		w.Header().Set("Content-Type", "image/png")
 		w.Header().Set("X-Content-Type-Options", "nosniff")

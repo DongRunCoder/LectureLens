@@ -102,8 +102,8 @@ func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 	for k, dst := range map[string]*int{"page_from": &from, "page_to": &to} {
 		if value := strings.TrimSpace(r.FormValue(k)); value != "" {
 			n, err := strconv.Atoi(value)
-			if err != nil || n < 1 || n > 300 {
-				writeError(w, 400, "invalid_page_range", "页码须在 1 到 300 之间。")
+			if err != nil || n < 1 || n > 100000 {
+				writeError(w, 400, "invalid_page_range", "原始页码须在 1 到 100000 之间，每次最多导入 300 页。")
 				return
 			}
 			*dst = n
@@ -151,7 +151,8 @@ func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.processDocumentBase(r.Context(), doc, job); errors.Is(err, errInvalidDocumentOriginal) {
-			writeError(w, http.StatusBadRequest, "document_parse_failed", "文档解析失败：请确认文件未损坏、未加密且页数不超过 300 页。")
+			code, message := documentValidationMessage(err)
+			writeError(w, 400, code, message)
 			return
 		}
 		doc, err = s.deps.Repo.GetDocument(r.Context(), doc.ID)

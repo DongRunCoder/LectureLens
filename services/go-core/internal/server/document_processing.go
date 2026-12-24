@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -228,17 +229,19 @@ func (s *Server) parseDocumentBaseBatch(ctx context.Context, doc repo.Document, 
 	var result parsedDocumentBatch
 	err = caller.PostJSONWithHeaders(ctx, "/v1/documents/parse", map[string]any{
 		"file_path": source, "text_only": true, "page_start": next, "page_limit": limit,
+		"page_from": max(1, doc.PageFrom), "page_to": doc.PageTo,
 	}, nil, &result)
 	if err != nil {
 		var workerErr *worker.WorkerError
 		if errors.As(err, &workerErr) && workerErr.Status >= 400 && workerErr.Status < 500 && workerErr.Status != 429 {
-			_ = s.deps.Repo.FinishDocumentProcessing(ctx, job, "failed", "document_parse_failed")
-			return errInvalidDocumentOriginal
+			code, _ := documentValidationMessage(err)
+			_ = s.deps.Repo.FinishDocumentProcessing(ctx, job, "failed", code)
+			return fmt.Errorf("%w: %w", errInvalidDocumentOriginal, err)
 		}
 		return err
 	}
 	stop := min(result.PageCount+1, next+limit)
-	if result.PageCount < next || doc.PageTo > result.PageCount || result.PageCount > 300 || len(result.Pages) != stop-next {
+	if result.PageCount < next || doc.PageTo > result.PageCount || result.PageCount > 100000 || (doc.PageTo == 0 && result.PageCount-doc.PageFrom+1 > 300) || len(result.Pages) != stop-next {
 		_ = s.deps.Repo.FinishDocumentProcessing(ctx, job, "failed", "document_parse_failed")
 		return errInvalidDocumentOriginal
 	}
@@ -321,7 +324,7 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 		return false, &worker.WorkerError{Status: 503, Code: "ocr_empty"}
 	}
 	page.VisionStatus = recognized.VisionStatus
-	if len(recognized.Keywords) != 0 {
+	if len(page.Keywords) == 0 && len(recognized.Keywords) != 0 {
 		page.Keywords = recognized.Keywords
 	}
 	checkpoint.After = page.PageNo
@@ -408,4 +411,19 @@ func (s *Server) reserveOCR(ctx context.Context, ocr ocrRequest, doc repo.Docume
 		pending[row.Provider+":"+row.Model] = row
 	}
 	return pending, nil
+}
+
+func documentValidationMessage(err error) (string, string) {
+	var we *worker.WorkerError
+	if errors.As(err, &we) {
+		switch we.Code {
+		case "encrypted_pdf":
+			return we.Code, "PDF 已加密，请解锁后重新导入。"
+		case "oversized_page":
+			return we.Code, "页面尺寸或文本过大，请拆分后重新导入。"
+		case "invalid_page_number", "page_limit_exceeded":
+			return we.Code, "请在原件页码范围内选取最多 300 页。"
+		}
+	}
+	return "document_parse_failed", "无法解析文档，请确认文件完整，并选取最多 300 页。"
 }
