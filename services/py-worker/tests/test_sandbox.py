@@ -34,10 +34,12 @@ def test_sandbox_enforces_timeout() -> None:
 def test_sandbox_caps_legacy_timeout_and_kills_child() -> None:
     with patch("app.sandbox.subprocess.Popen") as launch:
         child = launch.return_value
-        child.communicate.side_effect = [subprocess.TimeoutExpired("python", 5), ("", "")]
+        child.stdout.read.return_value = child.stderr.read.return_value = b""
+        child.wait.side_effect = [subprocess.TimeoutExpired("python", 5), -1]
         result = run_sandboxed_python("print(1)", timeout_sec=8)
-        assert child.communicate.call_args_list[0].kwargs["timeout"] == 5.0
+        assert child.wait.call_args_list[0].kwargs["timeout"] == 5.0
         child.kill.assert_called_once_with()
+        assert child.wait.call_count == 2
         assert result.error_code == "timeout"
 
 
@@ -95,3 +97,50 @@ def test_sandbox_http_endpoint_requires_auth_and_runs() -> None:
     body = resp.json()
     assert body["passed"] is True
     assert body["stdout"] == "720"
+
+
+def test_sandbox_exposes_only_math_capabilities() -> None:
+    for source in (
+        "import numpy as np\nnp.load('fixture', allow_pickle=True)",
+        "from numpy import save",
+        "import numpy as np\nnp.fromfile('fixture')",
+        "import numpy as np\nnp.array([1]).tofile('fixture')",
+        "import numpy.lib",
+        "from sympy import *",
+        "import numpy as np\nnp.array([1], allow_pickle=True)",
+    ):
+        assert not validate_code_ast(source)[0]
+
+
+def test_sandbox_stops_excessive_output() -> None:
+    res = run_sandboxed_python("for i in range(200):\n    print('x' * 1024)")
+    assert not res.passed and res.error_code == "output_limit"
+    assert len(res.stdout) <= 16384
+
+
+def test_sandbox_grading_protocol() -> None:
+    res = run_sandboxed_python(
+        "from fractions import Fraction\nimport json\n"
+        "print(json.dumps({'matched': Fraction('0.5') == Fraction(1, 2)}))"
+    )
+    assert res.passed and res.stdout == '{"matched": true}'
+
+
+def test_sandbox_refuses_to_run_without_limits() -> None:
+    from app import sandbox
+    with patch.object(sandbox, "_apply_limits", side_effect=OSError), \
+            patch("sys.stdin") as stdin:
+        assert sandbox._child() == sandbox.LIMIT_UNAVAILABLE
+        stdin.read.assert_not_called()
+
+
+def test_sandbox_enforces_process_memory_limit() -> None:
+    from app.sandbox import MEMORY_LIMIT
+    result = run_sandboxed_python(f"print(len([0] * {MEMORY_LIMIT // 4}))")
+    assert not result.passed and result.error_code == "memory_limit"
+    assert run_sandboxed_python("print(2)").stdout == "2"
+
+
+def test_sandbox_caps_numpy_allocations() -> None:
+    result = run_sandboxed_python("import numpy as np\nprint(np.zeros((100000, 100000)).size)")
+    assert not result.passed and result.error_code == "memory_limit"

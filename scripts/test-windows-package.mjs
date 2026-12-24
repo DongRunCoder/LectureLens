@@ -295,6 +295,11 @@ try {
   assert.equal(sandbox.passed, true, `Installed SymPy failed (${sandbox.error_code}, ${sandbox.latency_ms} ms)`);
   console.log(`Installed SymPy derivative passed in ${sandbox.latency_ms} ms.`);
   assert.equal(sandbox.stdout.trim(), '3*x**2');
+  const bounded = await rendererRequest(window, '/api/v1/agent/sandbox/exec', {
+    code: 'print(len([0] * 134217728))',
+  });
+  assert.equal(bounded.passed, false);
+  assert.equal(bounded.error_code, 'memory_limit');
   const workflow = await window.evaluate(`(async () => {
     const ep = await window.lectureLens.getCoreEndpoint();
     const response = await fetch(ep.baseUrl + '/api/v1/evals/run', {
