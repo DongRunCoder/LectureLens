@@ -20,9 +20,9 @@
 
 <br />
 
-<img src="./docs/screenshots/01-review-workbench-light.png" alt="LectureLens Review Workbench and Dual-Mode KaTeX Citation Sheet" width="96%" />
+<img src="./docs/screenshots/01-review-workbench-light.png" alt="LectureLens v0.3.0 Viewport-Locked 3-Column Review Workbench" width="96%" />
 
-*macOS-craft Light & Dark desktop workbench: 3-column post-class review with slide-aligned transcript repair and dual-mode KaTeX slide/citation preview.*
+*macOS-craft Light & Dark desktop workbench: viewport-locked 3-column independent-scroll post-class review with structured KaTeX handouts, Diff-Guard accent repair, and bilingual translations.*
 
 </div>
 
@@ -44,11 +44,13 @@ Non-native English students in STEM, CS, and Quantitative Finance courses strugg
 
 ## Visual Showcase
 
-| **Exam Coach & Durable HITL Multi-Agent Sprint (Dark)** | **AgentOps · 8 Offline CI Benchmarks (100%) & Golden Eval (Light)** |
+| **Immersive 2-Pane Live Classroom Workspace (Light)** | **Full-Stack API Usage & Monthly Spend-Guard Center (Light)** |
 | :---: | :---: |
-| <img src="./docs/screenshots/02-exam-sprint-dark.png" alt="Exam Coach and Durable Multi-Agent Sprint" width="100%" /> | <img src="./docs/screenshots/03-agentops-observability-light.png" alt="AgentOps Benchmarks and Golden Eval" width="100%" /> |
-| **4-Tier Failover Routing & Local Model Center (Dark)** | **Floating Bilingual Caption Overlay v2 (Always-On-Top)** |
-| <img src="./docs/screenshots/04-settings-routing-dark.png" alt="Settings Circuit Breakers and Local Model Center" width="100%" /> | <img src="./docs/screenshots/05-floating-overlay-v2.png" alt="Floating Bilingual Caption Overlay v2" width="100%" /> |
+| <img src="./docs/screenshots/07-live-workspace-light.png" alt="Immersive 2-Pane Live Classroom Workspace" width="100%" /> | <img src="./docs/screenshots/06-usage-budget-center-light.png" alt="Full-Stack API Usage and Monthly Spend-Guard Center" width="100%" /> |
+| **Exam Coach & Durable HITL Multi-Agent Sprint (Dark)** | **Provider-Centric Credential Center & Profiles (Dark)** |
+| <img src="./docs/screenshots/02-exam-sprint-dark.png" alt="Exam Coach and Durable HITL Multi-Agent Sprint" width="100%" /> | <img src="./docs/screenshots/04-settings-routing-dark.png" alt="Provider-Centric Credential Center and Profiles" width="100%" /> |
+| **AgentOps · 8 Offline CI Benchmarks (100%) & Golden Eval (Light)** | **Floating Bilingual Caption Overlay v2 & AI Catch-Up** |
+| <img src="./docs/screenshots/03-agentops-observability-light.png" alt="AgentOps Benchmarks and Golden Eval" width="100%" /> | <img src="./docs/screenshots/05-floating-overlay-v2.png" alt="Floating Bilingual Caption Overlay v2 and AI Catch-Up" width="100%" /> |
 
 ---
 
@@ -175,9 +177,9 @@ Configure optional API keys inside **Settings**—encrypted via OS Keychain (Win
 
 | Provider | Role | Notes |
 | :--- | :--- | :--- |
-| **DeepSeek Official** *(Recommended)* | Tier 1 Chat, Reasoning & Vision OCR | 0-Token live balance & connectivity probe |
-| **SiliconFlow** *(Recommended)* | Tier 2 Chat/Reasoning/OCR + `BAAI/bge-m3` Embeddings | 1-click preset & 0-Token catalog check |
-| **Alibaba Cloud DashScope** *(Optional)* | Tier 3 Chat / OCR / Embedding fallback | OpenAI-compatible API key only (no AK/SK) |
+| **DeepSeek Official** *(Recommended)* | Tier 1 Chat & Reasoning (`deepseek-chat` / `deepseek-reasoner`) | 0-Token live balance & connectivity probe |
+| **SiliconFlow** *(Recommended)* | Tier 2 Chat / Vision OCR + `BAAI/bge-m3` Embeddings & Reranker | 1-click preset, single-key reuse & 0-Token catalog check |
+| **Alibaba Cloud DashScope** *(Optional)* | Tier 3 Chat / Qwen-VL Vision OCR / Embedding & Bailian Fun-ASR | OpenAI-compatible API key only (no AK/SK); single-key reuse |
 | **Custom HTTPS / Local Ollama** | Tier 4 / Local lightweight routing | Public HTTPS custom gateway or loopback Ollama / LM Studio |
 | **Bailian / Deepgram ASR · Canvas LMS** | Live cloud captions / Read-only LMS sync | Graceful local spool & 3-course Canvas demo included |
 

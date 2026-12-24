@@ -20,9 +20,9 @@
 
 <br />
 
-<img src="./docs/screenshots/01-review-workbench-light.png" alt="LectureLens 课后精修工作台与双模 KaTeX 原页预览" width="96%" />
+<img src="./docs/screenshots/01-review-workbench-light.png" alt="LectureLens v0.3.0 课后精修三栏独立滚动工作台" width="96%" />
 
-*全新 macOS 质感浅色/深色桌面工作台：课后三栏音画对齐精修 + 右侧双模原页抽屉（PDF 鉴权图 / PPTX 结构化卡片与本地 KaTeX 公式排版）。*
+*全新 macOS 质感浅色/深色桌面工作台：视口锁定三栏独立滚动课后精修、结构化 KaTeX 讲义排版与右侧 Diff-Guard 口音纠偏和双语对照。*
 
 </div>
 
@@ -44,11 +44,13 @@
 
 ## 界面效果一览
 
-| **自进化考点预测与多 Agent 期末冲刺（深色）** | **AgentOps · 8 项离线基准 100% 与黄金评测台（浅色）** |
+| **沉浸式双栏课堂实时工作区（浅色）** | **全栈 API 用量、余额与月度硬预算中心（浅色）** |
 | :---: | :---: |
-| <img src="./docs/screenshots/02-exam-sprint-dark.png" alt="考点预测与多 Agent 期末冲刺工作流" width="100%" /> | <img src="./docs/screenshots/03-agentops-observability-light.png" alt="AgentOps 评测台与黄金数据集" width="100%" /> |
-| **四级容灾路由、熔断健康灯与本地模型中心（深色）** | **置顶透明双语悬浮字幕条 v2（课中低打扰模式）** |
-| <img src="./docs/screenshots/04-settings-routing-dark.png" alt="四级容灾设置与本地模型中心" width="100%" /> | <img src="./docs/screenshots/05-floating-overlay-v2.png" alt="置顶双语悬浮字幕条 v2" width="100%" /> |
+| <img src="./docs/screenshots/07-live-workspace-light.png" alt="沉浸式双栏课堂实时工作区" width="100%" /> | <img src="./docs/screenshots/06-usage-budget-center-light.png" alt="全栈 API 用量与月度硬预算中心" width="100%" /> |
+| **自进化考点预测与多 Agent 期末冲刺 HITL 审批（深色）** | **集中式服务商凭据中心、命名 Profile 与密钥托管（深色）** |
+| <img src="./docs/screenshots/02-exam-sprint-dark.png" alt="考点预测与多 Agent 期末冲刺工作流" width="100%" /> | <img src="./docs/screenshots/04-settings-routing-dark.png" alt="集中式服务商凭据中心与 Profile 管理" width="100%" /> |
+| **AgentOps · 8 项离线基准 100% 与黄金评测台（浅色）** | **置顶透明双语悬浮字幕条 v2 与近 3 分钟 AI 救场** |
+| <img src="./docs/screenshots/03-agentops-observability-light.png" alt="AgentOps 评测台与黄金数据集" width="100%" /> | <img src="./docs/screenshots/05-floating-overlay-v2.png" alt="置顶双语悬浮字幕条 v2 与 AI 救场" width="100%" /> |
 
 ---
 
@@ -175,9 +177,9 @@ npm run dev
 
 | 服务商 | 定位 | 说明 |
 | :--- | :--- | :--- |
-| **DeepSeek 官方** *（推荐）* | 一级推理、对话与视觉 OCR | 支持 0-Token 实时余额查询与连通测试 |
-| **硅基流动 SiliconFlow** *（推荐）* | 二级推理/OCR 容灾 + `BAAI/bge-m3` 编码 | 内置一键预设与 0-Token 模型目录探测 |
-| **阿里云百炼 DashScope** *（可选）* | 三级推理 / OCR / 编码兜底 | 仅需 OpenAI 兼容 API Key，不收集 AK/SK |
+| **DeepSeek 官方** *（推荐）* | 一级对话与深度推理（`deepseek-chat` / `deepseek-reasoner`） | 支持 0-Token 实时余额查询与连通测试 |
+| **硅基流动 SiliconFlow** *（推荐）* | 二级对话/视觉 OCR 容灾 + `BAAI/bge-m3` 向量与精排 | 内置一键预设、同厂商 Key 复用与 0-Token 模型目录探测 |
+| **阿里云百炼 DashScope** *（可选）* | 三级对话 / Qwen-VL 并发视觉 OCR / 向量与百炼 Fun-ASR | 仅需 OpenAI 兼容 API Key（不收集 AK/SK），同 Key 一键复用 |
 | **自定义 HTTPS / 本机 Ollama** | 四级网关或本机轻量路由 | 公网 HTTPS 兼容网关或仅回环访问的 Ollama / LM Studio |
 | **百炼 / Deepgram ASR · Canvas LMS** | 实时云端听写 / LMS 只读同步 | 未配置时自动启用本地录音缓冲队列与三门课演示沙盒 |
 
