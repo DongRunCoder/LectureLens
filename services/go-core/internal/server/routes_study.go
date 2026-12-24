@@ -107,10 +107,11 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var ocrOut struct {
-			OCRAttempts map[string]int `json:"ocr_attempts"`
-			OCRMarkdown string         `json:"ocr_markdown"`
-			ParseSource string         `json:"parse_source"`
-			Usage       *struct {
+			OCRRouteErrors map[string]bool `json:"ocr_route_errors"`
+			OCRAttempts    map[string]int  `json:"ocr_attempts"`
+			OCRMarkdown    string          `json:"ocr_markdown"`
+			ParseSource    string          `json:"parse_source"`
+			Usage          *struct {
 				Provider         string `json:"provider"`
 				Model            string `json:"model"`
 				PromptTokens     int64  `json:"prompt_tokens"`
@@ -124,7 +125,7 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 			"vision_model":    os.Getenv("LECTURE_LENS_VISION_MODEL"),
 		}
 		ocrErr := workerCaller.PostJSONWithHeaders(r.Context(), "/v1/ocr/image", payload, ocr.headers, &ocrOut)
-		ocr.finish(ocrOut.OCRAttempts)
+		ocr.finish(ocrOut.OCRAttempts, ocrOut.OCRRouteErrors)
 		if ocrErr == nil {
 			ocrMarkdown = strings.TrimSpace(ocrOut.OCRMarkdown)
 			if ocrOut.ParseSource != "" {

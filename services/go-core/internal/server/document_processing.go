@@ -19,10 +19,11 @@ const documentBaseBatch = 16
 var errInvalidDocumentOriginal = errors.New("document original cannot be parsed")
 
 type parsedDocumentBatch struct {
-	OCRAttempts map[string]int      `json:"ocr_attempts"`
-	PageCount   int                 `json:"page_count"`
-	Pages       []repo.DocumentPage `json:"pages"`
-	Usage       []struct {
+	OCRRouteErrors map[string]bool     `json:"ocr_route_errors"`
+	OCRAttempts    map[string]int      `json:"ocr_attempts"`
+	PageCount      int                 `json:"page_count"`
+	Pages          []repo.DocumentPage `json:"pages"`
+	Usage          []struct {
 		Provider         string `json:"provider"`
 		Model            string `json:"model"`
 		PromptTokens     int64  `json:"prompt_tokens"`
@@ -262,7 +263,7 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 	}
 	var result parsedDocumentBatch
 	ocr := s.captureOCRRequest()
-	defer func() { ocr.finish(result.OCRAttempts) }()
+	defer func() { ocr.finish(result.OCRAttempts, result.OCRRouteErrors) }()
 	headers, guard := ocr.headers, ocr.guard
 	if len(headers) == 0 && s.deps.DocWorker == nil && s.deps.Worker != nil {
 		workerStatus := s.deps.Worker.Status()

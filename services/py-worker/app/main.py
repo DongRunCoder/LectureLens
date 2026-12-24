@@ -187,7 +187,8 @@ def create_app(
                 page_start=payload.page_start,
                 page_limit=payload.page_limit,
             )
-            return {**result, "ocr_attempts": scoped.attempts}
+            return {**result, "ocr_attempts": scoped.attempts,
+                "ocr_route_errors": scoped.route_errors}
         except DocumentValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -247,7 +248,8 @@ def create_app(
             kwargs["siliconflow_api_key"] = x_siliconflow_api_key
         scoped = enhancer.with_models(x_deepseek_ocr_model, x_siliconflow_ocr_model)
         md, parse_source, usage = scoped.enhance_image(**kwargs)  # type: ignore[arg-type]
-        return {"ocr_markdown": md, "parse_source": parse_source, "usage": usage, "ocr_attempts": scoped.attempts}
+        return {"ocr_markdown": md, "parse_source": parse_source, "usage": usage, "ocr_attempts": scoped.attempts,
+                "ocr_route_errors": scoped.route_errors}
 
     @app.post("/v1/sandbox/exec", dependencies=[Depends(verify_bearer)])
     def sandbox_exec_endpoint(payload: SandboxExecPayload) -> dict[str, object]:

@@ -22,8 +22,6 @@ func ocrTargets(c secrets.OCRCredentials) []ocrTarget {
 			out = append(out, ocrTarget{llm.Route{Capability: "ocr", Provider: provider, BaseURL: base, Model: model}, key, keyHeader, modelHeader})
 		}
 	}
-	add("deepseek", cmp.Or(os.Getenv("LECTURE_LENS_DEEPSEEK_BASE_URL"), secrets.DefaultDeepSeekBaseURL),
-		cmp.Or(c.DeepSeekModel, os.Getenv("LECTURE_LENS_DEEPSEEK_OCR_MODEL"), "deepseek-flash"), c.DeepSeek, "X-DeepSeek-Api-Key", "X-DeepSeek-Ocr-Model")
 	models := []string{"Qwen/Qwen3-VL-8B-Instruct", secrets.DefaultSiliconFlowOCRModel}
 	if m := cmp.Or(c.SiliconFlowModel, os.Getenv("LECTURE_LENS_SILICONFLOW_OCR_MODEL")); m != "" {
 		models = []string{m}
@@ -64,8 +62,13 @@ func (s *Server) captureOCRRequest() ocrRequest {
 
 // Missing entries mean an earlier provider succeeded or the call was
 // canceled. Release its unused probes without altering failure counters.
-func (req ocrRequest) finish(attempts map[string]int) {
+func (req ocrRequest) finish(attempts map[string]int, routeErrors map[string]bool) {
 	for id, done := range req.pending {
-		done(attempts[id])
+		status := attempts[id]
+		// Legacy workers only report status. Ambiguous client errors belong to the page.
+		if (status == 400 || status == 404) && !routeErrors[id] {
+			status = 0
+		}
+		done(status)
 	}
 }

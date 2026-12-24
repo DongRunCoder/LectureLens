@@ -421,11 +421,11 @@ type OCRCredentials struct {
 }
 
 func (v *Vault) ocrCredentialsLocked() OCRCredentials {
-	if v.keys[ProviderDeepSeek] == "" && v.siliconFlowKeyLocked() == "" && v.keys[ProviderVision] == "" {
+	if v.siliconFlowKeyLocked() == "" && v.keys[ProviderVision] == "" {
 		return OCRCredentials{}
 	}
-	return OCRCredentials{DeepSeekModel: v.settings.DeepSeekOCRModel, SiliconFlowModel: v.settings.SiliconFlowOCRModel, DashScopeModel: v.settings.DashScopeOCRModel,
-		DeepSeek: v.keys[ProviderDeepSeek], SiliconFlow: v.siliconFlowKeyLocked(), Vision: v.keys[ProviderVision],
+	return OCRCredentials{SiliconFlowModel: v.settings.SiliconFlowOCRModel, DashScopeModel: v.settings.DashScopeOCRModel,
+		SiliconFlow: v.siliconFlowKeyLocked(), Vision: v.keys[ProviderVision],
 	}
 }
 
@@ -707,9 +707,6 @@ func (v *Vault) statusLocked() Status {
 	}
 
 	ocrChain := make([]string, 0, 3)
-	if hasDS {
-		ocrChain = append(ocrChain, "deepseek")
-	}
 	if hasSF {
 		ocrChain = append(ocrChain, "siliconflow")
 	}

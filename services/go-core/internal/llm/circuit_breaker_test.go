@@ -59,3 +59,27 @@ func TestChatSkipsOpenRoute(t *testing.T) {
 		t.Fatalf("calls=%d", calls)
 	}
 }
+
+func TestOCRRouteErrorImmediateCooldown(t *testing.T) {
+	for _, status := range []int{400, 404} {
+		b := Breaker{}
+		key := Route{"ocr", "test", "fixture", "model"}
+		b.Begin(key, "first")(status)
+		if b.Health(key).State != "open" {
+			t.Fatal("expected immediate cooldown")
+		}
+		b.RequestProbe(key)
+		probe := b.Begin(key, "first")
+		if probe == nil || b.Begin(key, "first") != nil {
+			t.Fatal("probe not exclusive")
+		}
+		probe(200)
+		if b.Health(key).State != "healthy" {
+			t.Fatal("probe failed")
+		}
+		b.Begin(key, "first")(status)
+		if b.Begin(key, "second") == nil {
+			t.Fatal("key rotation")
+		}
+	}
+}

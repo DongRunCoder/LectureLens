@@ -88,6 +88,10 @@ func (b *Breaker) Begin(k Route, credential string) func(int) {
 		} // canceled or revoked
 		cooldown := time.Minute
 		switch {
+		case k.Capability == "ocr" && (status == 400 || status == 404):
+			s.reason = "unsupported_ocr_route"
+			s.failures = max(1, s.failures)
+			cooldown = 5 * time.Minute
 		case status == 401 || status == 402 || status == 403:
 			cooldown = 5 * time.Minute
 			s.reason = "credentials_or_balance"

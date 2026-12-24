@@ -38,8 +38,6 @@ def _is_degenerate_ocr(text: str) -> bool:
             return True
     return False
 
-DEEPSEEK_OCR_BASE_URL = "https://api.deepseek.com"
-DEEPSEEK_OCR_MODEL = "deepseek-flash"
 SILICONFLOW_OCR_BASE_URL = "https://api.siliconflow.cn/v1"
 SILICONFLOW_OCR_MODELS = ("Qwen/Qwen3-VL-8B-Instruct", "deepseek-ai/DeepSeek-OCR")
 DEFAULT_VISION_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -69,8 +67,26 @@ class LocalRapidOCR:
         return "\n".join(lines)
 
 
+def _route_error(status: int, raw: bytes) -> bool:
+    if status not in (400, 404):
+        return False
+    try:
+        data = json.loads(raw)
+        error = data.get("error", data)
+        code = str(error.get("code", "")).lower()
+        message = str(error.get("message", "")).lower()
+    except (ValueError, AttributeError, RecursionError):
+        return False
+    if code in {"model_not_found", "invalid_model", "unsupported_model", "endpoint_not_found",
+                "modelnotfound", "model_not_supported", "unsupported_endpoint"}:
+        return True
+    return bool(re.search(
+        r"\b(?:model|endpoint)\b.{0,100}?(?:does not exist|not found|does not support (?:image|vision)|is not supported)"
+        r"|\b(?:invalid|unknown|unsupported) (?:model|endpoint)\b", message,
+    ))
+
+
 class VisionEnhancer:
-    _ds_model = ""
     _sf_model = ""
 
     def with_models(self, deepseek: str, siliconflow: str) -> VisionEnhancer:
@@ -78,12 +94,13 @@ class VisionEnhancer:
 
         scoped = copy(self)  # Share the locked local OCR engine, never mutate concurrent routes.
         scoped.attempts = {}
-        scoped._ds_model = deepseek
+        scoped.route_errors = {}
         scoped._sf_model = siliconflow
         return scoped
 
     def __init__(self) -> None:
         self.attempts: dict[str, int] = {}
+        self.route_errors: dict[str, bool] = {}
         self._ocr = LocalRapidOCR()
 
     def build_provider_chain(
@@ -94,23 +111,8 @@ class VisionEnhancer:
         vision_base_url: str = "",
         vision_model: str = "",
     ) -> list[tuple[str, str, str, str]]:
-        """
-        Ordered cloud OCR failover chain:
-          1. DeepSeek Official (deepseek-flash)
-          2. SiliconFlow (Qwen3-VL-8B -> DeepSeek-OCR)
-          3. Alibaba Cloud DashScope / custom Vision (qwen-vl-plus)
-        Returns list of (provider_code, base_url, model, api_key).
-        """
+        """The legacy official chat key is accepted but never used for images."""
         chain: list[tuple[str, str, str, str]] = []
-        ds_key = (deepseek_api_key or "").strip()
-        if ds_key:
-            chain.append((
-                "deepseek",
-                os.environ.get("LECTURE_LENS_DEEPSEEK_BASE_URL") or DEEPSEEK_OCR_BASE_URL,
-                self._ds_model or os.environ.get("LECTURE_LENS_DEEPSEEK_OCR_MODEL") or DEEPSEEK_OCR_MODEL,
-                ds_key,
-            ))
-
         sf_key = (siliconflow_api_key or "").strip()
         if sf_key:
             sf_base = os.environ.get("LECTURE_LENS_SILICONFLOW_BASE_URL") or SILICONFLOW_OCR_BASE_URL
@@ -138,14 +140,7 @@ class VisionEnhancer:
         deepseek_api_key: str = "",
         siliconflow_api_key: str = "",
     ) -> tuple[str, str, dict[str, Any] | None]:
-        """
-        Stratified image/page understanding with 4-tier failover:
-          Tier 1: DeepSeek Official Vision/OCR (deepseek-flash)
-          Tier 2: SiliconFlow OCR (Qwen3-VL-8B / DeepSeek-OCR)
-          Tier 3: Alibaba Cloud DashScope Vision (qwen-vl-plus)
-          Tier 4: Local RapidOCR -> safe graceful 'text_only' degradation
-        Returns (enhanced_markdown, vision_status, usage_info_or_none).
-        """
+        """Try hosted OCR models in order, then fall back to local extraction."""
         chain = self.build_provider_chain(
             deepseek_api_key=deepseek_api_key,
             siliconflow_api_key=siliconflow_api_key,
@@ -171,7 +166,13 @@ class VisionEnhancer:
                     return md.strip(), "vision_api", usage
             except urllib.error.HTTPError as exc:
                 self.attempts[route] = exc.code
-                exc.close()
+                try:
+                    if exc.code in (400, 404) and _route_error(exc.code, exc.read(4096)):
+                        self.route_errors[route] = True
+                except OSError:
+                    pass
+                finally:
+                    exc.close()
             except Exception:
                 self.attempts[route] = 502
 

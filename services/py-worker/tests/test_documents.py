@@ -169,7 +169,7 @@ def test_pdf_strips_repeated_footer_email_and_course_code_noise(tmp_path: Path) 
         assert noise not in kws, f"noise {noise!r} leaked into keywords: {kws}"
 
 
-def test_vision_ocr_three_tier_failover_order() -> None:
+def test_vision_ocr_hosted_failover_order() -> None:
     calls: list[tuple[str, str]] = []
 
     class _FailoverVision(VisionEnhancer):
@@ -202,11 +202,11 @@ def test_vision_ocr_three_tier_failover_order() -> None:
     assert status_str == "vision_api"
     assert "v^*(s)" in md
     assert usage and usage["provider"] == "qwen"
-    assert [p for p, _ in calls] == ["deepseek", "siliconflow", "siliconflow", "qwen"]
-    assert calls[0][1] == "deepseek-flash"
-    assert calls[1][1] == "Qwen/Qwen3-VL-8B-Instruct"
-    assert calls[2][1] == "deepseek-ai/DeepSeek-OCR"
-    assert calls[3][1] == "qwen-vl-plus"
+    assert calls == [
+        ("siliconflow", "Qwen/Qwen3-VL-8B-Instruct"),
+        ("siliconflow", "deepseek-ai/DeepSeek-OCR"),
+        ("qwen", "qwen-vl-plus"),
+    ]
 
 
 def test_extract_keywords_strips_course_underscore_filenames() -> None:
