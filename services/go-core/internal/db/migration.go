@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 // ErrUnsupportedSchema identifies a schema outside this build's supported range.
@@ -72,7 +74,38 @@ func schemaVersion(ctx context.Context, reader interface {
 	return version, nil
 }
 
+func isSQLiteBusy(err error) bool {
+	var se *sqlite.Error
+	if errors.As(err, &se) {
+		primary := se.Code() & 0xff
+		return primary == 5 || primary == 6 // SQLITE_BUSY | SQLITE_LOCKED
+	}
+	return false
+}
+
 func (s *Store) configureAndMigrate(ctx context.Context) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for attempt := 0; ; attempt++ {
+		err := s.configureAndMigrateOnce(ctx)
+		if err == nil {
+			return nil
+		}
+		if !isSQLiteBusy(err) || time.Now().After(deadline) || ctx.Err() != nil {
+			return err
+		}
+		wait := time.Duration(10+attempt*15) * time.Millisecond
+		if wait > 150*time.Millisecond {
+			wait = 150 * time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+}
+
+func (s *Store) configureAndMigrateOnce(ctx context.Context) error {
 	version, err := schemaVersion(ctx, s.db)
 	if err != nil {
 		return err
@@ -88,8 +121,17 @@ func (s *Store) configureAndMigrate(ctx context.Context) error {
 		}
 	}
 	if !s.memory {
-		if _, err := s.db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
-			return fmt.Errorf("enable SQLite WAL: %w", err)
+		var mode string
+		if err := s.db.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&mode); err != nil {
+			return fmt.Errorf("check SQLite journal mode: %w", err)
+		}
+		if !strings.EqualFold(mode, "wal") {
+			if err := s.db.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&mode); err != nil {
+				return fmt.Errorf("enable SQLite WAL: %w", err)
+			}
+			if !strings.EqualFold(mode, "wal") {
+				return fmt.Errorf("enable SQLite WAL: journal_mode remained %q", mode)
+			}
 		}
 	}
 	return nil
