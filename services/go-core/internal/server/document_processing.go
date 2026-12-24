@@ -148,6 +148,7 @@ func (s *Server) processDocumentJob(ctx context.Context, queued repo.Job) bool {
 	}
 	if doc.ParseStatus == "pending" {
 		if err := s.parseDocumentBaseBatch(ctx, doc, *job); err != nil {
+			s.recordDocumentFailure(ctx, *job, err)
 			return false
 		}
 		s.extractFinishedDocumentLocally(ctx, doc.ID)
@@ -155,6 +156,9 @@ func (s *Server) processDocumentJob(ctx context.Context, queued repo.Job) bool {
 	}
 	if doc.ParseStatus == "partial" {
 		advanced, err := s.processDocumentOCRPage(ctx, doc, *job)
+		if err != nil {
+			s.recordDocumentFailure(ctx, *job, err)
+		}
 		if err == nil && advanced {
 			s.extractFinishedDocumentLocally(ctx, doc.ID)
 			return true
@@ -173,6 +177,7 @@ func (s *Server) processDocumentBase(ctx context.Context, doc repo.Document, job
 	defer s.documentClaims.Delete(doc.ID)
 	for doc.ParseStatus == "pending" {
 		if err := s.parseDocumentBaseBatch(ctx, doc, job); err != nil {
+			s.recordDocumentFailure(ctx, job, err)
 			return err
 		}
 		var err error
@@ -215,12 +220,16 @@ func (s *Server) parseDocumentBaseBatch(ctx context.Context, doc repo.Document, 
 	if err != nil {
 		return err
 	}
-	if doc.PageCount > 0 && next > doc.PageCount {
+	if doc.PageCount > 0 && next >= doc.PageFrom+doc.PageCount {
 		return s.deps.Repo.FinishDocumentProcessing(ctx, job, "running", "")
+	}
+	limit := documentBaseBatch
+	if doc.PageTo > 0 {
+		limit = min(limit, doc.PageTo-next+1)
 	}
 	var result parsedDocumentBatch
 	err = caller.PostJSONWithHeaders(ctx, "/v1/documents/parse", map[string]any{
-		"file_path": source, "text_only": true, "page_start": next, "page_limit": documentBaseBatch,
+		"file_path": source, "text_only": true, "page_start": next, "page_limit": limit,
 	}, nil, &result)
 	if err != nil {
 		var workerErr *worker.WorkerError
@@ -230,8 +239,8 @@ func (s *Server) parseDocumentBaseBatch(ctx context.Context, doc repo.Document, 
 		}
 		return err
 	}
-	stop := min(result.PageCount+1, next+documentBaseBatch)
-	if result.PageCount < next || result.PageCount > 300 || len(result.Pages) != stop-next {
+	stop := min(result.PageCount+1, next+limit)
+	if result.PageCount < next || doc.PageTo > result.PageCount || result.PageCount > 300 || len(result.Pages) != stop-next {
 		_ = s.deps.Repo.FinishDocumentProcessing(ctx, job, "failed", "document_parse_failed")
 		return errInvalidDocumentOriginal
 	}
@@ -253,13 +262,17 @@ func (s *Server) parseDocumentBaseBatch(ctx context.Context, doc repo.Document, 
 			pages = append(pages, page)
 		}
 	}
-	return s.deps.Repo.SaveDocumentBase(ctx, job, pages, result.PageCount, nil)
+	last := result.PageCount
+	if doc.PageTo > 0 {
+		last = doc.PageTo
+	}
+	return s.deps.Repo.SaveDocumentBase(ctx, job, pages, last-doc.PageFrom+1, nil)
 }
 
 func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, job repo.Job) (bool, error) {
 	caller := s.documentWorker()
 	if caller == nil {
-		return false, nil
+		return false, &worker.WorkerError{Status: 503, Code: "worker_unavailable"}
 	}
 	source := s.reusableDocumentFile(doc)
 	info, err := os.Lstat(source)
@@ -273,23 +286,26 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 	if len(headers) == 0 && s.deps.DocWorker == nil && s.deps.Worker != nil {
 		workerStatus := s.deps.Worker.Status()
 		if workerStatus.State != "ready" {
-			return false, nil
+			return false, &worker.WorkerError{Status: 503, Code: "worker_unavailable"}
 		}
 		if !workerStatus.Capabilities["rapidocr"] {
 			return false, s.deps.Repo.FinishDocumentProcessing(ctx, job, "paused", "ocr_unavailable")
 		}
 	}
 	var checkpoint documentOCRCheckpoint
-	if err := json.Unmarshal([]byte(job.CheckpointJSON), &checkpoint); err != nil {
-		return false, err
-	}
-	page, found, err := s.deps.Repo.NextDocumentOCRPage(ctx, doc.ID, checkpoint.After)
+	page, found, err := s.deps.Repo.ClaimOCRPage(ctx, job, 3*time.Minute)
 	if err != nil {
 		return false, err
 	}
 	if !found {
-		return false, s.deps.Repo.FinishDocumentProcessing(ctx, job, "done", "")
+		return false, nil
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = s.deps.Repo.ReleaseOCRPage(context.WithoutCancel(ctx), page)
+		}
+	}()
 	if err := ocr.admit(ctx, s.quota, "batch"); err != nil {
 		return false, err
 	}
@@ -314,6 +330,9 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 	}
 	recognized := result.Pages[0]
 	page.EnhancedMarkdown = strings.TrimSpace(recognized.EnhancedMarkdown)
+	if page.EnhancedMarkdown == "" {
+		return false, &worker.WorkerError{Status: 503, Code: "ocr_empty"}
+	}
 	page.VisionStatus = recognized.VisionStatus
 	if len(recognized.Keywords) != 0 {
 		page.Keywords = recognized.Keywords
@@ -323,7 +342,29 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 	if err := s.deps.Repo.SaveDocumentOCRPage(ctx, job, page, string(nextCheckpoint), guard); err != nil {
 		return false, err
 	}
+	committed = true
 	return true, nil
+}
+
+func (s *Server) recordDocumentFailure(ctx context.Context, job repo.Job, err error) {
+	if ctx.Err() != nil || errors.Is(err, errInvalidDocumentOriginal) || errors.Is(err, repo.ErrNotFound) {
+		return
+	}
+	var we *worker.WorkerError
+	code := "document_worker_error"
+	if errors.Is(err, repo.ErrResultInputsChanged) {
+		code = "document_inputs_changed"
+	}
+	if errors.As(err, &we) {
+		if we.Status >= 400 && we.Status < 500 && we.Status != 408 && we.Status != 429 {
+			_ = s.deps.Repo.FinishDocumentProcessing(ctx, job, "failed", "document_parse_failed")
+			return
+		}
+		if we.Code == "worker_unavailable" {
+			code = "worker_unavailable"
+		}
+	}
+	_ = s.deps.Repo.RetryDocument(ctx, job, code)
 }
 
 func documentHasExamItems(doc repo.Document) bool {

@@ -3,6 +3,11 @@ import type { CoreEndpoint } from './desktop';
 import type { TranscriptSegment } from './liveApi';
 
 export interface DocumentItem {
+  revision?: number;
+  is_active?: boolean;
+  replace_document_id?: string;
+  page_from?: number;
+  page_to?: number;
   id: string;
   course_id: string;
   lecture_id?: string;
@@ -15,6 +20,10 @@ export interface DocumentItem {
 }
 
 export interface DocumentPage {
+  clean_text?: string;
+  slide_title?: string;
+  is_overlay_frame?: boolean;
+  representative_page_no?: number;
   id: string;
   document_id: string;
   page_no: number;
@@ -44,6 +53,7 @@ export interface LectureReviewData {
 }
 
 export interface DocumentProcessing {
+  job_id?: string;
   document: DocumentItem;
   job?: JobRecord | null;
 }
@@ -77,17 +87,20 @@ export const uploadCourseDocument = (
   ep: CoreEndpoint,
   courseId: string,
   file: File,
-  options: { docType?: string; lectureId?: string; yearTerm?: string } = {},
+  options: { docType?: string; lectureId?: string; yearTerm?: string; pageFrom?: number; pageTo?: number; replaceDocumentId?: string; async?: boolean } = {},
 ) => {
   const form = new FormData();
   form.append('file', file, file.name);
   form.append('doc_type', options.docType ?? 'slides');
   if (options.lectureId) form.append('lecture_id', options.lectureId);
+  if (options.pageFrom !== undefined) form.append('page_from', String(options.pageFrom));
+  if (options.pageTo !== undefined) form.append('page_to', String(options.pageTo));
+  if (options.replaceDocumentId) form.append('replace_document_id', options.replaceDocumentId);
   if (options.yearTerm) form.append('year_term', options.yearTerm);
   return revRequest<DocumentProcessing & { pages: DocumentPage[]; deduplicated: boolean }>(
     ep,
     `/api/v1/courses/${courseId}/documents`,
-    { method: 'POST', body: form },
+    { method: 'POST', body: form, headers: options.async ? { Prefer: 'respond-async' } : undefined },
   );
 };
 

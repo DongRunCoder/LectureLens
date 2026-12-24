@@ -10,37 +10,49 @@ import (
 )
 
 type Document struct {
-	ID          string `json:"id"`
-	CourseID    string `json:"course_id"`
-	LectureID   string `json:"lecture_id,omitempty"`
-	DocType     string `json:"doc_type"`
-	Title       string `json:"title"`
-	YearTerm    string `json:"year_term"`
-	FilePath    string `json:"file_path"`
-	SHA256      string `json:"sha256"`
-	PageCount   int    `json:"page_count"`
-	ParseStatus string `json:"parse_status"`
-	CreatedAt   string `json:"created_at"`
+	Revision          int    `json:"revision"`
+	IsActive          bool   `json:"is_active"`
+	ReplaceDocumentID string `json:"replace_document_id,omitempty"`
+	PageFrom          int    `json:"page_from"`
+	PageTo            int    `json:"page_to"`
+	ID                string `json:"id"`
+	CourseID          string `json:"course_id"`
+	LectureID         string `json:"lecture_id,omitempty"`
+	DocType           string `json:"doc_type"`
+	Title             string `json:"title"`
+	YearTerm          string `json:"year_term"`
+	FilePath          string `json:"file_path"`
+	SHA256            string `json:"sha256"`
+	PageCount         int    `json:"page_count"`
+	ParseStatus       string `json:"parse_status"`
+	CreatedAt         string `json:"created_at"`
 }
 
 type DocumentPage struct {
-	ID               string   `json:"id"`
-	DocumentID       string   `json:"document_id"`
-	PageNo           int      `json:"page_no"`
-	RawText          string   `json:"raw_text"`
-	EnhancedMarkdown string   `json:"enhanced_markdown"`
-	NeedsVision      bool     `json:"needs_vision"`
-	VisionStatus     string   `json:"vision_status"`
-	Keywords         []string `json:"keywords"`
+	LeaseToken           string   `json:"-"`
+	Generation           int      `json:"-"`
+	Revision             int      `json:"-"`
+	CleanText            string   `json:"clean_text"`
+	SlideTitle           string   `json:"slide_title"`
+	IsOverlayFrame       bool     `json:"is_overlay_frame"`
+	RepresentativePageNo int      `json:"representative_page_no,omitempty"`
+	ID                   string   `json:"id"`
+	DocumentID           string   `json:"document_id"`
+	PageNo               int      `json:"page_no"`
+	RawText              string   `json:"raw_text"`
+	EnhancedMarkdown     string   `json:"enhanced_markdown"`
+	NeedsVision          bool     `json:"needs_vision"`
+	VisionStatus         string   `json:"vision_status"`
+	Keywords             []string `json:"keywords"`
 }
 
 func (r *Repository) FindDocumentBySHA256(ctx context.Context, courseID, docType, sha256Hex string) (Document, bool, error) {
 	var d Document
 	err := r.store.DB().QueryRowContext(ctx, `
-		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at
-		FROM documents WHERE course_id = ? AND doc_type = ? AND sha256 = ? LIMIT 1`,
+		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to
+		FROM documents WHERE course_id = ? AND doc_type = ? AND sha256 = ? AND is_active=1 LIMIT 1`,
 		courseID, docType, sha256Hex).Scan(
-		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt,
+		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt, &d.Revision, &d.IsActive, &d.ReplaceDocumentID, &d.PageFrom, &d.PageTo,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Document{}, false, nil
@@ -54,12 +66,12 @@ func (r *Repository) FindDocumentBySHA256(ctx context.Context, courseID, docType
 func (r *Repository) FindReusableDocument(ctx context.Context, requested Document) (Document, bool, error) {
 	var d Document
 	err := r.store.DB().QueryRowContext(ctx, `
-		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at
-		FROM documents WHERE course_id = ? AND sha256 = ? AND parse_status IN ('pending', 'partial', 'ready', 'failed')
-		ORDER BY (COALESCE(lecture_id, '') = ? AND doc_type = ?) DESC,
+		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to
+		FROM documents WHERE course_id = ? AND sha256 = ? AND page_from=? AND page_to=? AND (is_active=1 OR (replace_document_id=? AND replace_document_id!='')) AND parse_status IN ('pending', 'partial', 'ready', 'failed')
+		ORDER BY (replace_document_id=?) DESC,(COALESCE(lecture_id, '') = ? AND doc_type = ?) DESC,
 		         CASE parse_status WHEN 'ready' THEN 0 WHEN 'partial' THEN 1 ELSE 2 END, created_at DESC, id LIMIT 1`,
-		requested.CourseID, requested.SHA256, requested.LectureID, requested.DocType).Scan(
-		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt,
+		requested.CourseID, requested.SHA256, max(1, requested.PageFrom), requested.PageTo, requested.ReplaceDocumentID, requested.ReplaceDocumentID, requested.LectureID, requested.DocType).Scan(
+		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt, &d.Revision, &d.IsActive, &d.ReplaceDocumentID, &d.PageFrom, &d.PageTo,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Document{}, false, nil
@@ -72,6 +84,19 @@ type documentScopeQuery interface {
 }
 
 func validateDocumentScope(ctx context.Context, q documentScopeQuery, doc Document) error {
+	if doc.PageFrom < 0 || doc.PageFrom > 300 || doc.PageTo < 0 || doc.PageTo > 300 || doc.PageTo > 0 && doc.PageTo < doc.PageFrom {
+		return ErrInvalidInput
+	}
+	if doc.ReplaceDocumentID != "" {
+		var matches bool
+		err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM documents WHERE id=? AND course_id=? AND COALESCE(lecture_id,'')=? AND doc_type=? AND is_active=1)`, doc.ReplaceDocumentID, doc.CourseID, doc.LectureID, doc.DocType).Scan(&matches)
+		if err != nil {
+			return err
+		}
+		if !matches {
+			return ErrInvalidInput
+		}
+	}
 	var exists bool
 	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM courses WHERE id = ?)`, doc.CourseID).Scan(&exists); err != nil {
 		return err
@@ -138,6 +163,9 @@ func (r *Repository) createDocumentWithPages(ctx context.Context, doc Document, 
 		doc.CreatedAt = nowRFC3339()
 	}
 	doc.PageCount = len(pages)
+	doc.PageFrom = max(1, doc.PageFrom)
+	doc.Revision = 1
+	doc.IsActive = doc.ReplaceDocumentID == ""
 	if doc.ParseStatus == "" {
 		doc.ParseStatus = "ready"
 	}
@@ -161,10 +189,19 @@ func (r *Repository) createDocumentWithPages(ctx context.Context, doc Document, 
 		if err := validateDocumentScope(ctx, tx, doc); err != nil {
 			return err
 		}
+		if doc.ReplaceDocumentID != "" {
+			if err := tx.QueryRowContext(ctx, "SELECT revision+1 FROM documents WHERE id=?", doc.ReplaceDocumentID).Scan(&doc.Revision); err != nil {
+				return err
+			}
+		}
 		if err := insertDocument(ctx, tx, doc); err != nil {
 			return err
 		}
 		outPages, err = insertDocumentPages(ctx, tx, doc.ID, pages)
+		if err == nil && doc.ParseStatus == "ready" && doc.ReplaceDocumentID != "" {
+			err = activateDocument(ctx, tx, doc.ID)
+			doc.IsActive = err == nil
+		}
 		if err != nil || !process || doc.ParseStatus == "ready" {
 			return err
 		}
@@ -179,9 +216,9 @@ func insertDocument(ctx context.Context, tx *sql.Tx, doc Document) error {
 		lectureID = doc.LectureID
 	}
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO documents (id, course_id, lecture_id, doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		doc.ID, doc.CourseID, lectureID, doc.DocType, doc.Title, doc.YearTerm, doc.FilePath, doc.SHA256, doc.PageCount, doc.ParseStatus, doc.CreatedAt)
+		INSERT INTO documents (id, course_id, lecture_id, doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		doc.ID, doc.CourseID, lectureID, doc.DocType, doc.Title, doc.YearTerm, doc.FilePath, doc.SHA256, doc.PageCount, doc.ParseStatus, doc.CreatedAt, max(1, doc.Revision), doc.ReplaceDocumentID == "", doc.ReplaceDocumentID, max(1, doc.PageFrom), doc.PageTo)
 	return err
 }
 
@@ -206,9 +243,9 @@ func insertDocumentPages(ctx context.Context, tx *sql.Tx, documentID string, pag
 			p.VisionStatus = "none"
 		}
 		if _, err := tx.ExecContext(ctx, `
-				INSERT INTO document_pages (id, document_id, page_no, raw_text, enhanced_markdown, needs_vision, vision_status, keywords_json)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			p.ID, p.DocumentID, p.PageNo, p.RawText, p.EnhancedMarkdown, nv, p.VisionStatus, string(kwBytes)); err != nil {
+				INSERT INTO document_pages (id, document_id, page_no, raw_text, enhanced_markdown, needs_vision, vision_status, keywords_json,clean_text,slide_title,is_overlay_frame,representative_page_no)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?,?,?,?,?)`,
+			p.ID, p.DocumentID, p.PageNo, p.RawText, p.EnhancedMarkdown, nv, p.VisionStatus, string(kwBytes), p.CleanText, p.SlideTitle, p.IsOverlayFrame, p.RepresentativePageNo); err != nil {
 			return nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -226,8 +263,8 @@ func (r *Repository) ListDocuments(ctx context.Context, courseID, lectureID, doc
 }
 
 func listDocuments(ctx context.Context, reader rowsQueryer, courseID, lectureID, docType string) ([]Document, error) {
-	query := `SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at
-	          FROM documents WHERE course_id = ?`
+	query := `SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to
+	          FROM documents WHERE course_id = ? AND is_active=1`
 	args := []any{courseID}
 	if lectureID != "" {
 		query += ` AND (lecture_id = ? OR lecture_id IS NULL)`
@@ -247,7 +284,7 @@ func listDocuments(ctx context.Context, reader rowsQueryer, courseID, lectureID,
 	out := make([]Document, 0)
 	for rows.Next() {
 		var d Document
-		if err := rows.Scan(&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt); err != nil {
+		if err := rows.Scan(&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt, &d.Revision, &d.IsActive, &d.ReplaceDocumentID, &d.PageFrom, &d.PageTo); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -258,9 +295,9 @@ func listDocuments(ctx context.Context, reader rowsQueryer, courseID, lectureID,
 func (r *Repository) GetDocument(ctx context.Context, docID string) (Document, error) {
 	var d Document
 	err := r.store.DB().QueryRowContext(ctx, `
-		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at
+		SELECT id, course_id, COALESCE(lecture_id, ''), doc_type, title, year_term, file_path, sha256, page_count, parse_status, created_at,revision,is_active,replace_document_id,page_from,page_to
 		FROM documents WHERE id = ?`, docID).Scan(
-		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt,
+		&d.ID, &d.CourseID, &d.LectureID, &d.DocType, &d.Title, &d.YearTerm, &d.FilePath, &d.SHA256, &d.PageCount, &d.ParseStatus, &d.CreatedAt, &d.Revision, &d.IsActive, &d.ReplaceDocumentID, &d.PageFrom, &d.PageTo,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Document{}, ErrNotFound
@@ -274,7 +311,7 @@ func (r *Repository) ListDocumentPages(ctx context.Context, docID string) ([]Doc
 
 func listDocumentPages(ctx context.Context, reader rowsQueryer, docID string) ([]DocumentPage, error) {
 	rows, err := reader.QueryContext(ctx, `
-		SELECT id, document_id, page_no, raw_text, enhanced_markdown, needs_vision, vision_status, keywords_json
+		SELECT id, document_id, page_no, raw_text, enhanced_markdown, needs_vision, vision_status, keywords_json,clean_text,slide_title,is_overlay_frame,representative_page_no
 		FROM document_pages WHERE document_id = ? ORDER BY page_no ASC`, docID)
 	if err != nil {
 		return nil, err
@@ -285,7 +322,7 @@ func listDocumentPages(ctx context.Context, reader rowsQueryer, docID string) ([
 		var p DocumentPage
 		var nv int
 		var kwJSON string
-		if err := rows.Scan(&p.ID, &p.DocumentID, &p.PageNo, &p.RawText, &p.EnhancedMarkdown, &nv, &p.VisionStatus, &kwJSON); err != nil {
+		if err := rows.Scan(&p.ID, &p.DocumentID, &p.PageNo, &p.RawText, &p.EnhancedMarkdown, &nv, &p.VisionStatus, &kwJSON, &p.CleanText, &p.SlideTitle, &p.IsOverlayFrame, &p.RepresentativePageNo); err != nil {
 			return nil, err
 		}
 		p.NeedsVision = nv != 0
@@ -309,4 +346,24 @@ func (r *Repository) DeleteDocument(ctx context.Context, docID string) error {
 		}
 		return nil
 	})
+}
+
+func activateDocument(ctx context.Context, tx *sql.Tx, id string) error {
+	var parent string
+	var active bool
+	if err := tx.QueryRowContext(ctx, "SELECT replace_document_id,is_active FROM documents WHERE id=?", id).Scan(&parent, &active); err != nil {
+		return err
+	}
+	if active || parent == "" {
+		return nil
+	}
+	result, err := tx.ExecContext(ctx, "UPDATE documents SET is_active=0 WHERE id=? AND is_active=1", parent)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return ErrResultInputsChanged
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE documents SET is_active=1,index_revision=index_revision+1 WHERE id=?", id)
+	return err
 }

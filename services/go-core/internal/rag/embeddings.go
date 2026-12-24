@@ -846,7 +846,7 @@ func collectCourseCandidates(ctx context.Context, db embeddingSourceQueryer, cou
 	rows, err := db.QueryContext(ctx, `
 		SELECT 'slide', p.id, d.title, p.page_no, '', 0, p.raw_text, p.enhanced_markdown, '',0,'',''
 		FROM document_pages p
-		JOIN documents d ON d.id = p.document_id
+		JOIN documents d ON d.is_active=1 AND d.id = p.document_id
 		WHERE d.course_id = ? AND (NOT ? OR d.parse_status IN ('ready','partial'))
 		UNION ALL
 		SELECT 'transcript', s.id, l.title, 0, l.id, s.start_ms, s.raw_text, s.repaired_text, s.zh_translation,t.end_ms,COALESCE(t.slide_page_id,''),COALESCE(t.chunk_id,'')

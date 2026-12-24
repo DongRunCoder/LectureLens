@@ -52,7 +52,7 @@ func (e *Engine) indexPending(ctx context.Context, guard embeddingGuard) error {
 	chain := contentHash(strings.Join(spaces, "/"))
 	rows, err := e.store.DB().QueryContext(ctx, `SELECT c.id FROM courses c WHERE `+idleCourse+`
  AND NOT EXISTS (SELECT 1 FROM course_embedding_runs r WHERE r.course_id=c.id AND refresh=1)
- AND (EXISTS(SELECT 1 FROM documents WHERE course_id=c.id AND parse_status IN ('ready','partial')
+ AND (EXISTS(SELECT 1 FROM documents WHERE is_active=1 AND course_id=c.id AND parse_status IN ('ready','partial')
  AND index_revision>0 AND (indexed_revision!=index_revision OR indexed_space!=?))
  OR EXISTS(SELECT 1 FROM lectures WHERE course_id=c.id AND status IN ('recorded','repaired','recovered','imported')
  AND index_revision>0 AND (indexed_revision!=index_revision OR indexed_space!=?))) ORDER BY c.id`, chain, chain)
@@ -83,7 +83,7 @@ func (e *Engine) indexPending(ctx context.Context, guard embeddingGuard) error {
 }
 
 func advanceWatermarks(ctx context.Context, tx *sql.Tx, id, chain string) error {
-	if _, err := tx.ExecContext(ctx, "UPDATE documents SET indexed_revision=index_revision,indexed_space=? WHERE course_id=? AND parse_status IN ('ready','partial')", chain, id); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE documents SET indexed_revision=index_revision,indexed_space=? WHERE is_active=1 AND course_id=? AND parse_status IN ('ready','partial')", chain, id); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, "UPDATE lectures SET indexed_revision=index_revision,indexed_space=? WHERE course_id=? AND status IN ('recorded','repaired','recovered','imported')", chain, id)

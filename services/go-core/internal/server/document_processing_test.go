@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/worker"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -337,5 +338,144 @@ func TestDocumentProcessingFillsLegacyMissingBasePageWithoutReplacingSavedPages(
 	if err != nil || len(recovered) != 3 || recovered[1].RawText != "Recovered middle page" ||
 		recovered[0].ID != pages[0].ID || recovered[2].ID != pages[1].ID || recovered[2].RawText != pages[1].RawText {
 		t.Fatalf("legacy pages overwritten or missing: %+v %v", recovered, err)
+	}
+}
+
+type unavailableParser struct{ calls int }
+
+func (p *unavailableParser) PostJSONWithHeaders(context.Context, string, any, map[string]string, any) error {
+	p.calls++
+	return &worker.WorkerError{Status: 500, Code: "parse_failed"}
+}
+func TestDocumentTransientFailuresBackoffAndStop(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := db.Open(filepath.Join(dir, "docs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	r := repo.New(store)
+	c, _ := r.CreateCourse(ctx, "RETRY", "Class", "")
+	parser := &unavailableParser{}
+	api := New(Dependencies{Store: store, Repo: r, DataDir: dir, DocWorker: parser})
+	doc, _, err := api.persistDocumentUpload(ctx, repo.Document{CourseID: c.ID, Title: "failed", DocType: "slides", SHA256: "original"}, nil, "", ".pdf", []byte("%PDF-original"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		j, _, _ := r.FindLatestJob(ctx, repo.DocumentProcessingJob, doc.ID)
+		if api.processDocumentJob(ctx, j) {
+			t.Fatal("failed page advanced")
+		}
+		if jobs, err := r.RunnableDocumentProcessingJobs(ctx); err != nil || len(jobs) != 0 {
+			t.Fatal(i, jobs, err)
+		}
+		if _, err = store.DB().Exec("UPDATE jobs SET retry_at_ms=0 WHERE id=?", j.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j, _, _ := r.FindLatestJob(ctx, repo.DocumentProcessingJob, doc.ID)
+	if j.State != "paused" || j.Attempts != 3 || parser.calls != 3 {
+		t.Fatal(j)
+	}
+	if err = r.QueueDocumentProcessing(ctx, doc.ID); err != nil {
+		t.Fatal(err)
+	}
+	j, _, _ = r.FindLatestJob(ctx, repo.DocumentProcessingJob, doc.ID)
+	if j.State != "queued" || j.Attempts != 0 {
+		t.Fatal(j)
+	}
+}
+
+type rangeParser struct {
+	entered, release chan struct{}
+	first            sync.Once
+}
+
+func (p *rangeParser) PostJSONWithHeaders(ctx context.Context, path string, payload any, headers map[string]string, out any) error {
+	wait := false
+	p.first.Do(func() { wait = true; close(p.entered) })
+	if wait {
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	raw, _ := json.Marshal(payload)
+	var fields struct {
+		Start int `json:"page_start"`
+		Limit int `json:"page_limit"`
+	}
+	_ = json.Unmarshal(raw, &fields)
+	var pages []repo.DocumentPage
+	for i := fields.Start; i < fields.Start+fields.Limit && i <= 10; i++ {
+		pages = append(pages, repo.DocumentPage{PageNo: i, RawText: "slide"})
+	}
+	data, _ := json.Marshal(map[string]any{"pages": pages, "page_count": 10})
+	return json.Unmarshal(data, out)
+}
+
+func TestUploadRangeDoesNotHoldLockDuringParsing(t *testing.T) {
+	dir := t.TempDir()
+	store, err := db.Open(filepath.Join(dir, "ranges.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	r := repo.New(store)
+	c, _ := r.CreateCourse(t.Context(), "C", "Range", "")
+	p := &rangeParser{entered: make(chan struct{}), release: make(chan struct{})}
+	api := New(Dependencies{Store: store, Repo: r, DataDir: dir, DocWorker: p, Token: "range"})
+	upload := func(start, end string) *httptest.ResponseRecorder {
+		var b bytes.Buffer
+		form := multipart.NewWriter(&b)
+		_ = form.WriteField("page_from", start)
+		_ = form.WriteField("page_to", end)
+		file, _ := form.CreateFormFile("file", "test.pdf")
+		_, _ = file.Write([]byte("%PDF-identical"))
+		_ = form.Close()
+		req := httptest.NewRequest("POST", "/api/v1/courses/"+c.ID+"/documents", &b)
+		req.Header.Set("Content-Type", form.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer range")
+		rec := httptest.NewRecorder()
+		api.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	first, second := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
+	go func() { first <- upload("2", "4") }()
+	select {
+	case <-p.entered:
+	case <-time.After(3 * time.Second):
+		close(p.release)
+		t.Fatal("no first request")
+	}
+	go func() { second <- upload("7", "8") }()
+	var result *httptest.ResponseRecorder
+	select {
+	case result = <-second:
+	case <-time.After(3 * time.Second):
+		close(p.release)
+		<-first
+		<-second
+		t.Fatal("second upload blocked")
+	}
+	close(p.release)
+	if a := <-first; a.Code != 201 {
+		t.Fatal(a.Code, a.Body)
+	}
+	var body struct {
+		Pages []repo.DocumentPage `json:"pages"`
+		Doc   repo.Document       `json:"document"`
+	}
+	if result.Code != 201 || json.Unmarshal(result.Body.Bytes(), &body) != nil || len(body.Pages) != 2 || body.Pages[0].PageNo != 7 || body.Pages[1].PageNo != 8 || body.Doc.PageCount != 2 {
+		t.Fatal(result.Code, result.Body)
+	}
+	if bad := upload("9", "7"); bad.Code != 400 {
+		t.Fatal(bad.Code)
+	}
+	if again := upload("7", "8"); again.Code != 200 {
+		t.Fatal(again.Code, again.Body)
 	}
 }

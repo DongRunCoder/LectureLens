@@ -29,7 +29,7 @@ func (r *Repository) CourseOutline(ctx context.Context, id string) []Section {
 	}
 	rows, err := r.store.DB().QueryContext(ctx, `SELECT d.id,substr(d.title,1,96),p.page_no,
  substr(trim(COALESCE(NULLIF(p.enhanced_markdown,''),p.raw_text)),1,120)
- FROM documents d JOIN document_pages p ON p.document_id=d.id
+ FROM documents d JOIN document_pages p ON d.is_active=1 AND p.document_id=d.id
  WHERE d.course_id=? AND d.doc_type NOT IN ('past_exam','homework')
  ORDER BY d.id,p.page_no LIMIT 2000`, id)
 	if err != nil {

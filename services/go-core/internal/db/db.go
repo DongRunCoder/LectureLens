@@ -23,6 +23,9 @@ var workflowSchema string
 //go:embed usage_v25.sql
 var usageSchema string
 
+//go:embed documents_v26.sql
+var documentsSchema string
+
 //go:embed jobs_v24.sql
 var jobsSchema string
 
@@ -83,7 +86,7 @@ var ragAccentSchema string
 //go:embed context_v21.sql
 var contextSchema string
 
-const currentSchemaVersion = 25
+const currentSchemaVersion = 26
 
 // CurrentSchemaVersion is the newest schema this build can open and migrate.
 const CurrentSchemaVersion = currentSchemaVersion
@@ -185,6 +188,25 @@ func applyAdditiveMigrations(ctx context.Context, conn *sql.Conn) error {
 		{"api_usage_logs", "price_status", `ALTER TABLE api_usage_logs ADD COLUMN price_status TEXT NOT NULL DEFAULT 'unknown'`},
 		{"api_usage_logs", "rate_source", `ALTER TABLE api_usage_logs ADD COLUMN rate_source TEXT NOT NULL DEFAULT 'unknown'`},
 		{"api_usage_logs", "rate_version", `ALTER TABLE api_usage_logs ADD COLUMN rate_version TEXT NOT NULL DEFAULT 'unknown'`},
+		{"documents", "revision", `ALTER TABLE documents ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`},
+		{"documents", "is_active", `ALTER TABLE documents ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`},
+		{"documents", "replace_document_id", `ALTER TABLE documents ADD COLUMN replace_document_id TEXT NOT NULL DEFAULT ''`},
+		{"documents", "page_from", `ALTER TABLE documents ADD COLUMN page_from INTEGER NOT NULL DEFAULT 1`},
+		{"documents", "page_to", `ALTER TABLE documents ADD COLUMN page_to INTEGER NOT NULL DEFAULT 0`},
+		{"documents", "quote_id", `ALTER TABLE documents ADD COLUMN quote_id TEXT NOT NULL DEFAULT ''`},
+		{"documents", "ocr_selection", `ALTER TABLE documents ADD COLUMN ocr_selection TEXT NOT NULL DEFAULT ''`},
+		{"documents", "ocr_approval", `ALTER TABLE documents ADD COLUMN ocr_approval TEXT NOT NULL DEFAULT ''`},
+		{"documents", "quoted_micros", `ALTER TABLE documents ADD COLUMN quoted_micros INTEGER NOT NULL DEFAULT 0`},
+		{"documents", "extraction_revision", `ALTER TABLE documents ADD COLUMN extraction_revision INTEGER NOT NULL DEFAULT 0`},
+		{"documents", "extraction_source", `ALTER TABLE documents ADD COLUMN extraction_source TEXT NOT NULL DEFAULT ''`},
+		{"document_pages", "clean_text", `ALTER TABLE document_pages ADD COLUMN clean_text TEXT NOT NULL DEFAULT ''`},
+		{"document_pages", "slide_title", `ALTER TABLE document_pages ADD COLUMN slide_title TEXT NOT NULL DEFAULT ''`},
+		{"document_pages", "is_overlay_frame", `ALTER TABLE document_pages ADD COLUMN is_overlay_frame INTEGER NOT NULL DEFAULT 0`},
+		{"document_pages", "representative_page_no", `ALTER TABLE document_pages ADD COLUMN representative_page_no INTEGER NOT NULL DEFAULT 0`},
+		{"snapshots", "processing_status", `ALTER TABLE snapshots ADD COLUMN processing_status TEXT NOT NULL DEFAULT 'saved'`},
+		{"snapshots", "revision", `ALTER TABLE snapshots ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`},
+		{"snapshots", "job_id", `ALTER TABLE snapshots ADD COLUMN job_id TEXT NOT NULL DEFAULT ''`},
+		{"snapshots", "error_code", `ALTER TABLE snapshots ADD COLUMN error_code TEXT NOT NULL DEFAULT ''`},
 		{"jobs", "generation", `ALTER TABLE jobs ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`},
 		{"jobs", "lease_until_ms", `ALTER TABLE jobs ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0`},
 		{"jobs", "retry_at_ms", `ALTER TABLE jobs ADD COLUMN retry_at_ms INTEGER NOT NULL DEFAULT 0`},

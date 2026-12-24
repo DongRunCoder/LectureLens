@@ -21,7 +21,7 @@ type knowledgeSource struct {
 
 var knowledgeSources = []knowledgeSource{
 	{
-		"SELECT 'slide', p.id AS source_id, d.id, '', d.title, p.page_no, 0, trim(p.raw_text || char(10) || p.enhanced_markdown) AS body, d.doc_type FROM documents d JOIN document_pages p ON p.document_id = d.id",
+		"SELECT 'slide', p.id AS source_id, d.id, '', d.title, p.page_no, 0, trim(p.raw_text || char(10) || p.enhanced_markdown) AS body, d.doc_type FROM documents d JOIN document_pages p ON d.is_active=1 AND p.document_id = d.id",
 		"d.course_id", "document_pages_fts", "p.id = f.page_id",
 	},
 	{
@@ -165,7 +165,7 @@ type lexicalCandidate struct {
 func (r *Repository) HasCourseSearchMaterial(ctx context.Context, courseID string, teachingOnly bool) (bool, error) {
 	var exists bool
 	err := r.store.DB().QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM documents d JOIN document_pages p ON d.id = p.document_id
+		SELECT 1 FROM documents d JOIN document_pages p ON d.is_active=1 AND d.id = p.document_id
 		WHERE d.course_id = ? AND (NOT ? OR d.doc_type NOT IN ('past_exam', 'homework'))
 		  AND (trim(p.raw_text) <> '' OR trim(p.enhanced_markdown) <> '')
 		UNION ALL

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repair"
@@ -97,39 +98,47 @@ func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 		title = filepath.Base(header.Filename)
 	}
 
+	from, to := 1, 0
+	for k, dst := range map[string]*int{"page_from": &from, "page_to": &to} {
+		if value := strings.TrimSpace(r.FormValue(k)); value != "" {
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 1 || n > 300 {
+				writeError(w, 400, "invalid_page_range", "页码须在 1 到 300 之间。")
+				return
+			}
+			*dst = n
+		}
+	}
 	sum := sha256.Sum256(rawBytes)
 	doc := repo.Document{
 		CourseID: courseID, LectureID: lectureID, DocType: docType, Title: title,
+		PageFrom: from, PageTo: to, ReplaceDocumentID: strings.TrimSpace(r.FormValue("replace_document_id")),
 		YearTerm: yearTerm, SHA256: hex.EncodeToString(sum[:]), ParseStatus: "ready",
 	}
 	if err := s.deps.Repo.ValidateDocumentUpload(r.Context(), doc); err != nil {
 		writeRepoError(w, err)
 		return
 	}
-	s.documentUploadMu.Lock()
-	defer s.documentUploadMu.Unlock()
-	var pages []repo.DocumentPage
-	var found, duplicate bool
-	doc, pages, found, duplicate, err = s.reuseDocumentUpload(r.Context(), doc, ext, rawBytes)
+	doc, pages, duplicate, err := s.acceptUpload(r.Context(), doc, ext, rawBytes)
 	if err != nil {
 		writeRepoError(w, err)
 		return
 	}
-	if !found {
-		s.storageFilesMu.Lock()
-		doc, pages, err = s.persistDocumentUpload(r.Context(), doc, nil, "", ext, rawBytes)
-		s.storageFilesMu.Unlock()
-		if err != nil {
-			writeRepoError(w, err)
-			return
-		}
-	} else if duplicate {
+	if duplicate {
 		if err := s.deps.Repo.QueueDocumentProcessing(r.Context(), doc.ID); err != nil {
 			writeRepoError(w, err)
 			return
 		}
 	}
-	s.WakeDocumentProcessing()
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async") {
+		job, _ := s.documentProcessingJob(r.Context(), doc.ID)
+		if job != nil && job.State != "done" {
+			s.WakeDocumentProcessing()
+			writeJSON(w, 202, map[string]any{"job_id": job.ID, "job": job, "document": doc, "pages": pages, "deduplicated": duplicate})
+			return
+		}
+	}
+	defer s.WakeDocumentProcessing()
 	doc, err = s.deps.Repo.GetDocument(r.Context(), doc.ID)
 	if err != nil {
 		writeRepoError(w, err)
@@ -159,6 +168,20 @@ func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 	s.writeUploadedDocument(w, r, doc, pages, duplicate)
 }
 
+// Only serialize duplicate detection and the reference to the original.
+// Parsing, model calls and response writes run outside both file locks.
+func (s *Server) acceptUpload(ctx context.Context, doc repo.Document, ext string, raw []byte) (repo.Document, []repo.DocumentPage, bool, error) {
+	s.documentUploadMu.Lock()
+	defer s.documentUploadMu.Unlock()
+	doc, pages, found, duplicate, err := s.reuseDocumentUpload(ctx, doc, ext, raw)
+	if err != nil || found {
+		return doc, pages, duplicate, err
+	}
+	s.storageFilesMu.Lock()
+	defer s.storageFilesMu.Unlock()
+	saved, pages, err := s.persistDocumentUpload(ctx, doc, nil, "", ext, raw)
+	return saved, pages, false, err
+}
 func (s *Server) reuseDocumentUpload(ctx context.Context, requested repo.Document, ext string, rawBytes []byte) (repo.Document, []repo.DocumentPage, bool, bool, error) {
 	s.storageFilesMu.Lock()
 	defer s.storageFilesMu.Unlock()
@@ -174,7 +197,7 @@ func (s *Server) reuseDocumentUpload(ctx context.Context, requested repo.Documen
 		return requested, nil, false, false, err
 	}
 	reusedPath := s.reusableDocumentFile(existing)
-	if existing.LectureID == requested.LectureID && existing.DocType == requested.DocType && reusedPath != "" {
+	if (requested.ReplaceDocumentID == "" || existing.ReplaceDocumentID == requested.ReplaceDocumentID || existing.ID == requested.ReplaceDocumentID) && existing.LectureID == requested.LectureID && existing.DocType == requested.DocType && reusedPath != "" {
 		// Old versions could unlink a still-referenced original. A re-upload repairs it.
 		_, err := s.ensureDocumentOriginal(requested, reusedPath, ext, rawBytes)
 		return existing, pages, true, true, err
@@ -300,8 +323,12 @@ func (s *Server) handleGetLectureReview(w http.ResponseWriter, r *http.Request) 
 
 	activeDocID := r.URL.Query().Get("document_id")
 	if activeDocID != "" && !slices.ContainsFunc(docs, func(doc repo.Document) bool { return doc.ID == activeDocID }) {
-		writeError(w, http.StatusBadRequest, "invalid_document", "所选课件不属于当前课时。")
-		return
+		historical, loadErr := s.deps.Repo.GetDocument(r.Context(), activeDocID)
+		if loadErr != nil || historical.CourseID != lec.CourseID || historical.DocType != "slides" || historical.LectureID != "" && historical.LectureID != lecID {
+			writeError(w, http.StatusBadRequest, "invalid_document", "所选课件不属于当前课时。")
+			return
+		}
+		docs = append(docs, historical)
 	}
 	if activeDocID == "" && len(docs) > 0 {
 		activeDocID = docs[0].ID

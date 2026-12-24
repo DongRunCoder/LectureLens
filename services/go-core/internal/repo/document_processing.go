@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 const DocumentProcessingJob = "document_ocr"
@@ -39,7 +40,7 @@ func queueDocumentProcessing(ctx context.Context, tx *sql.Tx, doc Document) erro
 		(id, job_type, target_id, state, progress_current, progress_total, checkpoint_json, error_code, created_at, updated_at)
 		VALUES (?, 'document_ocr', ?, 'queued', ?, ?, '{}', '', ?, ?)
 		ON CONFLICT(target_id) WHERE job_type = 'document_ocr' DO UPDATE SET
-			state = 'queued', generation=jobs.generation+1, pause_reason='', progress_current = excluded.progress_current, progress_total = excluded.progress_total,
+			state = 'queued', generation=jobs.generation+1, attempts=0,retry_at_ms=0,pause_reason='', progress_current = excluded.progress_current, progress_total = excluded.progress_total,
 			checkpoint_json = '{}', error_code = '', updated_at = excluded.updated_at
 		WHERE jobs.state IN ('paused', 'failed', 'done') AND jobs.pause_reason=''`, id, doc.ID, current, total, now, now)
 	if err == nil {
@@ -69,7 +70,7 @@ func (r *Repository) QueueDocumentProcessing(ctx context.Context, documentID str
 }
 
 func (r *Repository) RunnableDocumentProcessingJobs(ctx context.Context) ([]Job, error) {
-	return r.queryJobs(ctx, `WHERE job_type = 'document_ocr' AND state IN ('queued','running') ORDER BY updated_at,id`)
+	return r.queryJobs(ctx, `WHERE job_type = 'document_ocr' AND state IN ('queued','running') AND retry_at_ms<=? ORDER BY updated_at,id`, time.Now().UnixMilli())
 }
 
 func (r *Repository) ResumeDocumentOCRWithCredentials(ctx context.Context) error {
@@ -87,7 +88,7 @@ func requireDocumentJob(ctx context.Context, tx *sql.Tx, job Job) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
-	if err == nil && ((state != "running" && state != "queued") || checkpoint != job.CheckpointJSON) {
+	if err == nil && (state != "running" && state != "queued") {
 		return ErrResultInputsChanged
 	}
 	return err
@@ -111,6 +112,9 @@ func persistDocumentJobProgress(ctx context.Context, tx *sql.Tx, job Job, state,
 		}
 	} else if current == total {
 		status, state, errorCode = "ready", "done", ""
+		if err := activateDocument(ctx, tx, job.TargetID); err != nil {
+			return err
+		}
 	} else if state == "done" {
 		state, errorCode = "paused", "ocr_incomplete"
 	}
@@ -118,14 +122,16 @@ func persistDocumentJobProgress(ctx context.Context, tx *sql.Tx, job Job, state,
 	if _, err := tx.ExecContext(ctx, "UPDATE documents SET parse_status = ?, page_count = ? WHERE id = ?", status, expected, job.TargetID); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE jobs SET state = ?, progress_current = ?, progress_total = ?,
+	_, err = tx.ExecContext(ctx, `UPDATE jobs SET attempts=0,retry_at_ms=0,state = ?, progress_current = ?, progress_total = ?,
 		checkpoint_json = ?, error_code = ?, updated_at = ? WHERE id = ?`, state, current, expected, checkpoint, errorCode, now, job.ID)
 	return err
 }
 
 func (r *Repository) NextDocumentBasePage(ctx context.Context, documentID string) (int, error) {
 	var next int
-	err := r.store.DB().QueryRowContext(ctx, "SELECT COALESCE(MIN(n), 1) FROM (SELECT 1 AS n WHERE NOT EXISTS (SELECT 1 FROM document_pages WHERE document_id = ?1 AND page_no = 1) UNION ALL SELECT page_no + 1 FROM document_pages p WHERE document_id = ?1 AND NOT EXISTS (SELECT 1 FROM document_pages next WHERE next.document_id = p.document_id AND next.page_no = p.page_no + 1))", documentID).Scan(&next)
+	err := r.store.DB().QueryRowContext(ctx, `SELECT COALESCE(MIN(n),1) FROM (
+ SELECT page_from n FROM documents d WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM document_pages WHERE document_id=d.id AND page_no=d.page_from)
+ UNION ALL SELECT page_no+1 FROM document_pages p WHERE document_id=?1 AND NOT EXISTS(SELECT 1 FROM document_pages p2 WHERE p2.document_id=?1 AND p2.page_no=p.page_no+1))`, documentID).Scan(&next)
 	return next, err
 }
 
@@ -154,23 +160,15 @@ func (r *Repository) SaveDocumentBase(ctx context.Context, job Job, pages []Docu
 	}, guard)
 }
 
-func (r *Repository) NextDocumentOCRPage(ctx context.Context, documentID string, after int) (DocumentPage, bool, error) {
-	var page DocumentPage
-	var keywords string
-	err := r.store.DB().QueryRowContext(ctx, `SELECT id, document_id, page_no, keywords_json
-		FROM document_pages WHERE document_id = ? AND page_no > ? AND `+documentOCRNeeded+
-		" ORDER BY page_no LIMIT 1", documentID, after).Scan(&page.ID, &page.DocumentID, &page.PageNo, &keywords)
-	if errors.Is(err, sql.ErrNoRows) {
-		return DocumentPage{}, false, nil
-	}
-	page.NeedsVision = true
-	_ = json.Unmarshal([]byte(keywords), &page.Keywords)
-	return page, err == nil, err
-}
-
 func (r *Repository) SaveDocumentOCRPage(ctx context.Context, job Job, page DocumentPage, checkpoint string, guard func(func() error) error) error {
 	return r.store.WriteDurableTxGuarded(ctx, func(tx *sql.Tx) error {
 		if err := requireDocumentJob(ctx, tx, job); err != nil {
+			return err
+		}
+		if strings.TrimSpace(page.EnhancedMarkdown) == "" {
+			return ErrInvalidInput
+		}
+		if err := completeOCRPage(ctx, tx, page); err != nil {
 			return err
 		}
 		if page.Keywords == nil {

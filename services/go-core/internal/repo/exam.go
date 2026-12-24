@@ -193,7 +193,7 @@ func listCourseExamItems(ctx context.Context, reader rowsQueryer, courseID strin
 		SELECT e.id, e.course_id, e.document_id, COALESCE(d.doc_type, ''), e.question_no,
 		       e.topic_tags_json, e.question_type, e.weight_score, e.extracted_stem, e.source_ref
 		FROM exam_items e
-		JOIN documents d ON d.id = e.document_id AND d.course_id = e.course_id
+		JOIN documents d ON d.is_active=1 AND d.id = e.document_id AND d.course_id = e.course_id
 		WHERE e.course_id = ?
 		ORDER BY d.created_at DESC, e.question_no ASC`, courseID)
 	if err != nil {

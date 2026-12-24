@@ -397,7 +397,7 @@ func (e *Engine) vectorSearch(ctx context.Context, courseID, space string, qVec 
 			) AS passage_count
 			FROM knowledge_embeddings e
 			LEFT JOIN document_pages p ON e.source_type = 'slide' AND p.id = e.source_id
-			LEFT JOIN documents d ON d.id = p.document_id AND d.course_id = e.course_id
+			LEFT JOIN documents d ON d.is_active=1 AND d.id = p.document_id AND d.course_id = e.course_id
 			LEFT JOIN transcript_segments s ON e.source_type = 'transcript' AND s.id = e.source_id
 			LEFT JOIN lectures l ON l.id = s.lecture_id AND l.course_id = e.course_id
 			WHERE e.course_id = ? AND e.embedding_space = ? AND e.dimensions = ?
@@ -493,7 +493,7 @@ func loadVectorEvidence(ctx context.Context, tx *sql.Tx, courseID, query string,
 		SELECT candidates.key, p.raw_text, p.enhanced_markdown, '', d.doc_type
 		FROM candidates
 		JOIN document_pages p ON p.id = candidates.id
-		JOIN documents d ON d.id = p.document_id
+		JOIN documents d ON d.is_active=1 AND d.id = p.document_id
 		WHERE candidates.kind = 'slide' AND d.course_id = ?
 		UNION ALL
 		SELECT candidates.key, s.raw_text, s.repaired_text, s.zh_translation, ''
