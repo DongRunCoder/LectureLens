@@ -2,6 +2,16 @@
 
 All notable changes to **LectureLens** are documented in this file.
 
+## [0.3.1] - 2026-12-24
+
+### Fixes & Polish
+- **macOS CodeAct Sandbox Memory Enforcement**:
+  - Replaced `RLIMIT_AS` on Darwin with supported kernel limits (`RLIMIT_CORE`, `RLIMIT_CPU`), unprivileged `libproc.proc_pid_rusage` (`RUSAGE_INFO_V0`) fail-closed telemetry + parent-process memory watchdog, post-exec `ru_maxrss` peak verification, and pre-allocation / live-`weakref` NumPy array memory guards—unblocking Apple Silicon (`macos-latest`) CI and Release builds.
+- **Usage Center Card Deduplication**:
+  - Aligned provider alias normalization in `UsageView` (`bailian → bailian_asr`, `dashscope → qwen`, `deepgram → cloud_asr`, `ollama/lmstudio → local_llm`, `local_vad/local_whisper → local_asr`) with Go Core so aliased ledger rows never render duplicate service cards.
+- **Documentation & Showcase Refresh**:
+  - Replaced all desktop showcase screenshots with fresh `v0.3.x` captures (including the new 2-pane Live Classroom Workspace and Full-Stack API Usage & Spend-Guard Center) and updated `README.md` / `README.zh-CN.md`.
+
 ## [0.3.0] - 2026-12-24
 
 ### Highlights
