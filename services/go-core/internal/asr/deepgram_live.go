@@ -54,6 +54,7 @@ func OpenDeepgram(ctx context.Context, endpoint, key string, terms []string, pro
 		if res != nil {
 			code = res.StatusCode
 			res.Body.Close()
+			return nil, code, &OpenError{Status: code, RetryAfter: res.Header.Get("Retry-After")}
 		}
 		return nil, code, errors.New("Deepgram connection failed")
 	}

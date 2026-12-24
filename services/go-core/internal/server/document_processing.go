@@ -289,10 +289,8 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 	if !found {
 		return false, s.deps.Repo.FinishDocumentProcessing(ctx, job, "done", "")
 	}
-	if guard != nil {
-		if err := guard(func() error { return nil }); err != nil {
-			return false, err
-		}
+	if err := ocr.admit(ctx, s.quota, "batch"); err != nil {
+		return false, err
 	}
 	if err := caller.PostJSONWithHeaders(ctx, "/v1/documents/parse", map[string]any{
 		"file_path": source, "page_numbers": []int{page.PageNo},

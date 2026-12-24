@@ -2,6 +2,7 @@ package server
 
 import (
 	"cmp"
+	"context"
 	"os"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
@@ -36,6 +37,8 @@ func ocrTargets(c secrets.OCRCredentials) []ocrTarget {
 }
 
 type ocrRequest struct {
+	targets []ocrTarget
+	permits map[string]*llm.Permit
 	headers map[string]string
 	guard   func(func() error) error
 	pending map[string]func(int)
@@ -49,6 +52,7 @@ func (s *Server) captureOCRRequest() ocrRequest {
 		if done == nil {
 			continue
 		}
+		req.targets = append(req.targets, t)
 		req.pending[t.route.Provider+":"+t.route.Model] = done
 		if req.headers[t.keyHeader] != "" {
 			delete(req.headers, t.modelHeader)
@@ -63,6 +67,20 @@ func (s *Server) captureOCRRequest() ocrRequest {
 // Missing entries mean an earlier provider succeeded or the call was
 // canceled. Release its unused probes without altering failure counters.
 func (req ocrRequest) finish(attempts map[string]int, routeErrors map[string]bool) {
+	for name, permit := range req.permits {
+		status := 0
+		for _, t := range req.targets {
+			if t.route.Provider == name {
+				if n := attempts[name+":"+t.route.Model]; n > 0 {
+					status = n
+					if n == 429 {
+						break
+					}
+				}
+			}
+		}
+		permit.Finish(status, "")
+	}
 	for id, done := range req.pending {
 		status := attempts[id]
 		// Legacy workers only report status. Ambiguous client errors belong to the page.
@@ -71,4 +89,25 @@ func (req ocrRequest) finish(attempts map[string]int, routeErrors map[string]boo
 		}
 		done(status)
 	}
+}
+
+// A legacy worker receives the possible routes together. Acquire in preset
+// order, once per provider, and recheck the credential snapshot after waiting.
+func (req *ocrRequest) admit(ctx context.Context, quota *llm.Quota, kind string) error {
+	req.permits = map[string]*llm.Permit{}
+	for _, target := range req.targets {
+		name := target.route.Provider
+		if _, ok := req.permits[name]; ok {
+			continue
+		}
+		p, err := quota.Acquire(ctx, target.route, target.key, kind)
+		if err != nil {
+			return err
+		}
+		req.permits[name] = p
+	}
+	if req.guard != nil {
+		return req.guard(func() error { return nil })
+	}
+	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 	"io"
 	"net/http"
@@ -182,10 +183,15 @@ func (c *BailianClient) vocabularyRequest(ctx context.Context, apiKey string, in
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
 	req.Header.Set("Content-Type", "application/json")
+	permit, err := c.Quota.Acquire(ctx, llm.Route{Provider: "bailian", Capability: "vocabulary"}, apiKey, "interactive")
+	if err != nil {
+		return empty, err
+	}
 	start := time.Now()
 	row := repo.UsageLog{Provider: "bailian", Model: "speech-biasing", Capability: "vocabulary", FeatureTag: "asr_vocabulary", RequestKind: "realtime", UsageSource: "missing", Status: "network_error"}
 	defer func() { c.Meter.record(row, start) }()
 	resp, err := c.http.Do(req)
+	defer permit.FinishHTTP(resp)
 	if err != nil {
 		return empty, errors.New("Bailian vocabulary service unavailable")
 	}

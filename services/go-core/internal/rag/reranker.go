@@ -100,8 +100,16 @@ func (e *Engine) callRank(ctx context.Context, courseID string, t rankRoute, dat
 	}
 	req.Header.Set("Authorization", "Bearer "+t.key)
 	req.Header.Set("Content-Type", "application/json")
+	if e.embedder.breaker.CoolingDown(t.route, t.key) {
+		return nil
+	}
+	permit, err := e.embedder.quota.Acquire(ctx, t.route, t.key, llm.UsageKind(ctx, "rag_rerank"))
+	if err != nil {
+		return nil
+	}
 	start := time.Now()
 	resp, err := e.embedder.breaker.Do(e.embedder.httpClient, req, t.route, t.key)
+	defer permit.FinishHTTP(resp)
 	row := repo.UsageLog{Provider: t.route.Provider, Model: t.route.Model, CourseID: courseID, FeatureTag: "rag_rerank", Capability: "rerank", RequestKind: llm.UsageKind(ctx, "rag_rerank"), UsageSource: "missing", Status: "network_error"}
 	if e.repo != nil && !errors.Is(err, llm.ErrCircuitOpen) {
 		defer func() {

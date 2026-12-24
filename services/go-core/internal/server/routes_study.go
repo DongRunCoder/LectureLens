@@ -125,7 +125,10 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 			"vision_base_url": os.Getenv("LECTURE_LENS_VISION_BASE_URL"),
 			"vision_model":    os.Getenv("LECTURE_LENS_VISION_MODEL"),
 		}
-		ocrErr := workerCaller.PostJSONWithHeaders(r.Context(), "/v1/ocr/image", payload, ocr.headers, &ocrOut)
+		ocrErr := ocr.admit(r.Context(), s.quota, "interactive")
+		if ocrErr == nil {
+			ocrErr = workerCaller.PostJSONWithHeaders(r.Context(), "/v1/ocr/image", payload, ocr.headers, &ocrOut)
+		}
 		ocr.finish(ocrOut.OCRAttempts, ocrOut.OCRRouteErrors)
 		fallback = llm.Failed(ocrErr)
 		if len(ocr.headers) == 0 && ocrErr == nil {

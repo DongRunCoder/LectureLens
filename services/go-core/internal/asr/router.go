@@ -44,6 +44,7 @@ type TranscribeResult struct {
 }
 
 type HybridRouter struct {
+	quota        *llm.Quota
 	breaker      llm.Breaker
 	cloudBaseURL string
 	httpClient   *http.Client
@@ -70,6 +71,7 @@ func (h *HybridRouter) cloudRoute() llm.Route {
 func (h *HybridRouter) CloudHealth() llm.RouteHealth { return h.breaker.Health(h.cloudRoute()) }
 func (h *HybridRouter) ResetCloudCircuit()           { h.breaker.Reset("deepgram") }
 
+func (h *HybridRouter) SetQuota(q *llm.Quota)           { h.quota = q }
 func (h *HybridRouter) SetTransport(tr *http.Transport) { h.httpClient.Transport = tr }
 
 func (h *HybridRouter) HasRoute(cloudKey string) bool {
@@ -208,8 +210,16 @@ func (h *HybridRouter) transcribeCloudDeepgram(ctx context.Context, req Transcri
 	httpReq.Header.Set("Authorization", "Token "+req.CloudAPIKey)
 	httpReq.Header.Set("Content-Type", mime)
 
+	if h.breaker.CoolingDown(h.cloudRoute(), req.CloudAPIKey) {
+		return nil, &providerError{message: "ASR cooling down", retryable: true}
+	}
+	permit, err := h.quota.Acquire(ctx, h.cloudRoute(), req.CloudAPIKey, "batch")
+	if err != nil {
+		return nil, err
+	}
 	start := time.Now()
 	resp, err := h.breaker.Do(h.httpClient, httpReq, h.cloudRoute(), req.CloudAPIKey)
+	defer permit.FinishHTTP(resp)
 	row := repo.UsageLog{Provider: "cloud_asr", Model: "deepgram-nova-2", FeatureTag: "live_asr", Capability: "batch_asr", RequestKind: "batch", UsageSource: "missing", Status: "network_error"}
 	if !errors.Is(err, llm.ErrCircuitOpen) {
 		defer func() { Meter{Repo: h.repo, CourseID: req.CourseID, LectureID: req.LectureID}.record(row, start) }()

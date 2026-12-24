@@ -105,6 +105,7 @@ type cachedBalance struct {
 }
 
 type DeepSeekClient struct {
+	quota         *Quota
 	baseURL       string
 	httpClient    *http.Client
 	repo          *repo.Repository
@@ -116,6 +117,7 @@ type DeepSeekClient struct {
 	cache *cachedBalance
 }
 
+func (c *DeepSeekClient) SetQuota(q *Quota) { c.quota = q }
 func (c *DeepSeekClient) SetChainResolver(fn ChatChainResolver) {
 	c.mu.Lock()
 	c.chainResolver = fn
@@ -133,7 +135,7 @@ func (c *DeepSeekClient) WithUsageRepository(r *repo.Repository) *DeepSeekClient
 	defer c.mu.Unlock()
 	return &DeepSeekClient{
 		baseURL: c.baseURL, httpClient: c.httpClient, repo: r, cacheTTL: c.cacheTTL,
-		chainResolver: c.chainResolver, breaker: c.breaker,
+		chainResolver: c.chainResolver, breaker: c.breaker, quota: c.quota,
 	}
 }
 
@@ -509,6 +511,11 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 		endpoint += "/chat/completions"
 	}
 
+	permit, err := c.quota.Acquire(ctx, target.route(requestedModel, in.FeatureTag), target.APIKey, UsageKind(ctx, in.FeatureTag))
+	if err != nil {
+		return ChatResponse{}, err
+	}
+	defer permit.Finish(0, "")
 	start := time.Now()
 
 	if in.CheckCredential != nil {
@@ -579,6 +586,7 @@ func (c *DeepSeekClient) chatCompleteSingle(ctx context.Context, target ChatRout
 		_, _ = c.repo.RecordUsage(context.Background(), row)
 	}()
 	resp, err := c.send(req, target)
+	defer permit.FinishHTTP(resp)
 	received()
 	if err != nil {
 		var netErr net.Error

@@ -25,6 +25,7 @@ import (
 )
 
 type EmbeddingClient struct {
+	quota             *llm.Quota
 	breaker           llm.Breaker
 	httpClient        *http.Client
 	repo              *repo.Repository
@@ -41,6 +42,7 @@ func (c *EmbeddingClient) Health(baseURL, model string) llm.RouteHealth {
 }
 func (c *EmbeddingClient) ResetCircuit(provider string) { c.breaker.Reset(provider) }
 
+func (c *EmbeddingClient) SetQuota(q *llm.Quota)             { c.quota = q }
 func (c *EmbeddingClient) SetTransport(tr http.RoundTripper) { c.httpClient.Transport = tr }
 
 func (c *EmbeddingClient) SetCredentialCheck(fn func(key, endpoint, model string) bool) {
@@ -169,6 +171,15 @@ func (c *EmbeddingClient) embedBatch(ctx context.Context, apiKey, baseURL, model
 		"model": model,
 		"input": inputs,
 	})
+	route := embeddingRoute(endpoint, model)
+	if c.breaker.CoolingDown(route, apiKey) {
+		return EmbedResult{}, fmt.Errorf("%s 端点正在冷却", provLabel)
+	}
+	permit, err := c.quota.Acquire(ctx, route, apiKey, llm.UsageKind(ctx, "rag_embed"))
+	if err != nil {
+		return EmbedResult{}, err
+	}
+	defer permit.Finish(0, "")
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -181,7 +192,8 @@ func (c *EmbeddingClient) embedBatch(ctx context.Context, apiKey, baseURL, model
 	}
 
 	row := repo.UsageLog{Provider: provCode, Model: llm.ScrubSecrets(model), FeatureTag: "rag_embed", Capability: "embedding", RequestKind: llm.UsageKind(ctx, "rag_embed"), CourseID: courseID, Status: "network_error", UsageSource: "missing"}
-	resp, err := c.breaker.Do(c.httpClient, req, embeddingRoute(endpoint, model), apiKey)
+	resp, err := c.breaker.Do(c.httpClient, req, route, apiKey)
+	defer permit.FinishHTTP(resp)
 	if c.repo != nil && !errors.Is(err, llm.ErrCircuitOpen) {
 		defer func() {
 			row.LatencyMS = time.Since(start).Milliseconds()

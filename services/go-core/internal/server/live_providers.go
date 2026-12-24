@@ -65,7 +65,21 @@ func (s *Server) openLive(ctx context.Context, route liveRoute, courseID, lectur
 		case <-attempt.Done():
 		}
 	}()
-	link := &liveLink{route: route, cancel: cancel}
+	var permit *llm.Permit
+	var retryAfter string
+	acquire := func() bool {
+		limited, stop := context.WithTimeout(attempt, 3*time.Second)
+		defer stop()
+		var err error
+		permit, err = s.quota.Acquire(limited, route.route, route.key, "realtime")
+		if err != nil {
+			finish(0)
+			cancel()
+			return false
+		}
+		return true
+	}
+	link := &liveLink{route: route, cancel: func() { cancel(); permit.Finish(200, "") }}
 	meter := asr.Meter{Repo: s.deps.Repo, CourseID: courseID, LectureID: lectureID, Region: route.bailian.Region}
 	started := time.Now()
 	status := 502
@@ -82,9 +96,18 @@ func (s *Server) openLive(ctx context.Context, route liveRoute, courseID, lectur
 		}
 		link.hotwords = len(keys) > 0
 		meter.Keyterms = link.hotwords
-		link.LiveSession, status, _ = asr.OpenDeepgram(attempt, endpoint, route.key, keys, s.deps.Vault.Proxy)
+		if !acquire() {
+			return nil
+		}
+		started = time.Now()
+		var err error
+		link.LiveSession, status, err = asr.OpenDeepgram(attempt, endpoint, route.key, keys, s.deps.Vault.Proxy)
+		if refused, ok := err.(*asr.OpenError); ok {
+			retryAfter = refused.RetryAfter
+		}
 	} else if provider, err := bailianClient(route.bailian); err == nil {
 		provider.Meter = meter
+		provider.Quota = s.quota
 		provider.SetTransport(s.deps.Vault.Transport())
 		cfg := asr.BailianConfig{APIKey: route.key, SentenceSilenceMS: 700}
 		if len(terms) > 0 {
@@ -96,12 +119,16 @@ func (s *Server) openLive(ctx context.Context, route liveRoute, courseID, lectur
 			}
 		}
 		link.hotwords = cfg.VocabularyID != ""
+		if !acquire() {
+			return nil
+		}
 		started = time.Now()
 		if up, err := provider.Open(attempt, cfg); err == nil {
 			link.LiveSession = up
 			status = 200
 		} else if refused, ok := err.(*asr.OpenError); ok {
 			status = refused.Status
+			retryAfter = refused.RetryAfter
 		}
 	}
 	if attempt.Err() != nil {
@@ -112,6 +139,7 @@ func (s *Server) openLive(ctx context.Context, route liveRoute, courseID, lectur
 		if link.LiveSession != nil {
 			link.Close()
 		}
+		permit.Finish(status, retryAfter)
 		meter.OpenFailed(route.route.Provider, route.route.Model, status, started)
 		cancel()
 		return nil

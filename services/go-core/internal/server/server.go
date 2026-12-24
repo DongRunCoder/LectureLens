@@ -59,6 +59,7 @@ type Dependencies struct {
 }
 
 type Server struct {
+	quota                *llm.Quota
 	models               *models.Manager
 	localMu              sync.Mutex
 	lastProbe            time.Time
@@ -145,13 +146,6 @@ func New(deps Dependencies) *Server {
 		})
 		deps.RAG.Embedder().SetTransport(llm.PublicTransport{Base: vault.Transport()})
 		deps.RAG.Embedder().SetCredentialCheck(func(key, endpoint, model string) bool {
-			// The direct DashScope connectivity probe may test the standard model
-			// even when a separate credential occupies that target in failover.
-			if endpoint == secrets.DefaultDashScopeBaseURL+"/embeddings" && model == secrets.DefaultEmbeddingModel {
-				if current, ok := vault.Get(secrets.ProviderVision); ok && key == current {
-					return true
-				}
-			}
 			for _, target := range vault.ResolveEmbeddingChain() {
 				base := strings.TrimRight(target.BaseURL, "/")
 				if !strings.HasSuffix(base, "/embeddings") {
@@ -201,7 +195,17 @@ func New(deps Dependencies) *Server {
 	if deps.RSI != nil && deps.Eval != nil {
 		deps.RSI.SetGoldenGate(deps.Eval.PromotionGate(deps.Vault))
 	}
-	s := &Server{
+	// Shared across clients and credential reuse. Eight background slots
+	// leave one interactive and two live slots at full capacity.
+	quota := llm.NewQuota(11, 240)
+	if deps.DeepSeek != nil {
+		deps.DeepSeek.SetQuota(quota)
+	}
+	if deps.RAG != nil {
+		deps.RAG.Embedder().SetQuota(quota)
+	}
+	deps.ASR.SetQuota(quota)
+	s := &Server{quota: quota,
 		deps: deps, mux: http.NewServeMux(),
 		audioClaims:    make(map[string]bool),
 		audioAvailable: make(chan struct{}, 1), audioRecover: make(chan struct{}, 1), translationAvailable: make(chan struct{}, 1),

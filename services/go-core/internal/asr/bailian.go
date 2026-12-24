@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
 	"io"
 	"net"
 	"net/http"
@@ -68,6 +69,7 @@ type bailianEvent struct {
 }
 
 type BailianClient struct {
+	Quota   *llm.Quota
 	Meter   Meter
 	wsURL   string
 	apiBase string
@@ -156,7 +158,7 @@ func (c *BailianClient) Open(ctx context.Context, cfg BailianConfig) (*BailianSe
 			if response.Body != nil {
 				_ = response.Body.Close()
 			}
-			return nil, &OpenError{response.StatusCode}
+			return nil, &OpenError{Status: response.StatusCode, RetryAfter: response.Header.Get("Retry-After")}
 		}
 		return nil, errors.New("Bailian ASR connection unavailable")
 	}
@@ -328,8 +330,11 @@ func (s *BailianSession) Close() error {
 	return nil
 }
 
-type OpenError struct{ Status int }
+type OpenError struct {
+	Status     int
+	RetryAfter string
+}
 
 func (e *OpenError) Error() string {
-	return fmt.Sprintf("Bailian ASR connection refused (HTTP %d)", e.Status)
+	return fmt.Sprintf("ASR connection refused (HTTP %d)", e.Status)
 }
