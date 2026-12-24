@@ -51,3 +51,14 @@ def test_worker_can_load_numpy_while_stdin_is_monitored(tmp_path):
                 worker.kill()
                 raise
         assert worker.returncode == 0
+
+def test_httpx_in_runtime_dependencies():
+    import tomllib
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))["project"]
+    assert any(req.startswith("httpx>=") for req in project["dependencies"])
+    lock = tomllib.loads((root / "uv.lock").read_text("utf-8"))
+    package = next(p for p in lock["package"] if p["name"] == project["name"])
+    assert "httpx" in {req["name"] for req in package["dependencies"]}

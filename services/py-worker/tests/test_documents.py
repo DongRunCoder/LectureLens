@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import io
+import httpx
 import json
 import zipfile
 from pathlib import Path
@@ -263,17 +263,17 @@ def test_vision_ocr_rejects_missing_transcription_and_preserves_formula(monkeypa
     requests: list[dict[str, Any]] = []
     formula = r"定积分 Definite integral: \(\int_0^1 3x^2\,dx=1\)"
 
-    def reply(request, timeout):
-        payload = json.loads(request.data)
+    def reply(self, request, **kwargs):
+        payload = json.loads(request.content)
         requests.append(payload)
         incomplete = len(requests) == 1
         content = first_content if incomplete else f"```markdown\n{formula}\n```"
-        return io.BytesIO(json.dumps({"choices": [{
+        return httpx.Response(200, json={"choices": [{
             "message": {"content": content}, "finish_reason": finish_reason if incomplete else "stop",
-        }]}).encode())
+        }]})
 
     monkeypatch.delenv("LECTURE_LENS_SILICONFLOW_OCR_MODEL", raising=False)
-    monkeypatch.setattr("app.vision.urllib.request.urlopen", reply)
+    monkeypatch.setattr("app.vision.httpx.Client.send", reply)
     text, status_str, usage = VisionEnhancer().enhance_image(
         image_bytes=b"isolated fixture image", siliconflow_api_key="fixture"
     )

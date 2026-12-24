@@ -107,29 +107,10 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "snapshot_write_failed", "保存黑板截图失败。")
 			return
 		}
-		var ocrOut struct {
-			OCRRouteErrors map[string]bool `json:"ocr_route_errors"`
-			OCRAttempts    map[string]int  `json:"ocr_attempts"`
-			OCRMarkdown    string          `json:"ocr_markdown"`
-			ParseSource    string          `json:"parse_source"`
-			Usage          *struct {
-				Provider         string `json:"provider"`
-				Model            string `json:"model"`
-				PromptTokens     int64  `json:"prompt_tokens"`
-				CompletionTokens int64  `json:"completion_tokens"`
-			} `json:"usage"`
-		}
 		ocr := s.captureOCRRequest()
-		payload := map[string]any{
-			"image_path":      staged.Name(),
-			"vision_base_url": os.Getenv("LECTURE_LENS_VISION_BASE_URL"),
-			"vision_model":    os.Getenv("LECTURE_LENS_VISION_MODEL"),
-		}
-		ocrErr := ocr.admit(r.Context(), s.quota, "interactive")
-		if ocrErr == nil {
-			ocrErr = workerCaller.PostJSONWithHeaders(r.Context(), "/v1/ocr/image", payload, ocr.headers, &ocrOut)
-		}
-		ocr.finish(ocrOut.OCRAttempts, ocrOut.OCRRouteErrors)
+		ocrOut, ocrErr := s.runOCR(r.Context(), ocr, "/v1/ocr/image", map[string]any{
+			"image_path": staged.Name(), "vision_base_url": os.Getenv("LECTURE_LENS_VISION_BASE_URL"),
+		}, repo.Document{CourseID: lec.CourseID, LectureID: lec.ID}, "")
 		fallback = llm.Failed(ocrErr)
 		if len(ocr.headers) == 0 && ocrErr == nil {
 			fallback = llm.LocalResult(true)
@@ -142,22 +123,8 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 			if ocrOut.ParseSource != "" {
 				parseSource = ocrOut.ParseSource
 			}
-			if ocrOut.Usage != nil {
-				cost, currency := llm.EstimateCost(ocrOut.Usage.Model, ocrOut.Usage.PromptTokens, 0, ocrOut.Usage.CompletionTokens)
-				provider := ocrOut.Usage.Provider
-				if provider == "" {
-					provider = "qwen"
-				}
-				_, _ = s.deps.Repo.RecordUsage(r.Context(), repo.UsageLog{
-					Provider: provider, Model: ocrOut.Usage.Model, FeatureTag: "snapshot_ocr",
-					CourseID: lec.CourseID, LectureID: lec.ID,
-					PromptTokens: ocrOut.Usage.PromptTokens, CompletionTokens: ocrOut.Usage.CompletionTokens,
-					EstimatedCost: cost, Currency: currency, Status: "ok",
-				})
-			}
 		}
 	}
-
 	s.storageFilesMu.Lock()
 	defer s.storageFilesMu.Unlock()
 	if _, err := s.deps.Repo.GetLecture(r.Context(), lec.ID); err != nil {

@@ -59,3 +59,49 @@ def test_ocr_separates_route_errors_from_page_errors(monkeypatch):
         scoped.enhance_image(b"fixture", siliconflow_api_key="test")
         assert scoped.attempts == {"siliconflow:fixture": status}
         assert bool(scoped.route_errors.get("siliconflow:fixture")) == route_error
+
+
+def test_single_route_keeps_rejected_usage_and_isolates_proxies(monkeypatch):
+    import httpx
+
+    pool = VisionEnhancer()
+    connections = []
+    sent = []
+    real_init = httpx.Client.__init__
+
+    def connect(self, *args, **kwargs):
+        assert kwargs["trust_env"] is False
+        connections.append(kwargs["proxy"])
+        real_init(self, *args, **kwargs)
+
+    def send(self, request, **kwargs):
+        sent.append(request.headers["Authorization"])
+        assert "cookie" not in request.headers
+        if len(sent) == 2:
+            return httpx.Response(429, headers={"retry-after": "9"}, text="private error")
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "}" if len(sent) == 1 else "Valid notes on calculus"}}],
+            "usage": {"prompt_tokens": 31, "completion_tokens": 7,
+                      "prompt_tokens_details": {"cached_tokens": 12}},
+        })
+
+    monkeypatch.setattr(httpx.Client, "__init__", connect)
+    monkeypatch.setattr(httpx.Client, "send", send)
+    monkeypatch.setattr(pool._ocr, "available", lambda: True)
+    monkeypatch.setattr(pool._ocr, "ocr_bytes", lambda _: "must not run")
+    reports = []
+    for proxy, key in [("http://127.0.0.1:8765", "one"), ("", "two"), ("http://127.0.0.1:8765", "three")]:
+        scoped = pool.with_models("", "fixture", proxy=proxy, single=True)
+        text, _, _ = scoped.enhance_image(b"bytes", siliconflow_api_key=key, vision_api_key="unused")
+        assert text == ("Valid notes on calculus" if key == "three" else "")
+        assert len(scoped.attempts_usage) == 1
+        reports.append(scoped.attempts_usage[0])
+    assert sent == ["Bearer one", "Bearer two", "Bearer three"]
+    assert connections == ["http://127.0.0.1:8765", None]
+    assert reports[0]["status"] == "invalid_response"
+    assert reports[0]["cache_hit_tokens"] == 12
+    assert reports[1]["usage_missing"] and reports[1]["retry_after"] == "9"
+    assert reports[2]["status"] == "ok"
+    assert all(r["latency_ms"] >= 0 for r in reports)
+    assert "private error" not in str(reports)
+    pool.close()

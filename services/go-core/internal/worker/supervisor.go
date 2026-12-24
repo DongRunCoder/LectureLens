@@ -83,9 +83,11 @@ func NewSupervisor(cfg Config) *Supervisor {
 	if cfg.Enabled {
 		state = "stopped"
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	return &Supervisor{
 		cfg:    cfg,
-		client: &http.Client{Timeout: 3 * time.Second, CheckRedirect: noRedirect},
+		client: &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: noRedirect},
 		status: Status{State: state},
 	}
 }
@@ -406,7 +408,7 @@ func (s *Supervisor) PostJSONWithHeaders(ctx context.Context, path string, paylo
 	if path == "/v1/documents/parse" {
 		timeout = 180 * time.Second
 	}
-	longClient := &http.Client{Timeout: timeout, CheckRedirect: noRedirect}
+	longClient := &http.Client{Transport: s.client.Transport, Timeout: timeout, CheckRedirect: noRedirect}
 	resp, err := longClient.Do(req)
 	if err != nil {
 		if lifetime.Err() != nil {

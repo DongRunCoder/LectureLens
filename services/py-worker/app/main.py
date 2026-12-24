@@ -82,7 +82,16 @@ def create_app(
     asr_engine: WhisperEngine | None = None,
     vision_enhancer: VisionEnhancer | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="LectureLens Python Worker", version=os.environ.get("LECTURE_LENS_VERSION", "dev"), docs_url=None, redoc_url=None)
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            enhancer.close()
+
+    app = FastAPI(lifespan=lifespan, title="LectureLens Python Worker", version=os.environ.get("LECTURE_LENS_VERSION", "dev"), docs_url=None, redoc_url=None)
     capabilities = detect_capabilities()
     engine = asr_engine or WhisperEngine()
     enhancer = vision_enhancer or VisionEnhancer()
@@ -165,6 +174,8 @@ def create_app(
     @app.post("/v1/documents/parse", dependencies=[Depends(verify_bearer)])
     def parse_doc_endpoint(
         payload: ParseDocumentPayload,
+        x_proxy_url: str = Header(default=""),
+        x_ocr_single: str = Header(default=""),
         x_deepseek_ocr_model: str = Header(default=""),
         x_siliconflow_ocr_model: str = Header(default=""),
         x_dashscope_ocr_model: str = Header(default=""),
@@ -173,7 +184,7 @@ def create_app(
         x_siliconflow_api_key: str | None = Header(default=None),
     ) -> dict[str, object]:
         try:
-            scoped = enhancer.with_models(x_deepseek_ocr_model, x_siliconflow_ocr_model)
+            scoped = enhancer.with_models(x_deepseek_ocr_model, x_siliconflow_ocr_model, proxy=x_proxy_url, single=x_ocr_single == "1")
             result = parse_document(
                 file_path=payload.file_path,
                 enhancer=scoped,
@@ -188,7 +199,7 @@ def create_app(
                 page_limit=payload.page_limit,
             )
             return {**result, "ocr_attempts": scoped.attempts,
-                "ocr_route_errors": scoped.route_errors}
+                "ocr_route_errors": scoped.route_errors, "attempts_usage": scoped.attempts_usage}
         except DocumentValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -203,6 +214,8 @@ def create_app(
     @app.post("/v1/ocr/image", dependencies=[Depends(verify_bearer)])
     def ocr_image_endpoint(
         payload: OCRImagePayload,
+        x_proxy_url: str = Header(default=""),
+        x_ocr_single: str = Header(default=""),
         x_deepseek_ocr_model: str = Header(default=""),
         x_siliconflow_ocr_model: str = Header(default=""),
         x_dashscope_ocr_model: str = Header(default=""),
@@ -246,10 +259,10 @@ def create_app(
             kwargs["deepseek_api_key"] = x_deepseek_api_key
         if x_siliconflow_api_key:
             kwargs["siliconflow_api_key"] = x_siliconflow_api_key
-        scoped = enhancer.with_models(x_deepseek_ocr_model, x_siliconflow_ocr_model)
+        scoped = enhancer.with_models(x_deepseek_ocr_model, x_siliconflow_ocr_model, proxy=x_proxy_url, single=x_ocr_single == "1")
         md, parse_source, usage = scoped.enhance_image(**kwargs)  # type: ignore[arg-type]
         return {"ocr_markdown": md, "parse_source": parse_source, "usage": usage, "ocr_attempts": scoped.attempts,
-                "ocr_route_errors": scoped.route_errors}
+                "ocr_route_errors": scoped.route_errors, "attempts_usage": scoped.attempts_usage}
 
     @app.post("/v1/sandbox/exec", dependencies=[Depends(verify_bearer)])
     def sandbox_exec_endpoint(payload: SandboxExecPayload) -> dict[str, object]:

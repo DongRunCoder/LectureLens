@@ -8,7 +8,11 @@ import re
 import threading
 import unicodedata
 import urllib.error
-import urllib.request
+import time
+from collections import OrderedDict
+from contextlib import contextmanager
+
+import httpx
 from collections import Counter
 from typing import Any
 
@@ -86,14 +90,71 @@ def _route_error(status: int, raw: bytes) -> bool:
     ))
 
 
+class _Clients:
+    """Share TCP connections, never request headers or implicit proxy settings."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.clients = OrderedDict()
+        self.active = Counter()
+
+    @contextmanager
+    def acquire(self, proxy: str):
+        with self.lock:
+            client = self.clients.get(proxy)
+            if client is None:
+                client = httpx.Client(proxy=proxy or None, trust_env=False, follow_redirects=False,
+                                      timeout=httpx.Timeout(35, connect=8),
+                                      limits=httpx.Limits(max_connections=12, max_keepalive_connections=8))
+                self.clients[proxy] = client
+            self.clients.move_to_end(proxy)
+            self.active[proxy] += 1
+        try:
+            yield client
+        finally:
+            stale = []
+            with self.lock:
+                self.active[proxy] -= 1
+                if not self.active[proxy]:
+                    del self.active[proxy]
+                for key in list(self.clients):
+                    if len(self.clients) <= 4:
+                        break
+                    if not self.active[key]:
+                        stale.append(self.clients.pop(key))
+            for unused in stale:
+                unused.close()
+
+    def close(self):
+        with self.lock:
+            clients = list(self.clients.values())
+            self.clients.clear()
+        for client in clients:
+            client.close()
+
+
+class _Rejected(Exception):
+    def __init__(self, code, raw, retry_after):
+        self.code = code
+        self.route_error = _route_error(code, raw)
+        self.retry_after = retry_after
+
+
+def _tokens(value):
+    return min(2**31 - 1, max(0, value)) if isinstance(value, int) else 0
+
+
 class VisionEnhancer:
     _sf_model = ""
 
-    def with_models(self, deepseek: str, siliconflow: str) -> VisionEnhancer:
+    def with_models(self, deepseek: str, siliconflow: str, *, proxy: str = "", single: bool = False) -> VisionEnhancer:
         from copy import copy
 
         scoped = copy(self)  # Share the locked local OCR engine, never mutate concurrent routes.
         scoped.attempts = {}
+        scoped.attempts_usage = []
+        scoped._single = single
+        scoped._proxy = proxy
         scoped.route_errors = {}
         scoped._sf_model = siliconflow
         return scoped
@@ -102,6 +163,13 @@ class VisionEnhancer:
         self.attempts: dict[str, int] = {}
         self.route_errors: dict[str, bool] = {}
         self._ocr = LocalRapidOCR()
+        self._clients = _Clients()
+        self.attempts_usage: list[dict[str, Any]] = []
+        self._single = False
+        self._proxy = ""
+
+    def close(self):
+        self._clients.close()
 
     def build_provider_chain(
         self,
@@ -148,10 +216,13 @@ class VisionEnhancer:
             vision_base_url=vision_base_url,
             vision_model=vision_model,
         )
-        for prov_code, base_url, model, key in chain:
+        for prov_code, base_url, model, key in (chain[:1] if self._single else chain):
             # Report only the requested route and status. Never relay a raw
             # provider exception, response body or key back to Core.
             route = f"{prov_code}:{model}"
+            started = time.monotonic()
+            attempt = {"provider": prov_code, "model": model, "status": "network_error",
+                       "usage_missing": True, "cache_hit_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0}
             try:
                 md, usage = self._call_vision_api(
                     image_bytes=image_bytes,
@@ -162,10 +233,23 @@ class VisionEnhancer:
                     provider_override=prov_code,
                 )
                 self.attempts[route] = 200
+                attempt["status"] = "invalid_response"
+                if usage:
+                    for field in ("prompt_tokens", "completion_tokens", "cache_hit_tokens"):
+                        attempt[field] = _tokens(usage.get(field))
+                    attempt["usage_missing"] = usage.get("usage_missing", "prompt_tokens" not in usage)
                 if md.strip() and not _is_degenerate_ocr(md):
+                    attempt["status"] = "ok"
                     return md.strip(), "vision_api", usage
+            except _Rejected as exc:
+                self.attempts[route] = exc.code
+                attempt["status"] = f"http_{exc.code}"
+                attempt["retry_after"] = exc.retry_after
+                if exc.route_error:
+                    self.route_errors[route] = True
             except urllib.error.HTTPError as exc:
                 self.attempts[route] = exc.code
+                attempt["status"] = f"http_{exc.code}"
                 try:
                     if exc.code in (400, 404) and _route_error(exc.code, exc.read(4096)):
                         self.route_errors[route] = True
@@ -175,7 +259,13 @@ class VisionEnhancer:
                     exc.close()
             except Exception:
                 self.attempts[route] = 502
+            finally:
+                attempt["http_status"] = self.attempts[route]
+                attempt["latency_ms"] = int((time.monotonic() - started) * 1000)
+                self.attempts_usage.append(attempt)
 
+        if self._single and chain:
+            return "", "text_only", None
         if self._ocr.available():
             try:
                 text = self._ocr.ocr_bytes(image_bytes)
@@ -224,25 +314,36 @@ class VisionEnhancer:
                 },
             ],
         }
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=35) as resp:
-            data = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
+        # Construct a fresh request so a cookie set by another credential
+        # cannot be replayed from the shared transport.
+        req = httpx.Request("POST", endpoint, json=payload, headers={"Authorization": f"Bearer {api_key}"})
+        with self._clients.acquire(self._proxy) as client:
+            resp = client.send(req, stream=True)
+            try:
+                limit = 4 * 1024 * 1024 if resp.status_code == 200 else 4096
+                raw = bytearray()
+                for chunk in resp.iter_bytes(chunk_size=16384):
+                    raw.extend(chunk[:limit + 1 - len(raw)])
+                    if len(raw) > limit:
+                        break
+                if resp.status_code != 200:
+                    retry = resp.headers.get("retry-after", "")
+                    if not re.fullmatch(r"\d{1,9}|[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} [\d:]{8} GMT", retry):
+                        retry = ""
+                    raise _Rejected(resp.status_code, bytes(raw[:limit]), retry)
+                if len(raw) > limit:
+                    raise ValueError("Oversized OCR response")
+                data = json.loads(raw)
+            finally:
+                resp.close()
         choices = data.get("choices") or []
         choice = choices[0] if choices else {}
         if choice.get("finish_reason") not in (None, "", "stop"):
-            raise ValueError("OCR response did not finish normally")
+            choice = {}
         msg = choice.get("message") or {}
         content = msg.get("content")
         if not isinstance(content, str) or msg.get("tool_calls"):
-            raise ValueError("OCR response did not contain a transcription")
+            content = ""
         content = _OUTER_MARKDOWN_FENCE_RE.sub(r"\1", content.strip())
         raw_usage = data.get("usage") or {}
         prov = provider_override or (
@@ -257,10 +358,14 @@ class VisionEnhancer:
         reported = str(data.get("model") or model)
         if api_key in reported or re.search(r"(?i)(?:^|[^a-z0-9])(?:sk|ds)-[a-z0-9_-]{8,}", reported):
             reported = model
+        prompt = _tokens(raw_usage.get("prompt_tokens"))
+        cached = raw_usage.get("prompt_cache_hit_tokens") or (raw_usage.get("prompt_tokens_details") or {}).get("cached_tokens")
         usage = {
             "provider": prov,
             "model": reported,
-            "prompt_tokens": int(raw_usage.get("prompt_tokens") or 0),
-            "completion_tokens": int(raw_usage.get("completion_tokens") or 0),
+            "prompt_tokens": prompt,
+            "completion_tokens": _tokens(raw_usage.get("completion_tokens")),
+            "cache_hit_tokens": min(prompt, _tokens(cached)),
+            "usage_missing": not all(isinstance(raw_usage.get(k), int) for k in ("prompt_tokens", "completion_tokens")),
         }
         return content, usage

@@ -6,6 +6,8 @@ requires-python = ">=3.12"
 dependencies = [
     "av>=19.0.2",
     "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    "socksio>=1.0.0",
     "uvicorn>=0.32.0",
     "python-pptx>=1.0.0",
     "pymupdf>=1.25.0",
@@ -22,7 +24,6 @@ asr = [
 ]
 dev = [
     "pytest>=8.3.0",
-    "httpx>=0.28.0",
 ]
 
 [tool.pytest.ini_options]

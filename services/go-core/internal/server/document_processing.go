@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -24,12 +23,11 @@ type parsedDocumentBatch struct {
 	OCRAttempts    map[string]int      `json:"ocr_attempts"`
 	PageCount      int                 `json:"page_count"`
 	Pages          []repo.DocumentPage `json:"pages"`
-	Usage          []struct {
-		Provider         string `json:"provider"`
-		Model            string `json:"model"`
-		PromptTokens     int64  `json:"prompt_tokens"`
-		CompletionTokens int64  `json:"completion_tokens"`
-	} `json:"vision_usages"`
+	Usage          []ocrUsage          `json:"vision_usages"`
+	SnapshotUsage  *ocrUsage           `json:"usage"`
+	Attempts       []ocrUsage          `json:"attempts_usage"`
+	OCRMarkdown    string              `json:"ocr_markdown"`
+	ParseSource    string              `json:"parse_source"`
 }
 
 type documentOCRCheckpoint struct {
@@ -279,19 +277,6 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 	if err != nil || !info.Mode().IsRegular() {
 		return false, s.deps.Repo.FinishDocumentProcessing(ctx, job, "paused", "document_original_unavailable")
 	}
-	var result parsedDocumentBatch
-	ocr := s.captureOCRRequest()
-	defer func() { ocr.finish(result.OCRAttempts, result.OCRRouteErrors) }()
-	headers, guard := ocr.headers, ocr.guard
-	if len(headers) == 0 && s.deps.DocWorker == nil && s.deps.Worker != nil {
-		workerStatus := s.deps.Worker.Status()
-		if workerStatus.State != "ready" {
-			return false, &worker.WorkerError{Status: 503, Code: "worker_unavailable"}
-		}
-		if !workerStatus.Capabilities["rapidocr"] {
-			return false, s.deps.Repo.FinishDocumentProcessing(ctx, job, "paused", "ocr_unavailable")
-		}
-	}
 	var checkpoint documentOCRCheckpoint
 	page, found, err := s.deps.Repo.ClaimOCRPage(ctx, job, 3*time.Minute)
 	if err != nil {
@@ -306,22 +291,24 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 			_ = s.deps.Repo.ReleaseOCRPage(context.WithoutCancel(ctx), page)
 		}
 	}()
-	if err := ocr.admit(ctx, s.quota, "batch"); err != nil {
-		return false, err
+	ocr := s.captureOCRRequest()
+
+	if len(ocr.targets) == 0 && s.deps.DocWorker == nil && s.deps.Worker != nil {
+		workerStatus := s.deps.Worker.Status()
+		if workerStatus.State != "ready" {
+			return false, &worker.WorkerError{Status: 503, Code: "worker_unavailable"}
+		}
+		if !workerStatus.Capabilities["rapidocr"] {
+			return false, s.deps.Repo.FinishDocumentProcessing(ctx, job, "paused", "ocr_unavailable")
+		}
 	}
-	reservations, err := s.reserveOCR(ctx, ocr, doc, job.ID)
+	result, err := s.runOCR(ctx, ocr, "/v1/documents/parse", map[string]any{
+		"file_path": source, "page_numbers": []int{page.PageNo},
+		"vision_base_url": os.Getenv("LECTURE_LENS_VISION_BASE_URL"),
+	}, doc, job.ID)
 	if reason := repo.SpendPause(err); reason != "" {
 		return false, s.deps.Repo.FinishDocumentProcessing(ctx, job, "paused", reason)
 	}
-	if err != nil {
-		return false, err
-	}
-	err = caller.PostJSONWithHeaders(ctx, "/v1/documents/parse", map[string]any{
-		"file_path": source, "page_numbers": []int{page.PageNo},
-		"vision_base_url": os.Getenv("LECTURE_LENS_VISION_BASE_URL"),
-		"vision_model":    os.Getenv("LECTURE_LENS_VISION_MODEL"),
-	}, headers, &result)
-	s.accountOCR(doc, reservations, result, err)
 	if err != nil {
 		return false, err
 	}
@@ -339,7 +326,7 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 	}
 	checkpoint.After = page.PageNo
 	nextCheckpoint, _ := json.Marshal(checkpoint)
-	if err := s.deps.Repo.SaveDocumentOCRPage(ctx, job, page, string(nextCheckpoint), guard); err != nil {
+	if err := s.deps.Repo.SaveDocumentOCRPage(ctx, job, page, string(nextCheckpoint), ocr.guard); err != nil {
 		return false, err
 	}
 	committed = true
@@ -407,8 +394,7 @@ func (s *Server) publishJob(job repo.Job) {
 	}
 }
 
-// The legacy worker can try more than one model on a page. Reserve each
-// possible paid attempt before dispatch and release only known unused routes.
+// Reserve only the route about to be dispatched.
 func (s *Server) reserveOCR(ctx context.Context, ocr ocrRequest, doc repo.Document, job string) (map[string]repo.UsageLog, error) {
 	pending := map[string]repo.UsageLog{}
 	for _, t := range ocr.targets {
@@ -422,38 +408,4 @@ func (s *Server) reserveOCR(ctx context.Context, ocr ocrRequest, doc repo.Docume
 		pending[row.Provider+":"+row.Model] = row
 	}
 	return pending, nil
-}
-func (s *Server) accountOCR(doc repo.Document, pending map[string]repo.UsageLog, result parsedDocumentBatch, workerErr error) {
-	ctx := context.Background()
-	for _, u := range result.Usage {
-		id := u.Provider + ":" + u.Model
-		row, ok := pending[id]
-		if !ok {
-			row = repo.UsageLog{Provider: u.Provider, Model: u.Model, RequestKind: "batch", Capability: "ocr", FeatureTag: "ppt_vision", CourseID: doc.CourseID, LectureID: doc.LectureID}
-		}
-		row.UsageSource = "provider"
-		row.PromptTokens = u.PromptTokens
-		row.CompletionTokens = u.CompletionTokens
-		llm.PriceAttempt(s.deps.Repo, &row)
-		_, _ = s.deps.Repo.RecordUsage(ctx, row)
-		delete(pending, id)
-	}
-	for id, row := range pending {
-		status, attempted := result.OCRAttempts[id]
-		if !attempted && workerErr == nil && len(result.OCRAttempts) > 0 {
-			_ = s.deps.Repo.ReleaseUnsent(ctx, row.AttemptID)
-			continue
-		}
-		if !attempted && row.AttemptID == "" {
-			continue
-		}
-		row.Status = "unknown"
-		if status == 200 {
-			row.Status = "ok"
-		} else if status > 0 {
-			row.Status = fmt.Sprintf("http_%d", status)
-		}
-		llm.PriceAttempt(s.deps.Repo, &row)
-		_, _ = s.deps.Repo.RecordUsage(ctx, row)
-	}
 }
