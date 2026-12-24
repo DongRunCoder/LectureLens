@@ -794,3 +794,10 @@ func (v *Vault) statusLocked() Status {
 		EmbeddingChain:          embChain,
 	}
 }
+
+// CustomConnection captures the endpoint and key under the same read lock.
+func (v *Vault) CustomConnection() (base, model, key string) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.settings.CustomLLMBaseURL, v.settings.CustomLLMModel, v.keys[ProviderCustom]
+}

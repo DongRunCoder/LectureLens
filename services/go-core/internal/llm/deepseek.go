@@ -232,7 +232,7 @@ func classifyHTTPStatus(providerLabel string, code int, detail string) *Provider
 	}
 }
 
-func (c *DeepSeekClient) FetchBalance(ctx context.Context, apiKey string, force bool) (DeepSeekBalance, error) {
+func (c *DeepSeekClient) FetchBalance(ctx context.Context, apiKey string, force bool) (balance DeepSeekBalance, failure error) {
 	if strings.TrimSpace(apiKey) == "" {
 		return DeepSeekBalance{}, &ProviderError{Code: "missing_api_key", Message: "尚未配置 DeepSeek API Key。", Status: http.StatusBadRequest}
 	}
@@ -255,6 +255,16 @@ func (c *DeepSeekClient) FetchBalance(ctx context.Context, apiKey string, force 
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Accept", "application/json")
 
+	started := time.Now()
+	if c.repo != nil {
+		defer func() {
+			status := "ok"
+			if failure != nil {
+				status = Failed(failure).DegradedReason
+			}
+			_, _ = c.repo.RecordUsage(context.Background(), repo.UsageLog{Provider: "deepseek", Capability: "balance", FeatureTag: "provider_probe", IsProbe: true, UsageSource: "probe", PriceStatus: "probe", Status: status, LatencyMS: time.Since(started).Milliseconds()})
+		}()
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -273,7 +283,7 @@ func (c *DeepSeekClient) FetchBalance(ctx context.Context, apiKey string, force 
 		IsAvailable  bool          `json:"is_available"`
 		BalanceInfos []BalanceItem `json:"balance_infos"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&raw); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&raw); err != nil || raw.BalanceInfos == nil {
 		return DeepSeekBalance{}, &ProviderError{Code: "invalid_response", Message: "DeepSeek 余额响应格式异常。", Status: http.StatusBadGateway}
 	}
 

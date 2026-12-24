@@ -190,3 +190,41 @@ func nextCanvasPage(current *url.URL, headers []string) (*url.URL, error) {
 	}
 	return nil, nil
 }
+
+// Probe performs one identity lookup, without importing or retaining user data.
+func (c *CanvasBridge) Probe(ctx context.Context, base, token string, current func() bool) (int, error) {
+	origin, err := c.ValidateCanvasURL(base)
+	if err != nil {
+		return 0, err
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return 0, err
+	}
+	session := c.newCanvasSession(u, token, current)
+	if err = session.checkCredentials(); err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", origin+"/api/v1/users/self/profile", nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	session.client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	res, err := session.client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return res.StatusCode, nil
+	}
+	var profile struct {
+		ID json.Number `json:"id"`
+	}
+	if err = json.NewDecoder(io.LimitReader(res.Body, 256<<10)).Decode(&profile); err != nil || profile.ID == "" {
+		return 200, errors.New("invalid Canvas identity")
+	}
+	return 200, session.checkCredentials()
+}

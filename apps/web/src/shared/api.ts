@@ -224,7 +224,22 @@ export interface BalanceInfo {
   topped_up_balance: string;
 }
 
+export type ProbeProvider = 'deepseek' | 'siliconflow' | 'qwen' | 'dashscope' | 'bailian_asr'
+  | 'cloud_asr' | 'custom' | 'embedding' | 'local_llm' | 'canvas';
+
+export interface ServiceUsage {
+  configured: boolean;
+  source: 'live' | 'ledger' | 'unsupported';
+  console_url?: string;
+  audio_seconds: number;
+  requests: number;
+  estimated_cost_usd: number;
+  estimated_cost_cny: number;
+  unpriced_requests: number;
+}
+
 export interface UsageBalanceResponse {
+  services?: Record<string, ServiceUsage>;
   deepseek: {
     configured: boolean;
     live_balance_supported: boolean;
@@ -311,6 +326,10 @@ export const fetchUsageSummary = (ep: CoreEndpoint, courseId = '', filter: Usage
 export const fetchUsageBalance = (ep: CoreEndpoint, force = false) =>
   request<UsageBalanceResponse>(ep, `/api/v1/usage/balance${force ? '?force=true' : ''}`);
 export interface ProviderTestResult {
+  is_probe?: boolean;
+  supported?: boolean;
+  reachable?: boolean;
+  authenticated?: boolean;
   ok: boolean;
   provider?: string;
   model?: string;
@@ -327,7 +346,7 @@ export interface ProviderTestResult {
 
 export const testProviderConnection = (
   ep: CoreEndpoint,
-  provider: 'deepseek' | 'siliconflow' | 'qwen' | 'embedding',
+  provider: ProbeProvider,
 ) =>
   request<ProviderTestResult>(ep, '/api/v1/providers/test', {
     method: 'POST',
