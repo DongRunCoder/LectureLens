@@ -144,3 +144,70 @@ def test_sandbox_enforces_process_memory_limit() -> None:
 def test_sandbox_caps_numpy_allocations() -> None:
     result = run_sandboxed_python("import numpy as np\nprint(np.zeros((100000, 100000)).size)")
     assert not result.passed and result.error_code == "memory_limit"
+    for expr in (
+        "import numpy as np\nprint(np.ones((100000, 100000)).size)",
+        "import numpy as np\nprint(np.full((100000, 100000), 1).size)",
+        "import numpy as np\nprint(np.eye(100000).size)",
+    ):
+        blocked = run_sandboxed_python(expr)
+        assert not blocked.passed and blocked.error_code == "memory_limit"
+    ok = run_sandboxed_python("import numpy as np\na = np.array([1, 2], dtype=np.float64)\nprint(int(np.sum(a)))")
+    assert ok.passed and ok.stdout == "3"
+
+
+def test_sandbox_darwin_limits_and_watchdog() -> None:
+    import sys
+    import types
+    from app import sandbox
+
+    set_calls: list[tuple[int, tuple[int, int]]] = []
+    fake_resource = types.SimpleNamespace(
+        RLIMIT_CORE=4,
+        RLIMIT_CPU=0,
+        RLIM_INFINITY=(1 << 63) - 1,
+        getrlimit=lambda _res: (0, (1 << 63) - 1),
+        setrlimit=lambda res, lim: set_calls.append((res, lim)),
+    )
+    with patch.object(sys, "platform", "darwin"), \
+            patch.dict(sys.modules, {"resource": fake_resource}), \
+            patch.object(sandbox, "_darwin_proc_memory_bytes", return_value=32 * 1024 * 1024):
+        sandbox._apply_limits()
+    assert (4, (0, 0)) in set_calls
+    assert (0, (10, 10)) in set_calls
+
+    with patch.object(sys, "platform", "darwin"), \
+            patch.dict(sys.modules, {"resource": fake_resource}), \
+            patch.object(sandbox, "_darwin_proc_memory_bytes", side_effect=OSError("unavailable")):
+        try:
+            sandbox._apply_limits()
+            assert False, "expected OSError when darwin memory telemetry is unavailable"
+        except OSError:
+            pass
+
+    killed = False
+
+    def fake_kill() -> None:
+        nonlocal killed
+        killed = True
+
+    with patch.object(sys, "platform", "darwin"), \
+            patch("app.sandbox.subprocess.Popen") as launch, \
+            patch.object(sandbox, "_darwin_proc_memory_bytes", return_value=sandbox.MEMORY_LIMIT + 1):
+        child = launch.return_value
+        child.pid = 424242
+        child.stdout.read.return_value = child.stderr.read.return_value = b""
+        child.poll.side_effect = lambda: -9 if killed else None
+        child.kill.side_effect = fake_kill
+
+        def wait_until_killed(*_args, **_kwargs):
+            import time
+            deadline = time.monotonic() + 1.0
+            while not killed and time.monotonic() < deadline:
+                time.sleep(0.002)
+            child.returncode = -9
+            return -9
+
+        child.wait.side_effect = wait_until_killed
+        result = run_sandboxed_python("print(1)")
+        assert not result.passed and result.error_code == "memory_limit"
+        child.kill.assert_called_once_with()

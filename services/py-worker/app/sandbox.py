@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import ast
 import builtins
+import gc
 import importlib
 import math
 import cmath
 import threading
+import weakref
 from types import SimpleNamespace
 import os
 import subprocess
@@ -141,7 +143,77 @@ def validate_code_ast(code: str) -> tuple[bool, str, str]:
     return True, "", ""
 
 
+_DARWIN_PROC_RUSAGE = None
+_LIVE_NUMPY_BYTES = [0]
+_LIVE_NUMPY_REFS: dict[int, tuple[weakref.ref, int]] = {}
+
+
+def _darwin_proc_rusage_fn():
+    global _DARWIN_PROC_RUSAGE
+    if _DARWIN_PROC_RUSAGE is not None:
+        return _DARWIN_PROC_RUSAGE
+    import ctypes as ct
+
+    for path in ("/usr/lib/libproc.dylib", "/usr/lib/libSystem.B.dylib", None):
+        try:
+            lib = ct.CDLL(path)
+            fn = lib.proc_pid_rusage
+            fn.argtypes = [ct.c_int, ct.c_int, ct.c_void_p]
+            fn.restype = ct.c_int
+            _DARWIN_PROC_RUSAGE = fn
+            return fn
+        except (OSError, AttributeError):
+            continue
+    raise OSError("darwin proc_pid_rusage unavailable")
+
+
+def _darwin_proc_memory_bytes(pid: int) -> int:
+    import ctypes as ct
+
+    class _RUsageInfoV0(ct.Structure):
+        _fields_ = [
+            ("ri_uuid", ct.c_uint8 * 16),
+            ("ri_user_time", ct.c_uint64),
+            ("ri_system_time", ct.c_uint64),
+            ("ri_pkg_idle_wkups", ct.c_uint64),
+            ("ri_interrupt_wkups", ct.c_uint64),
+            ("ri_pageins", ct.c_uint64),
+            ("ri_wired_size", ct.c_uint64),
+            ("ri_resident_size", ct.c_uint64),
+            ("ri_phys_footprint", ct.c_uint64),
+            ("ri_proc_start_abstime", ct.c_uint64),
+            ("ri_proc_exit_abstime", ct.c_uint64),
+            ("_pad", ct.c_uint8 * 64),
+        ]
+
+    fn = _darwin_proc_rusage_fn()
+    info = _RUsageInfoV0()
+    if fn(pid, 0, ct.byref(info)) != 0:  # RUSAGE_INFO_V0 = 0
+        raise OSError(f"proc_pid_rusage failed for pid {pid}")
+    return max(int(info.ri_phys_footprint), int(info.ri_resident_size))
+
+
+def _cap_rlimit(res_id: int, limit: int) -> None:
+    import resource
+
+    _, hard = resource.getrlimit(res_id)
+    target = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+    resource.setrlimit(res_id, (target, target))
+
+
 def _apply_limits() -> None:
+    if sys.platform == "darwin":
+        import resource
+
+        # macOS XNU rejects or ignores RLIMIT_AS for modern processes. Apply
+        # supported kernel limits, require live proc_pid_rusage telemetry (fail
+        # closed if unavailable), and combine with parent footprint watching,
+        # post-exec peak RSS checks, and NumPy allocation guards.
+        _cap_rlimit(resource.RLIMIT_CORE, 0)
+        _cap_rlimit(resource.RLIMIT_CPU, 10)
+        if _darwin_proc_memory_bytes(os.getpid()) <= 0:
+            raise OSError("darwin memory telemetry unavailable")
+        return
     if os.name == "posix":
         import resource
         resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
@@ -184,9 +256,154 @@ def _apply_limits() -> None:
         raise ct.WinError(ct.get_last_error())
 
 
+def _shape_elements(shape: object) -> int | None:
+    if isinstance(shape, int) and not isinstance(shape, bool):
+        return shape if shape >= 0 else None
+    if isinstance(shape, (tuple, list)) and all(isinstance(d, int) and not isinstance(d, bool) for d in shape):
+        total = 1
+        for d in shape:
+            if d < 0:
+                return None
+            total *= d
+        return total
+    return None
+
+
+def _dtype_itemsize(np_mod: object, dtype: object) -> int:
+    try:
+        return int(np_mod.dtype(float if dtype is None else dtype).itemsize)
+    except Exception:
+        return 8
+
+
+def _estimate_numpy_bytes(np_mod: object, name: str, args: tuple, kwargs: dict) -> int:
+    if name in ("zeros", "ones"):
+        shape = args[0] if args else kwargs.get("shape")
+        dtype = args[1] if len(args) > 1 else kwargs.get("dtype")
+        elems = _shape_elements(shape)
+        return elems * _dtype_itemsize(np_mod, dtype) if elems is not None else 0
+    if name == "full":
+        shape = args[0] if args else kwargs.get("shape")
+        fill = args[1] if len(args) > 1 else kwargs.get("fill_value")
+        dtype = args[2] if len(args) > 2 else kwargs.get("dtype")
+        elems = _shape_elements(shape)
+        if elems is None:
+            return 0
+        if dtype is None and fill is not None:
+            try:
+                itemsize = int(np_mod.asarray(fill).dtype.itemsize)
+            except Exception:
+                itemsize = 8
+        else:
+            itemsize = _dtype_itemsize(np_mod, dtype)
+        return elems * itemsize
+    if name == "eye":
+        n = args[0] if args else kwargs.get("N")
+        m = args[1] if len(args) > 1 else kwargs.get("M")
+        dtype = args[3] if len(args) > 3 else kwargs.get("dtype")
+        if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+            cols = m if isinstance(m, int) and not isinstance(m, bool) and m > 0 else n
+            return n * cols * _dtype_itemsize(np_mod, dtype)
+        return 0
+    if name == "linspace":
+        num = args[2] if len(args) > 2 else kwargs.get("num", 50)
+        dtype = kwargs.get("dtype")
+        if isinstance(num, int) and not isinstance(num, bool) and num > 0:
+            return num * _dtype_itemsize(np_mod, dtype)
+        return 0
+    if name == "arange":
+        dtype = kwargs.get("dtype")
+        start, stop, step = kwargs.get("start"), kwargs.get("stop"), kwargs.get("step", 1)
+        if len(args) == 1:
+            start, stop = 0, args[0]
+        elif len(args) == 2:
+            start, stop = args[0], args[1]
+        elif len(args) >= 3:
+            start, stop, step = args[0], args[1], args[2]
+            if len(args) >= 4 and dtype is None:
+                dtype = args[3]
+        if (isinstance(start, (int, float)) and isinstance(stop, (int, float))
+                and isinstance(step, (int, float)) and step != 0
+                and math.isfinite(start) and math.isfinite(stop) and math.isfinite(step)):
+            count = max(0, math.ceil((stop - start) / step))
+            return count * _dtype_itemsize(np_mod, dtype)
+        return 0
+    if name == "outer":
+        a = args[0] if len(args) > 0 else kwargs.get("a")
+        b = args[1] if len(args) > 1 else kwargs.get("b")
+        size_a = getattr(a, "size", len(a) if isinstance(a, (list, tuple)) else None)
+        size_b = getattr(b, "size", len(b) if isinstance(b, (list, tuple)) else None)
+        if isinstance(size_a, int) and isinstance(size_b, int) and size_a > 0 and size_b > 0:
+            item_a = getattr(getattr(a, "dtype", None), "itemsize", 8)
+            item_b = getattr(getattr(b, "dtype", None), "itemsize", 8)
+            return size_a * size_b * max(int(item_a), int(item_b))
+    return 0
+
+
+def _reserve_numpy_bytes(requested: int) -> None:
+    if requested <= 0:
+        return
+    if requested > MEMORY_LIMIT:
+        raise MemoryError("array exceeds memory limit")
+    if _LIVE_NUMPY_BYTES[0] + requested > MEMORY_LIMIT:
+        gc.collect()
+        if _LIVE_NUMPY_BYTES[0] + requested > MEMORY_LIMIT:
+            raise MemoryError("array exceeds memory limit")
+
+
+def _track_numpy_value(value: object) -> None:
+    if isinstance(value, tuple):
+        for item in value:
+            _track_numpy_value(item)
+        return
+    nbytes = getattr(value, "nbytes", None)
+    if not isinstance(nbytes, int) or nbytes <= 0:
+        return
+    if nbytes > MEMORY_LIMIT:
+        raise MemoryError("array exceeds memory limit")
+    if getattr(value, "base", None) is not None:
+        return
+    obj_id = id(value)
+    if obj_id in _LIVE_NUMPY_REFS:
+        return
+    if _LIVE_NUMPY_BYTES[0] + nbytes > MEMORY_LIMIT:
+        gc.collect()
+        if _LIVE_NUMPY_BYTES[0] + nbytes > MEMORY_LIMIT:
+            raise MemoryError("array exceeds memory limit")
+    try:
+        def _release(_ref: weakref.ref, key: int = obj_id) -> None:
+            entry = _LIVE_NUMPY_REFS.pop(key, None)
+            if entry is not None:
+                _LIVE_NUMPY_BYTES[0] = max(0, _LIVE_NUMPY_BYTES[0] - entry[1])
+        ref = weakref.ref(value, _release)
+    except TypeError:
+        return
+    _LIVE_NUMPY_REFS[obj_id] = (ref, nbytes)
+    _LIVE_NUMPY_BYTES[0] += nbytes
+
+
+def _wrap_numpy(np_mod: object, name: str, attr: object) -> object:
+    if not callable(attr) or isinstance(attr, type):
+        return attr
+
+    def wrapped(*args, **kwargs):
+        est = _estimate_numpy_bytes(np_mod, name, args, kwargs)
+        if est:
+            _reserve_numpy_bytes(est)
+        result = attr(*args, **kwargs)
+        _track_numpy_value(result)
+        return result
+
+    return wrapped
+
+
 def _module(name: str) -> SimpleNamespace:
     source = importlib.import_module(name)
-    view = SimpleNamespace(**{n: getattr(source, n) for n in EXPORTS[name]})
+    if name in ("numpy", "numpy.linalg"):
+        np_root = source if name == "numpy" else importlib.import_module("numpy")
+        view = SimpleNamespace(**{n: _wrap_numpy(np_root, n, getattr(source, n)) for n in EXPORTS[name]})
+    else:
+        view = SimpleNamespace(**{n: getattr(source, n) for n in EXPORTS[name]})
     if name == "numpy":
         view.linalg = _module("numpy.linalg")
     return view
@@ -214,6 +431,12 @@ def _child() -> int:
         _apply_limits()
     except Exception:
         return LIMIT_UNAVAILABLE
+    peak_mem = None
+    if sys.platform == "darwin":
+        import resource
+
+        getrusage, rusage_self = resource.getrusage, resource.RUSAGE_SELF
+        peak_mem = lambda: int(getrusage(rusage_self).ru_maxrss)
     try:
         code = sys.stdin.read(MAX_CODE_BYTES + 1)
         if not validate_code_ast(code)[0]:
@@ -242,6 +465,8 @@ def _child() -> int:
         compiled = compile(code, "<lecturelens-sandbox>", "exec")
         sys.addaudithook(_audit)
         exec(compiled, env, env)
+        if peak_mem is not None and peak_mem() > MEMORY_LIMIT:
+            return MEMORY_EXCEEDED
         return 0
     except MemoryError:
         return MEMORY_EXCEEDED
@@ -283,6 +508,8 @@ def run_sandboxed_python(code: str, timeout_sec: float = 5.0) -> SandboxExecResu
             cwd=tmpdir, env=minimal_env,
         )
         overflow = threading.Event()
+        memory_exceeded = threading.Event()
+        done = threading.Event()
         stdout, stderr = bytearray(), bytearray()
 
         def drain(stream, sink):
@@ -302,11 +529,28 @@ def run_sandboxed_python(code: str, timeout_sec: float = 5.0) -> SandboxExecResu
             except BrokenPipeError:
                 pass
 
+        def watch_memory():
+            pid = getattr(proc, "pid", None)
+            if not isinstance(pid, int) or pid <= 0:
+                return
+            while not done.is_set() and proc.poll() is None:
+                try:
+                    if _darwin_proc_memory_bytes(pid) > MEMORY_LIMIT:
+                        memory_exceeded.set()
+                        proc.kill()
+                        break
+                except OSError:
+                    if proc.poll() is not None:
+                        break
+                done.wait(0.005)
+
         threads = [
             threading.Thread(target=drain, args=(proc.stdout, stdout)),
             threading.Thread(target=drain, args=(proc.stderr, stderr)),
             threading.Thread(target=feed),
         ]
+        if sys.platform == "darwin":
+            threads.append(threading.Thread(target=watch_memory))
         timed_out = False
         for thread in threads:
             thread.start()
@@ -317,12 +561,15 @@ def run_sandboxed_python(code: str, timeout_sec: float = 5.0) -> SandboxExecResu
             proc.kill()
             proc.wait()
         finally:
+            done.set()
             for thread in threads:
                 thread.join()
 
     failure, reason = "", ""
     if timed_out:
         failure, reason = "timeout", "验算超时，已终止计算。"
+    elif memory_exceeded.is_set():
+        failure, reason = "memory_limit", "验算超出内存上限。"
     elif overflow.is_set():
         failure, reason = "output_limit", "验算输出过长。"
     elif proc.returncode == LIMIT_UNAVAILABLE:
@@ -332,7 +579,8 @@ def run_sandboxed_python(code: str, timeout_sec: float = 5.0) -> SandboxExecResu
     elif proc.returncode:
         failure = "runtime_error"
         reason = stderr.decode("utf-8", "replace").strip() or "验算异常终止。"
-    return SandboxExecResult(not failure, stdout.decode("utf-8", "replace").strip(), reason,
+    out_text = "" if failure in ("memory_limit", "limit_unavailable") else stdout.decode("utf-8", "replace").strip()
+    return SandboxExecResult(not failure, out_text, reason,
                              failure, int((time.perf_counter() - start) * 1000))
 
 
