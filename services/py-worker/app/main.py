@@ -166,6 +166,7 @@ def create_app(
         except Exception:
             raise HTTPException(status_code=500, detail="asr_failed") from None
 
+    @app.post("/v1/preview", dependencies=[Depends(verify_bearer)])
     @app.post("/v1/documents/preview", dependencies=[Depends(verify_bearer)])
     def preview_endpoint(payload: PreviewPayload) -> dict[str, object]:
         from app.preview import preview

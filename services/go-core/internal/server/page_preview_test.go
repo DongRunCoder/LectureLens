@@ -50,3 +50,34 @@ func TestAuthenticatedPreviewAndCache(t *testing.T) {
 		t.Fatal("cache miss", f.calls)
 	}
 }
+
+func TestPreviewForwardsSlideContent(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	f := documentWorkerFunc(func(ctx context.Context, path string, in any, h map[string]string, out any) error {
+		return json.Unmarshal([]byte(`{"formulas":["x"],"charts":["y"],"smart_art":["z"],"missing_reasons":["unsupported_image"]}`), out)
+	})
+	api := New(Dependencies{Store: store, DataDir: t.TempDir(), Token: "test", DocWorker: f})
+	c, _ := api.deps.Repo.CreateCourse(t.Context(), "slide", "Lecture", "")
+	doc := repo.Document{CourseID: c.ID, DocType: "slides", SHA256: strings.Repeat("b", 64), ParseStatus: "ready", Title: "slide"}
+	doc.FilePath, err = api.ensureDocumentOriginal(doc, "", ".pptx", []byte("example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, _, err = api.deps.Repo.CreateDocumentWithPages(t.Context(), doc, []repo.DocumentPage{{PageNo: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/api/v1/documents/"+doc.ID+"/pages/1/preview", nil)
+	req.Header.Set("Authorization", "Bearer test")
+	rec := httptest.NewRecorder()
+	api.Handler().ServeHTTP(rec, req)
+	for _, field := range []string{"formulas", "charts", "smart_art", "missing_reasons", "image_urls"} {
+		if !strings.Contains(rec.Body.String(), field) {
+			t.Fatal(field, rec.Body)
+		}
+	}
+}

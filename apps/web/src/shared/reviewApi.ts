@@ -138,3 +138,18 @@ export interface PdfPagePreview {
   image_url: string;
   thumbnail_url?: string;
 }
+
+export interface SlidePagePreview {
+  render_kind: 'pptx_structured';
+  page_no: number;
+  title: string;
+  notes: string;
+  bullets: { level: number; text: string }[] | null;
+  tables: string[][][] | null;
+  images: string[];
+  image_urls: string[];
+  formulas?: string[] | null;
+  charts?: string[] | null;
+  smart_art?: string[] | null;
+  missing_reasons?: string[] | null;
+}

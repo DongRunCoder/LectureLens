@@ -81,9 +81,12 @@ func (s *Server) pagePreview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var result struct {
-		PNG          []byte
-		Title, Notes string
-		Bullets      []struct {
+		PNG              []byte
+		Title, Notes     string
+		Formulas, Charts []string
+		SmartArt         []string `json:"smart_art"`
+		Missing          []string `json:"missing_reasons"`
+		Bullets          []struct {
 			Level int    `json:"level"`
 			Text  string `json:"text"`
 		}
@@ -100,7 +103,8 @@ func (s *Server) pagePreview(w http.ResponseWriter, r *http.Request) {
 		for i := 1; i <= min(1000, result.Count); i++ {
 			images = append(images, base+"images/"+strconv.Itoa(i))
 		}
-		writeJSON(w, 200, map[string]any{"render_kind": "pptx_structured", "page_no": n, "title": result.Title, "bullets": result.Bullets, "notes": result.Notes, "tables": result.Tables, "images": images, "image_urls": images})
+		writeJSON(w, 200, map[string]any{"render_kind": "pptx_structured", "page_no": n, "title": result.Title, "bullets": result.Bullets, "notes": result.Notes, "tables": result.Tables, "images": images, "image_urls": images,
+			"formulas": result.Formulas, "charts": result.Charts, "smart_art": result.SmartArt, "missing_reasons": result.Missing})
 		return
 	}
 	if !bytes.HasPrefix(result.PNG, magic) {

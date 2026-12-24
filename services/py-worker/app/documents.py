@@ -511,7 +511,7 @@ def _parse_pptx(
     selection_end: int = 0,
 ) -> dict[str, Any]:
     from pptx import Presentation  # type: ignore[import-not-found]
-    from pptx.enum.shapes import MSO_SHAPE_TYPE  # type: ignore[import-not-found]
+    from app.pptx_content import slide_content, slide_text, picture_sheet
 
     prs = Presentation(str(path))
     slides = list(prs.slides)
@@ -524,64 +524,29 @@ def _parse_pptx(
 
     for idx in selected:
         slide = slides[idx - 1]
-        lines: list[str] = []
-        pictures = []
-        for shape in slide.shapes:
-            if getattr(shape, "has_text_frame", False):
-                txt = (shape.text_frame.text or "").strip()
-                if txt:
-                    lines.append(txt)
-            if getattr(shape, "has_table", False):
-                for index, row in enumerate(shape.table.rows):
-                    cells = [c.text.strip().replace("|", "\\|").replace("\n", "<br>") for c in row.cells]
-                    lines.append("| " + " | ".join(cells) + " |")
-                    if index == 0:
-                        lines.append("|" + "---|" * len(cells))
-            if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
-                pictures.append(shape)
-
-        if getattr(slide, "has_notes_slide", False) and slide.notes_slide and slide.notes_slide.notes_text_frame:
-            notes = (slide.notes_slide.notes_text_frame.text or "").strip()
-            if notes:
-                lines.append(f"[Speaker Notes] {notes}")
-
-        raw_text = "\n".join(lines).strip()
-        needs_vision = bool(pictures) and len(raw_text) < 50
+        meta, pictures = slide_content(slide)
+        raw_text = slide_text(meta)
+        if len(raw_text.encode()) > 128 * 1024:
+            raise DocumentValidationError("oversized_page", "幻灯片文本过大，请拆分内容。")
+        needs_vision = bool(pictures) and (bool(page_numbers) or len(raw_text) < 50 or len(pictures) > 1)
         enhanced = ""
         vision_status = "pending" if needs_vision else "none"
-
+        if meta["missing_reasons"] and not needs_vision:
+            vision_status = "image_unavailable"
         if needs_vision and vision_budget > 0:
-            vision_status = "text_only"
-            for shape in pictures:
-                try:
-                    img = shape.image
-                    blob, mime = bytes(img.blob), img.content_type or "image/png"
-                except Exception:
-                    continue
-                vision_budget -= 1
-                enhanced, vision_status, usage = _call_enhancer(
-                    vision=vision,
-                    image_bytes=blob,
-                    mime_type=mime,
-                    vision_api_key=vision_api_key,
-                    vision_base_url=vision_base_url,
-                    vision_model=vision_model,
-                    deepseek_api_key=deepseek_api_key,
-                    siliconflow_api_key=siliconflow_api_key,
-                )
-                if usage:
-                    usage_events.append(usage)
-                break
-
-        combined = f"{raw_text}\n{enhanced}".strip()
+            vision_budget -= 1
+            enhanced, vision_status, usage = _call_enhancer(
+                vision, picture_sheet(pictures), "image/png", vision_api_key, vision_base_url,
+                vision_model, deepseek_api_key, siliconflow_api_key)
+            if usage:
+                usage_events.append(usage)
         pages.append({
             "page_no": idx,
-            "slide_title": (slide.shapes.title.text if slide.shapes.title is not None else ""),
+            "slide_title": meta["title"], "missing_reasons": meta["missing_reasons"],
             "raw_text": raw_text,
             "enhanced_markdown": enhanced,
             "needs_vision": needs_vision,
             "vision_status": vision_status,
-            "keywords": extract_keywords(combined),
         })
 
     _clean_pages(pages)
