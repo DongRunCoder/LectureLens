@@ -5,6 +5,11 @@ export interface DataBackupReport {
   path: string;
   previousPath?: string;
   missingFiles?: number;
+  schemaVersion?: number;
+  estimatedBytes?: number;
+  modelsPreserved?: boolean;
+  modelFiles?: number;
+  modelBytes?: number;
   restartError?: string;
 }
 

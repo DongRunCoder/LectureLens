@@ -33,10 +33,14 @@ type manifest struct {
 }
 
 type Report struct {
-	Path          string `json:"path"`
-	PreviousPath  string `json:"previousPath,omitempty"`
-	MissingFiles  int    `json:"missingFiles,omitempty"`
-	SchemaVersion int    `json:"schemaVersion,omitempty"`
+	Path            string `json:"path"`
+	PreviousPath    string `json:"previousPath,omitempty"`
+	MissingFiles    int    `json:"missingFiles,omitempty"`
+	SchemaVersion   int    `json:"schemaVersion,omitempty"`
+	EstimatedBytes  uint64 `json:"estimatedBytes"`
+	ModelsPreserved bool   `json:"modelsPreserved"`
+	ModelFiles      int    `json:"modelFiles"`
+	ModelBytes      uint64 `json:"modelBytes"`
 }
 
 // Create takes a standalone SQLite snapshot and includes the app-owned files.
@@ -60,6 +64,14 @@ func create(ctx context.Context, dataDir, destination string, expectedVersion *i
 	if err != nil {
 		return Report{}, err
 	}
+	size, err := workspaceSize(ctx, dataDir)
+	if err != nil {
+		return Report{}, err
+	}
+	estimate, err := size.checkBackup(filepath.Dir(dataDir), filepath.Dir(destination), diskAvailable)
+	if err != nil {
+		return Report{}, err
+	}
 	scratch, err := os.MkdirTemp(filepath.Dir(dataDir), ".lecture-lens-backup-*")
 	if err != nil {
 		return Report{}, err
@@ -74,6 +86,11 @@ func create(ctx context.Context, dataDir, destination string, expectedVersion *i
 		return Report{}, err
 	}
 
+	// Recheck after materializing scratch, including aliases, mounted volumes
+	// and two different directories that share a single disk.
+	if err := requireSpace(filepath.Dir(destination), padded(size.database+size.media), diskAvailable); err != nil {
+		return Report{}, err
+	}
 	f, err := os.CreateTemp(filepath.Dir(destination), ".lecture-lens-backup-*.tmp")
 	if err != nil {
 		return Report{}, err
@@ -108,7 +125,7 @@ func create(ctx context.Context, dataDir, destination string, expectedVersion *i
 	if err := fsatomic.Move(f.Name(), destination, expectedVersion == nil); err != nil {
 		return Report{}, err
 	}
-	return Report{Path: destination, MissingFiles: missing, SchemaVersion: version}, nil
+	return Report{Path: destination, EstimatedBytes: estimate, MissingFiles: missing, SchemaVersion: version}, nil
 }
 
 func resolvedDestination(dataDir, destination string) (string, error) {
@@ -137,7 +154,12 @@ func archiveFile(w *zip.Writer, name, source string) error {
 		return err
 	}
 	defer r.Close()
-	entry, err := w.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+	method := uint16(zip.Deflate)
+	switch strings.ToLower(path.Ext(name)) {
+	case ".pdf", ".pptx", ".docx", ".xlsx", ".zip", ".gz", ".flac", ".mp3", ".aac", ".m4a", ".ogg", ".opus", ".webm", ".mov", ".mkv", ".mp4", ".jpg", ".jpeg", ".webp", ".png", ".heic", ".heif":
+		method = zip.Store
+	}
+	entry, err := w.CreateHeader(&zip.FileHeader{Name: name, Method: method})
 	if err != nil {
 		return err
 	}
@@ -221,7 +243,11 @@ func Restore(ctx context.Context, dataDir, source string) (Report, error) {
 		if err := db.CheckSchemaCompatibility(version); err != nil {
 			return Report{}, err
 		}
-		return restoreWorkspace(ctx, dataDir, absSource, dataDir, &version, func(stage string) error {
+		size, err := workspaceSize(ctx, canonicalSource)
+		if err != nil {
+			return Report{}, err
+		}
+		return restoreWorkspace(ctx, dataDir, absSource, dataDir, &version, size, func(stage string) error {
 			if err := snapshotDatabase(ctx, database, filepath.Join(stage, databaseName)); err != nil {
 				return err
 			}
@@ -247,11 +273,15 @@ func restoreArchive(ctx context.Context, dataDir, source string) (Report, error)
 		return Report{}, fmt.Errorf("无法打开备份文件: %w", err)
 	}
 	defer r.Close()
+	var size footprint
 	entries := make(map[string]*zip.File, len(r.File))
 	for _, f := range r.File {
 		key := strings.ToLower(f.Name)
 		if !allowedEntry(f.Name) || !f.Mode().IsRegular() || entries[key] != nil {
 			return Report{}, fmt.Errorf("备份中包含无效或重复路径: %q", f.Name)
+		}
+		if err := size.add(f.Name, f.UncompressedSize64); err != nil {
+			return Report{}, err
 		}
 		entries[key] = f
 	}
@@ -267,7 +297,7 @@ func restoreArchive(ctx context.Context, dataDir, source string) (Report, error)
 	if entries[databaseName] == nil {
 		return Report{}, errors.New("备份缺少数据库")
 	}
-	return restoreWorkspace(ctx, dataDir, source, m.DataRoot, m.SchemaVersion, func(stage string) error {
+	return restoreWorkspace(ctx, dataDir, source, m.DataRoot, m.SchemaVersion, size, func(stage string) error {
 		for _, f := range entries {
 			if f.Name == manifestName {
 				continue
@@ -290,8 +320,18 @@ func restoreArchive(ctx context.Context, dataDir, source string) (Report, error)
 	})
 }
 
-func restoreWorkspace(ctx context.Context, dataDir, source, sourceRoot string, expectedVersion *int, populate func(stage string) error) (report Report, restoreErr error) {
+func restoreWorkspace(ctx context.Context, dataDir, source, sourceRoot string, expectedVersion *int, size footprint, populate func(stage string) error) (report Report, restoreErr error) {
 	if _, err := directoryExists(dataDir); err != nil {
+		return Report{}, err
+	}
+	models, err := localModels(ctx, dataDir, "")
+	if err != nil {
+		return Report{}, err
+	}
+	// Retain the original workspace by rename. Staging must fit the full
+	// uncompressed data, model copies and any upgrade journal.
+	estimate := padded(size.media + 4*size.database + models.allocated)
+	if err := requireSpace(filepath.Dir(dataDir), estimate, diskAvailable); err != nil {
 		return Report{}, err
 	}
 	stage := filepath.Join(filepath.Dir(dataDir), ".lecture-lens-restore-"+rand.Text())
@@ -314,13 +354,20 @@ func restoreWorkspace(ctx context.Context, dataDir, source, sourceRoot string, e
 	if err != nil {
 		return Report{}, err
 	}
+	copied, err := localModels(ctx, dataDir, stage)
+	if err != nil {
+		return Report{}, err
+	}
+	if copied != models {
+		return Report{}, errors.New("恢复过程中本地模型发生变化，已保留原工作区")
+	}
 	if err := preserveCredentials(dataDir, stage); err != nil {
 		return Report{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return Report{}, err
 	}
-	report = Report{Path: source, MissingFiles: missing, SchemaVersion: version}
+	report = Report{Path: source, EstimatedBytes: estimate, ModelsPreserved: models.count > 0, ModelFiles: models.count, ModelBytes: models.bytes, MissingFiles: missing, SchemaVersion: version}
 	if err := fsatomic.Move(dataDir, previous, false); err == nil {
 		report.PreviousPath = previous
 	} else if !errors.Is(err, os.ErrNotExist) {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -73,7 +73,7 @@ try {
   assert.equal(status.db.ok, true, 'SQLite DB must be healthy');
   assert.equal(status.db.journal_mode, 'wal', 'SQLite must run in WAL mode');
   assert.equal(status.db.fts5_enabled, true, 'SQLite FTS5 must be enabled');
-  assert.equal(status.db.schema_version, 29);
+  assert.equal(status.db.schema_version, 30);
   assert.equal(status.version, require(join(ROOT, 'package.json')).version);
   assert.equal(status.worker.version, status.version, 'Worker banner must match the Core build');
   for (const feature of ['streaming_llm', 'deepgram_live', 'circuit_breaker', 'local_ollama',
@@ -214,6 +214,19 @@ try {
   assert.equal(isPidAlive(corePid), false, 'Go Core process must exit cleanly without orphans');
   assert.equal(isPidAlive(workerPid), false, 'Python Worker process must exit cleanly without orphans');
   assert.throws(() => manager.getEndpoint(), 'Intentional stop must not restart Go Core');
+  const { runDataBackup } = require(join(ROOT, 'apps', 'desktop', 'dist', 'dataBackup.js'));
+  const archive = join(profile, '课程备份.zip');
+  const backup = await runDataBackup(goCoreBinaryPath(), dataDir, 'backup', archive);
+  assert.ok(backup.estimatedBytes > 0);
+  mkdirSync(join(dataDir, 'models'), { recursive: true });
+  const model = join(dataDir, 'models', 'fixture.bin');
+  writeFileSync(model, 'local model');
+  const restore = await runDataBackup(goCoreBinaryPath(), dataDir, 'restore', archive);
+  assert.ok(restore.modelsPreserved && restore.modelFiles >= 1);
+  assert.equal(readFileSync(model, 'utf8'), 'local model');
+  await runDataBackup(goCoreBinaryPath(), dataDir, 'restore', restore.previousPath);
+  assert.equal(readFileSync(model, 'utf8'), 'local model');
+  console.log('Backup, restore and reversal with local model preservation: PASS');
   console.log('Three-process smoke (SQLite, Python Sandbox, MCP, offline/business evals, Go Core and Python Worker restart): PASS');
 } finally {
   provider.close();

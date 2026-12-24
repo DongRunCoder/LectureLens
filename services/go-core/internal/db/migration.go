@@ -169,6 +169,7 @@ func applySchema(ctx context.Context, conn *sql.Conn) error {
 		{version: 27, ddl: capturesSchema},
 		{version: 28, ddl: alignmentSchema},
 		{version: 29, ddl: knowledgeSchema},
+		{version: 30, ddl: maintenanceSchema},
 	}
 	appliedAt := time.Now().UTC().Format(time.RFC3339)
 	for _, step := range steps {

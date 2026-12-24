@@ -17,6 +17,9 @@ import (
 	"modernc.org/sqlite"
 )
 
+//go:embed maintenance_v30.sql
+var maintenanceSchema string
+
 //go:embed knowledge_v29.sql
 var knowledgeSchema string
 
@@ -95,7 +98,7 @@ var ragAccentSchema string
 //go:embed context_v21.sql
 var contextSchema string
 
-const currentSchemaVersion = 29
+const currentSchemaVersion = 30
 
 // CurrentSchemaVersion is the newest schema this build can open and migrate.
 const CurrentSchemaVersion = currentSchemaVersion
@@ -129,9 +132,11 @@ type Health struct {
 }
 
 type Store struct {
-	db      *sql.DB
-	writeMu sync.Mutex
-	memory  bool
+	db              *sql.DB
+	writeMu         sync.Mutex
+	memory          bool
+	stopMaintenance context.CancelFunc
+	maintenance     sync.WaitGroup
 }
 
 func Open(dbPath string) (*Store, error) {
@@ -157,6 +162,12 @@ func Open(dbPath string) (*Store, error) {
 	if err := store.configureAndMigrate(context.Background()); err != nil {
 		_ = sqlDB.Close()
 		return nil, err
+	}
+	if !memory {
+		ctx, stop := context.WithCancel(context.Background())
+		store.stopMaintenance = stop
+		store.maintenance.Add(1)
+		go store.maintainWAL(ctx)
 	}
 	return store, nil
 }
@@ -369,6 +380,10 @@ func (s *Store) HealthCheck(ctx context.Context) Health {
 func (s *Store) Close() error {
 	if s.db == nil {
 		return nil
+	}
+	if s.stopMaintenance != nil {
+		s.stopMaintenance()
+		s.maintenance.Wait()
 	}
 	if !s.memory {
 		_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")

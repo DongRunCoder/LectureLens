@@ -48,6 +48,7 @@ func TestBackupRestoreAcrossDataDirectories(t *testing.T) {
 	putFile(t, source, "secrets.enc", "source key")
 	putFile(t, source, "models/whisper.bin", "download")
 	putFile(t, source, "cache/preview.png", "temporary")
+	putFile(t, target, "models/asr/model.bin", "local model")
 	putFile(t, target, "secrets.enc", "target key")
 	putFile(t, target, "media/previous/old.wav", "current work")
 	store, err := db.Open(filepath.Join(source, databaseName))
@@ -83,6 +84,12 @@ func TestBackupRestoreAcrossDataDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range archived.File {
+		if (f.Name == databaseName || f.Name == "media/l1/raw.wav" || f.Name == "skills/custom.md") && f.Method != zip.Deflate {
+			t.Errorf("not deflated %s", f.Name)
+		}
+		if (f.Name == "snapshots/l1/board.png" || f.Name == "docs/c1/lecture.pdf") && f.Method != zip.Store {
+			t.Errorf("recompressed %s", f.Name)
+		}
 		if f.Name == "models/whisper.bin" || f.Name == "cache/preview.png" || f.Name == "secrets.enc" || f.Name == databaseName+"-wal" {
 			t.Fatalf("archive unexpectedly contains %s", f.Name)
 		}
@@ -91,7 +98,7 @@ func TestBackupRestoreAcrossDataDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored, err := Restore(ctx, target, archive)
-	if err != nil || restored.PreviousPath == "" || restored.MissingFiles != 0 {
+	if err != nil || restored.PreviousPath == "" || restored.MissingFiles != 0 || !restored.ModelsPreserved || restored.ModelFiles != 1 || restored.ModelBytes != 11 || restored.EstimatedBytes == 0 || created.EstimatedBytes == 0 {
 		t.Fatalf("Restore = %+v, %v", restored, err)
 	}
 	assertFile(t, target, "media/l1/raw.wav", "audio contents")
@@ -101,6 +108,11 @@ func TestBackupRestoreAcrossDataDirectories(t *testing.T) {
 	assertFile(t, target, "recording-pending/current.json", "staged recording")
 	assertFile(t, target, "skills/custom.md", "custom skill")
 	assertFile(t, target, "secrets.enc", "target key")
+	assertFile(t, target, "models/asr/model.bin", "local model")
+	assertFile(t, restored.PreviousPath, "models/asr/model.bin", "local model")
+	if _, err := os.Stat(filepath.Join(target, "models", "whisper.bin")); !os.IsNotExist(err) {
+		t.Fatal("external model imported")
+	}
 	assertFile(t, restored.PreviousPath, "media/previous/old.wav", "current work")
 	output, err := db.Open(filepath.Join(target, databaseName))
 	if err != nil {
@@ -298,6 +310,7 @@ func TestRestoreJournalRecovery(t *testing.T) {
 			previous := data + ".before-restore-fixture"
 			for dir, body := range map[string]string{data: tt.live, stage: tt.stage, previous: tt.previous} {
 				if body != "" {
+					putFile(t, dir, "models/asr.bin", "local")
 					putFile(t, dir, "recording-pending/l1.0.json", body)
 				}
 			}
@@ -315,6 +328,7 @@ func TestRestoreJournalRecovery(t *testing.T) {
 			}
 			for dir, want := range map[string]string{data: tt.wantLive, previous: tt.wantPrevious, stage: "", data + ".restore-journal": ""} {
 				if want != "" {
+					assertFile(t, dir, "models/asr.bin", "local")
 					assertFile(t, dir, "recording-pending/l1.0.json", want)
 				} else if _, err := os.Stat(dir); !os.IsNotExist(err) {
 					t.Fatalf("expected %s to be absent: %v", dir, err)

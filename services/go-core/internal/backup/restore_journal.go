@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -139,4 +140,64 @@ func recoverRestoreJournal(dataDir string, info os.FileInfo) error {
 		}
 	}
 	return finishRestore(dataDir)
+}
+
+// Never take model files from an incoming archive. Copy only regular files
+// from the current installation into the stage before moving either directory.
+// Thus the existing journal can roll both data and models back together.
+type modelInventory struct {
+	count            int
+	bytes, allocated uint64
+}
+
+func localModels(ctx context.Context, live, stage string) (modelInventory, error) {
+	var m modelInventory
+	root := filepath.Join(live, "models")
+	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
+		return m, nil
+	} else if err != nil {
+		return m, err
+	}
+	err := filepath.WalkDir(root, func(name string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if name == root || !info.Mode().IsRegular() {
+			return errors.New("本机模型目录包含非普通文件，已停止恢复并保留原工作区")
+		}
+		rel, err := filepath.Rel(live, name)
+		if err != nil || !filepath.IsLocal(rel) {
+			return errors.New("本机模型路径无效")
+		}
+		if uint64(info.Size()) > 1<<59 || m.allocated > 1<<59 {
+			return errors.New("本机模型目录过大")
+		}
+		m.count++
+		m.bytes += uint64(info.Size())
+		m.allocated += uint64(info.Size()) + 4096
+		if stage == "" {
+			return nil
+		}
+		input, err := os.Open(name)
+		if err != nil {
+			return err
+		}
+		defer input.Close()
+		current, err := input.Stat()
+		if err != nil || !os.SameFile(info, current) {
+			return errors.New("本机模型已发生变化")
+		}
+		return writeFile(filepath.Join(stage, rel), input)
+	})
+	return m, err
 }

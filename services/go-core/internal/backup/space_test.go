@@ -27,3 +27,21 @@ func TestUpgradeSpaceIncludesScratchArchiveAndMedia(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSeparateVolumesAndOversizedArchive(t *testing.T) {
+	f := footprint{database: 10 << 20, media: 50 << 20}
+	for _, low := range []string{"scratch", "destination", ""} {
+		n, err := f.checkBackup("scratch", "destination", func(dir string) (uint64, error) {
+			if dir == low {
+				return 20 << 20, nil
+			}
+			return 100 << 20, nil
+		})
+		if (low == "") != (err == nil) || low == "" && n < 70<<20 {
+			t.Fatal(low, n, err)
+		}
+	}
+	if err := f.add("media/bad", ^uint64(0)); err == nil {
+		t.Fatal("accepted size overflow")
+	}
+}
