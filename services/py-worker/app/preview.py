@@ -15,7 +15,7 @@ def _png(data):
 def _shapes(group):
     for shape in group.shapes:
         if hasattr(shape, "shapes"):
-            yield from _shapes(shape.shapes)
+            yield from _shapes(shape)
         else:
             yield shape
 
@@ -44,17 +44,27 @@ def preview(path: str, page_no: int, image_no: int | None):
     title = slide.shapes.title
     bullets, tables, pictures = [], [], []
     for shape in _shapes(slide):
-        if title is not None and shape.shape_id == title.shape_id:
+        try:
+            if title is not None and shape.shape_id == title.shape_id:
+                continue
+            if shape.has_text_frame:
+                bullets.extend({"level": p.level, "text": p.text} for p in shape.text_frame.paragraphs if p.text.strip())
+            if shape.has_table:
+                tables.append([[c.text for c in row.cells] for row in shape.table.rows])
+            if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+                pictures.append(shape)
+        except (AttributeError, KeyError, ValueError, IndexError):
+            # A damaged shape must not hide its siblings.
             continue
-        if shape.has_text_frame:
-            bullets.extend({"level": p.level, "text": p.text} for p in shape.text_frame.paragraphs if p.text.strip())
-        if shape.has_table:
-            tables.append([[c.text for c in row.cells] for row in shape.table.rows])
-        if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
-            pictures.append(shape)
     if image_no is not None:
         from PIL import Image
-        with Image.open(BytesIO(pictures[image_no - 1].image.blob)) as image:
+        if not 1 <= image_no <= len(pictures):
+            raise ValueError("invalid picture")
+        try:
+            blob = pictures[image_no - 1].image.blob
+        except (AttributeError, KeyError, ValueError, IndexError) as exc:
+            raise ValueError("missing picture") from exc
+        with Image.open(BytesIO(blob)) as image:
             if image.width * image.height > 32_000_000:
                 raise ValueError("oversized picture")
             image.thumbnail((1200, 1200))

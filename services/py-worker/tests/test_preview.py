@@ -37,3 +37,36 @@ def test_bearer_pdf_and_pptx_preview(tmp_path):
     assert result["tables"] == [[["A"]]] and result["image_count"] == 1
     assert client.post(url, json=dict(payload, image_no=1)).json()["png"]
     assert client.post(url, json=dict(payload, page_no=2)).status_code == 400
+
+
+def test_preview_nested_shapes_keep_picture_order(tmp_path):
+    from PIL import Image
+    import pytest
+    from app.preview import preview
+
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[5])
+    slide.shapes.title.text = "Groups"
+    outer = slide.shapes.add_group_shape()
+    inner = outer.shapes.add_group_shape()
+    inner.shapes.add_textbox(0, 0, 10000, 10000).text = "Lemma"
+    table = slide.shapes.add_table(1, 1, 0, 0, 10000, 10000)
+    table.table.cell(0, 0).text = "Proof"
+    inner.element.append(table.element)
+    for parent, color in [(inner, "red"), (outer, "green"), (slide, "blue")]:
+        buf = BytesIO()
+        Image.new("RGB", (8, 8), color).save(buf, "PNG")
+        parent.shapes.add_picture(buf, 0, 0)
+    path = tmp_path / "group.pptx"
+    prs.save(path)
+    result = preview(str(path), 1, None)
+    assert result["image_count"] == 3 and result["title"] == "Groups"
+    assert result["bullets"] == [{"level": 0, "text": "Lemma"}]
+    assert result["tables"] == [[["Proof"]]]
+    for i, rgb in enumerate([(255, 0, 0), (0, 128, 0), (0, 0, 255)], 1):
+        data = preview(str(path), 1, i)
+        with Image.open(BytesIO(base64.b64decode(data["png"]))) as image:
+            assert image.getpixel((0, 0))[:3] == rgb
+    for index in [0, 4]:
+        with pytest.raises(ValueError):
+            preview(str(path), 1, index)
