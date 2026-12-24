@@ -299,14 +299,14 @@ func (p *Pipeline) prepareBatch(
 ) (preparedPageRepairs, string) {
 	page := pages[pageIdx]
 	payload := map[string]any{
-		"slide_no": page.PageNo, "slide_text": snippet(page.RawText+"\n"+page.EnhancedMarkdown, 2000),
+		"slide_no": page.PageNo, "slide_text": snippet(page.StudyText(), 2000),
 		"prev_slide": "", "next_slide": "",
 	}
 	if pageIdx > 0 {
-		payload["prev_slide"] = snippet(pages[pageIdx-1].RawText, 300)
+		payload["prev_slide"] = snippet(pages[pageIdx-1].StudyText(), 300)
 	}
 	if pageIdx+1 < len(pages) {
-		payload["next_slide"] = snippet(pages[pageIdx+1].RawText, 300)
+		payload["next_slide"] = snippet(pages[pageIdx+1].StudyText(), 300)
 	}
 	result := preparedPageRepairs{repairs: make([]repo.SegmentRepair, 0, len(segments))}
 
@@ -395,43 +395,47 @@ func buildLectureSummary(lec repo.Lecture, doc repo.Document, pages []repo.Docum
 	fmt.Fprintf(&b, "- 关联课件：**%s**（共 %d 页）\n", doc.Title, len(pages))
 	fmt.Fprintf(&b, "- 未解疑问 `❓`：%d 处\n\n", countUnresolvedConfused(bookmarks))
 
-	if len(insights) > 0 {
-		b.WriteString("## 教授口头补充（PPT 未直接写出的重点 / Beyond-the-Slides）\n")
-		keys := make([]int, 0, len(insights))
-		for k := range insights {
-			keys = append(keys, k)
-		}
-		sort.Ints(keys)
-		for _, pageNo := range keys {
-			fmt.Fprintf(&b, "- **Slide %d**：%s\n", pageNo, insights[pageNo])
-		}
-		b.WriteString("\n")
-	}
-
-	b.WriteString("## 课件核心脉络\n")
+	writeInsights(&b, insights)
+	b.WriteString("## 课件核心脉络\n\n")
 	for _, pg := range pages {
-		firstLine := snippet(strings.ReplaceAll(pg.RawText, "\n", " "), 120)
-		if firstLine == "" {
-			firstLine = snippet(strings.ReplaceAll(pg.EnhancedMarkdown, "\n", " "), 120)
-		}
+		firstLine := snippet(strings.Join(strings.Fields(pg.StudyText()), " "), 120)
 		if firstLine == "" {
 			firstLine = "（图表/公式页）"
 		}
 		fmt.Fprintf(&b, "- **Slide %d**：%s\n", pg.PageNo, firstLine)
 	}
 
+	writeMarks(&b, bookmarks)
+	return b.String()
+}
+func writeInsights(b *strings.Builder, insights map[int]string) {
+	if len(insights) > 0 {
+		b.WriteString("## 教授口头补充（PPT 未直接写出的重点 / Beyond-the-Slides）\n\n")
+		keys := make([]int, 0, len(insights))
+		for k := range insights {
+			keys = append(keys, k)
+		}
+		sort.Ints(keys)
+		for _, pageNo := range keys {
+			fmt.Fprintf(b, "- **Slide %d**：%s\n", pageNo, insights[pageNo])
+		}
+		b.WriteString("\n")
+	}
+
+}
+func writeMarks(b *strings.Builder, bookmarks []repo.Bookmark) {
 	if len(bookmarks) > 0 {
-		b.WriteString("\n## 课中打点复盘清单\n")
+		b.WriteString("\n## 课中打点复盘清单\n\n")
 		for _, bm := range bookmarks {
 			sec := bm.TimestampMS / 1000
 			status := "待复盘"
 			if bm.Resolved {
 				status = "已弄懂"
 			}
-			fmt.Fprintf(&b, "- `[%02d:%02d]` **%s**（%s）%s\n", sec/60, sec%60, bm.Tag, status, bm.Note)
+			fmt.Fprintf(b, "- `[%02d:%02d]` **%s**（%s）%s\n", sec/60, sec%60, map[string]string{"confused": "疑问", "important": "重点", "ddl": "截止日期", "idea": "想法"}[bm.Tag], status, bm.Note)
 		}
 	}
-	return b.String()
+
 }
 
 func countUnresolvedConfused(bms []repo.Bookmark) int {

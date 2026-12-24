@@ -151,7 +151,7 @@ func UsageKind(ctx context.Context, feature string) string {
 	switch feature {
 	case "live_translate", "live_catchup", "live_outline_radar":
 		return "realtime"
-	case "ppt_repair", "exam_predict_reasoner", "exam_predict_chat", "vision_ocr":
+	case "lecture_summary", "ppt_repair", "exam_predict_reasoner", "exam_predict_chat", "vision_ocr":
 		return "batch"
 	}
 	return "interactive"

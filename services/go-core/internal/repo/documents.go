@@ -31,6 +31,7 @@ type Document struct {
 }
 
 type DocumentPage struct {
+	OralInsightZh        string   `json:"oral_insight_zh,omitempty"`
 	LeaseToken           string   `json:"-"`
 	Generation           int      `json:"-"`
 	Revision             int      `json:"-"`
@@ -368,4 +369,21 @@ func activateDocument(ctx context.Context, tx *sql.Tx, id string) error {
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE documents SET is_active=1,index_revision=index_revision+1 WHERE id=?", id)
 	return err
+}
+
+// StudyText prioritizes reconstructed formulas and the cleaned page. The
+// original remains available for comparison and for pages without either.
+func (p DocumentPage) StudyText() string {
+	clean := strings.TrimSpace(p.CleanText)
+	enhanced := strings.TrimSpace(p.EnhancedMarkdown)
+	if enhanced != "" {
+		if clean != "" && !strings.Contains(enhanced, clean) {
+			return enhanced + "\n\n" + clean
+		}
+		return enhanced
+	}
+	if clean != "" {
+		return clean
+	}
+	return strings.TrimSpace(p.RawText)
 }

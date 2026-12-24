@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repair"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
@@ -36,6 +37,7 @@ func (s *Server) registerReviewRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/documents/{docId}", s.requireAuth(s.handleDeleteDocument))
 
 	s.mux.HandleFunc("GET /api/v1/lectures/{id}/review", s.requireAuth(s.handleGetLectureReview))
+	s.mux.HandleFunc("POST /api/v1/lectures/{id}/summary", s.requireAuth(s.handleQueueSummary))
 	s.mux.HandleFunc("POST /api/v1/lectures/{id}/repair", s.requireAuth(s.handleRunLectureRepair))
 	s.mux.HandleFunc("PATCH /api/v1/lectures/{id}/settings", s.requireAuth(s.handlePatchLectureSettings))
 	s.mux.HandleFunc("PATCH /api/v1/segments/{id}", s.requireAuth(s.handleEditSegment))
@@ -358,12 +360,25 @@ func (s *Server) handleGetLectureReview(w http.ResponseWriter, r *http.Request) 
 		}
 		documentJob, _ = s.documentProcessingJob(r.Context(), activeDocID)
 	}
+	structured, repairID, _ := s.deps.Repo.SummaryData(r.Context(), lecID)
+	var summaryJob *repo.Job
+	if j, found, _ := s.deps.Repo.FindLatestJob(r.Context(), repo.SummaryJob, lecID); found {
+		summaryJob = &j
+	}
+	if repairID != "" {
+		if j, e := s.deps.Repo.GetJob(r.Context(), repairID); e == nil && j.TargetID == lecID+":"+activeDocID {
+			local := repair.AnnotateReview(pages, j)
+			if len(structured) <= 2 {
+				structured, _ = json.Marshal(local)
+			}
+		}
+	}
 	if pages == nil {
 		pages = []repo.DocumentPage{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"lecture":            lec,
-		"summary_markdown":   summary,
+		"lecture":          lec,
+		"summary_markdown": summary, "summary_structured": structured, "summary_job": summaryJob,
 		"documents":          docs,
 		"active_document_id": activeDocID,
 		"pages":              pages,
@@ -487,5 +502,57 @@ func (s *Server) executeRepair(parent context.Context, p *repair.Pipeline, j rep
 	s.batchCancels.Store(k, cancel)
 	defer s.batchCancels.Delete(k)
 	key, _ := s.resolveChatKey()
-	return p.Execute(ctx, j, key, s.publishJob)
+	out, err := p.Execute(ctx, j, key, s.publishJob)
+	if err == nil && out.Job.State == "done" && key != "" {
+		lecture, _, _ := strings.Cut(j.TargetID, ":")
+		if next, e := s.deps.Repo.QueueSummary(context.WithoutCancel(ctx), lecture, j.ID); e == nil {
+			s.publishJob(next)
+		}
+	}
+	return out, err
+}
+
+func (s *Server) handleQueueSummary(w http.ResponseWriter, r *http.Request) {
+	j, err := s.deps.Repo.QueueSummary(r.Context(), r.PathValue("id"), "")
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	s.publishJob(j)
+	writeJSON(w, 202, map[string]any{"job_id": j.ID, "job": j})
+}
+func (s *Server) processSummary(parent context.Context, id string) {
+	r := s.deps.Repo
+	db := context.WithoutCancel(parent)
+	j, err := r.ClaimJob(db, id, 15*time.Minute)
+	if err != nil {
+		return
+	}
+	s.publishJob(j)
+	ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
+	defer cancel()
+	k := batchKey{j.ID, j.Generation}
+	s.batchCancels.Store(k, context.CancelFunc(cancel))
+	defer s.batchCancels.Delete(k)
+	revision := s.deps.Vault.ChatRevision()
+	key, ok := s.resolveChatKey()
+	var in repo.SummaryInput
+	reason, state := "missing_credentials", "failed"
+	if ok && json.Unmarshal([]byte(j.Parameters), &in) == nil {
+		md, structured, e := repair.NewPipeline(r, s.deps.DeepSeek).GenerateSummary(ctx, in, key)
+		reason = "summary_unavailable"
+		if e == nil {
+			next, e := r.StoreSummary(db, j, in, md, structured, func(commit func() error) error { return s.deps.Vault.GuardChat(revision, commit) })
+			if e == nil {
+				s.publishJob(next)
+				return
+			}
+			reason = "summary_stale"
+		} else if code := repo.SpendPause(e); code != "" {
+			reason, state = code, "paused"
+		}
+	}
+	if next, e := r.CommitJobStep(db, j, repo.JobStep{State: state, Reason: reason}, nil); e == nil {
+		s.publishJob(next)
+	}
 }

@@ -22,6 +22,7 @@ export interface DocumentItem {
 }
 
 export interface DocumentPage {
+  oral_insight_zh?: string;
   clean_text?: string;
   slide_title?: string;
   is_overlay_frame?: boolean;
@@ -43,6 +44,11 @@ export interface RepairDiffItem {
 }
 
 export interface LectureReviewData {
+  summary_job?: JobRecord | null;
+  summary_structured?: {
+    source?: 'local' | 'ai'; document_id?: string;
+    chapters?: { page_from: number; page_to: number; title_zh: string; summary_zh: string }[];
+  };
   lecture: Lecture;
   summary_markdown: string;
   documents: DocumentItem[];
@@ -117,6 +123,9 @@ export const fetchDocumentProcessing = (ep: CoreEndpoint, documentId: string, si
 
 export const resumeDocumentProcessing = (ep: CoreEndpoint, documentId: string) =>
   revRequest<DocumentProcessing>(ep, `/api/v1/documents/${encodeURIComponent(documentId)}/process`, { method: 'POST' });
+
+export const regenerateLectureSummary = (ep: CoreEndpoint, lectureId: string) =>
+  revRequest<{ job_id: string; job: JobRecord }>(ep, `/api/v1/lectures/${lectureId}/summary`, { method: 'POST' });
 
 export const fetchLectureReview = (ep: CoreEndpoint, lectureId: string, documentId = '') =>
   revRequest<LectureReviewData>(

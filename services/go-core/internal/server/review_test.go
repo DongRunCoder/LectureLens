@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -406,5 +407,87 @@ func TestAsyncRangeRepairSkipsOffSlideAndClearsOldPage(t *testing.T) {
 	segs, _ = r.ListTranscriptSegments(ctx, l.ID)
 	if err != nil || j.ProgressTotal != 1 || j.State != "paused" || segs[0].SlidePageID != pages[0].ID || !segs[1].OffSlide || segs[1].SlidePageID != "" {
 		t.Fatal(j, err, segs)
+	}
+}
+
+func TestSummaryCanFailOrBecomeStaleAfterRepair(t *testing.T) {
+	api, r, l := isolatedRecording(t)
+	ctx := t.Context()
+	doc, _, err := r.CreateDocumentWithPages(ctx, repo.Document{CourseID: l.CourseID, LectureID: l.ID, DocType: "slides", Title: "slides", SHA256: "summary"}, []repo.DocumentPage{{PageNo: 1, RawText: "intro"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repairJob, err := r.CreateLectureRepairJob(ctx, l.ID, doc.ID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.CompleteLectureRepair(ctx, l.ID, repairJob.ID, 1, "local", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	j, err := r.QueueSummary(ctx, l.ID, repairJob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.processSummary(ctx, j.ID)
+	if got, e := r.GetLectureSummary(ctx, l.ID); e != nil || got != "local" {
+		t.Fatal(got, e)
+	}
+	if prior, e := r.GetJob(ctx, repairJob.ID); e != nil || prior.State != "done" {
+		t.Fatal(prior, e)
+	}
+	old, err := r.QueueSummary(ctx, l.ID, repairJob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.CompleteLectureRepair(ctx, l.ID, repairJob.ID, 1, "newer", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	api.processSummary(ctx, old.ID)
+	if got, e := r.GetLectureSummary(ctx, l.ID); e != nil || got != "newer" {
+		t.Fatal(got, e)
+	}
+}
+
+func TestSummaryWindowsAndMalformedOutput(t *testing.T) {
+	api, r, l := isolatedRecording(t)
+	ctx := t.Context()
+	pages := make([]repo.DocumentPage, 61)
+	for i := range pages {
+		pages[i] = repo.DocumentPage{PageNo: i + 1, RawText: "intro", CleanText: strings.Repeat("幻灯片内容", 150)}
+	}
+	doc, _, err := r.CreateDocumentWithPages(ctx, repo.Document{CourseID: l.CourseID, LectureID: l.ID, DocType: "slides", Title: "slides", SHA256: "large"}, pages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, _ := r.CreateLectureRepairJob(ctx, l.ID, doc.ID, 61)
+	if err = r.CompleteLectureRepair(ctx, l.ID, parent.ID, 61, "safe", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Messages []llm.ChatMessage }
+		if e := json.NewDecoder(r.Body).Decode(&body); e != nil || len(body.Messages[1].Content) > 24000 {
+			t.Error("unbounded summary")
+		}
+		text := `{"title_zh":"概述","summary_zh":"课程重点"}`
+		if calls.Add(1) == 1 {
+			text = "bad json"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": text}}}})
+	}))
+	defer up.Close()
+	api.deps.Vault.Set(secrets.ProviderDeepSeek, "fixture")
+	api.deps.DeepSeek = llm.NewDeepSeekClient(up.URL, r)
+	for _, want := range []string{"failed", "done"} {
+		job, e := r.QueueSummary(ctx, l.ID, parent.ID)
+		if e != nil {
+			t.Fatal(e)
+		}
+		api.processSummary(ctx, job.ID)
+		j, _ := r.GetJob(ctx, job.ID)
+		md, _ := r.GetLectureSummary(ctx, l.ID)
+		if j.State != want || want == "failed" && md != "safe" || want == "done" && strings.Count(md, "## 概述") != 11 {
+			t.Fatal(j, md)
+		}
 	}
 }

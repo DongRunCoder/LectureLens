@@ -78,7 +78,7 @@ func (a *Assistant) GeneratePreclassPrep(ctx context.Context, courseID, document
 	if doc.ParseStatus == "partial" {
 		usable := false
 		for _, page := range pages {
-			if strings.TrimSpace(page.RawText+"\n"+page.EnhancedMarkdown) != "" {
+			if page.StudyText() != "" {
 				usable = true
 				break
 			}
@@ -111,7 +111,7 @@ func (a *Assistant) GeneratePreclassPrep(ctx context.Context, courseID, document
 				idx = (i * (len(pages) - 1)) / max(1, budget-1)
 			}
 			pg := pages[idx]
-			txt := strings.TrimSpace(pg.RawText + "\n" + pg.EnhancedMarkdown)
+			txt := pg.StudyText()
 			if r := []rune(txt); len(r) > 750 {
 				txt = string(r[:750])
 			}
@@ -172,7 +172,7 @@ Return strict JSON: {"overview_zh":"...","core_concepts":["..."],"watch_question
 					Explanation string `json:"explanation"`
 				}{TermEn: k})
 			}
-			if line := firstLine(pg.RawText, 70); line != "" && len(concepts) < 5 {
+			if line := firstLine(pg.StudyText(), 70); line != "" && len(concepts) < 5 {
 				lowerLine := strings.ToLower(strings.TrimSpace(line))
 				if lowerLine != "overview" && lowerLine != "outline" && lowerLine != "agenda" && lowerLine != "contents" {
 					concepts = append(concepts, fmt.Sprintf("Slide %d: %s", pg.PageNo, line))
@@ -184,7 +184,7 @@ Return strict JSON: {"overview_zh":"...","core_concepts":["..."],"watch_question
 
 	var source strings.Builder
 	for _, pg := range pages {
-		for _, excerpt := range []string{pg.RawText, pg.EnhancedMarkdown, strings.Join(pg.Keywords, "\n")} {
+		for _, excerpt := range []string{pg.StudyText(), strings.Join(pg.Keywords, "\n")} {
 			source.WriteString(strings.ToLower(strings.Join(strings.Fields(excerpt), " ")))
 			source.WriteByte('\n')
 		}

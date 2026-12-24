@@ -345,3 +345,16 @@ func TestBoundedAlignmentBacktrackAndOffSlide(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestSummaryPrefersEnhancedAndPreservesMarkdownBlocks(t *testing.T) {
+	pages := []repo.DocumentPage{{PageNo: 1, EnhancedMarkdown: "公式", RawText: "噪声", CleanText: "清洗"}, {PageNo: 2, CleanText: "干净", RawText: "页脚"}}
+	got := buildLectureSummary(repo.Lecture{}, repo.Document{}, pages, map[int]string{1: "重点"}, []repo.Bookmark{{Tag: "confused"}})
+	if !strings.Contains(got, "公式") || !strings.Contains(got, "干净") || strings.Contains(got, "噪声") || strings.Contains(got, "confused") || strings.Contains(got, "页脚") {
+		t.Fatal(got)
+	}
+	for _, part := range strings.Split(got, "\n\n") {
+		if strings.HasPrefix(part, "#") && strings.Contains(part, "\n") {
+			t.Fatal("merged markdown", part)
+		}
+	}
+}
