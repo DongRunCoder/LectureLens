@@ -420,6 +420,8 @@ export const analyzeCrossCourseROI = (ep: CoreEndpoint, courseIds: string[] = []
     scanned_courses: number;
     scanned_concepts: number;
     used_semantic_vectors: boolean;
+    degraded?: boolean;
+    degraded_reason?: string;
   }>(ep, '/api/v1/cross-course/analyze', { method: 'POST', body: JSON.stringify({ course_ids: courseIds }) });
 
 export const listCrossCourseClusters = (ep: CoreEndpoint) =>

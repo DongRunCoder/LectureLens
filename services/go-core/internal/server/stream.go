@@ -109,10 +109,10 @@ func (w *replyStream) finish(status int, result any) {
 		answer, citations, verification = v.ReplyMessage.Content, v.ReplyMessage.Citations, v.ReplyMessage.Verification
 	case study.GroundedQAResult:
 		answer, citations = v.AnswerZh, v.Citations
-		verification = map[string]bool{"generated_ai": v.GeneratedAI}
+		verification = map[string]any{"generated_ai": v.GeneratedAI, "degraded": v.Degraded, "degraded_reason": v.DegradedReason}
 	case llm.CatchupResult:
 		answer = v.SummaryZh
-		verification = map[string]bool{"degraded": v.Degraded}
+		verification = v.Fallback
 	}
 	if answer != w.visible.String() {
 		w.event("content_delta", map[string]any{"delta": answer, "replace": w.visible.Len() != 0})

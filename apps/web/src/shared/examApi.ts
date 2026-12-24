@@ -40,11 +40,15 @@ export interface ProfessorProfile {
   top_focus_topics: string[];
   advice_zh: string;
   generated_ai: boolean;
+  degraded?: boolean;
+  degraded_reason?: string;
 }
 
 export interface HeatmapReport {
   topics: HeatmapTopic[];
   professor_profile: ProfessorProfile;
+  degraded?: boolean;
+  degraded_reason?: string;
   mastered_count: number;
   weak_count: number;
   learning_count: number;
@@ -83,6 +87,8 @@ export interface MockVariant {
   question: MockQuestion;
   rubric: MockRubric;
   generated_ai: boolean;
+  degraded?: boolean;
+  degraded_reason?: string;
 }
 
 export interface PracticeAttempt {

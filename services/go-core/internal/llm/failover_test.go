@@ -13,7 +13,7 @@ import (
 	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
 
-func TestThreeTierChatFailoverAndUpstreamErrorPassthrough(t *testing.T) {
+func TestThreeTierChatFailoverAndUpstreamErrorClassification(t *testing.T) {
 	called := make([]string, 0, 3)
 
 	tier1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -75,8 +75,8 @@ func TestThreeTierChatFailoverAndUpstreamErrorPassthrough(t *testing.T) {
 	if len(resp.FailoverLog) != 2 {
 		t.Fatalf("expected 2 failover entries recording DeepSeek + SiliconFlow errors, got %+v", resp.FailoverLog)
 	}
-	if !strings.Contains(resp.FailoverLog[0], "Insufficient Balance") || !strings.Contains(resp.FailoverLog[1], "RPM rate limit") {
-		t.Fatalf("expected exact upstream error passthrough in failover log, got %+v", resp.FailoverLog)
+	if !strings.Contains(resp.FailoverLog[0], "insufficient_balance") || !strings.Contains(resp.FailoverLog[1], "rate_limited") || strings.Contains(resp.FailoverLog[0], "Insufficient Balance") || strings.Contains(resp.FailoverLog[1], "RPM rate limit") {
+		t.Fatalf("expected only safe error categories in failover log, got %+v", resp.FailoverLog)
 	}
 	if len(called) < 3 || called[0] != "deepseek" || called[len(called)-1] != "qwen" {
 		t.Fatalf("unexpected failover call order: %+v", called)

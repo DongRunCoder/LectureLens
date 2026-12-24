@@ -89,6 +89,7 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 
 	ocrMarkdown := ""
 	parseSource := "saved_only"
+	fallback := llm.Fallback{Degraded: true, DegradedReason: "worker_unavailable"}
 	workerCaller := s.deps.DocWorker
 	if workerCaller == nil && s.deps.Worker != nil {
 		workerCaller = s.deps.Worker
@@ -126,8 +127,15 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 		ocrErr := workerCaller.PostJSONWithHeaders(r.Context(), "/v1/ocr/image", payload, ocr.headers, &ocrOut)
 		ocr.finish(ocrOut.OCRAttempts, ocrOut.OCRRouteErrors)
+		fallback = llm.Failed(ocrErr)
+		if len(ocr.headers) == 0 && ocrErr == nil {
+			fallback = llm.LocalResult(true)
+		}
 		if ocrErr == nil {
 			ocrMarkdown = strings.TrimSpace(ocrOut.OCRMarkdown)
+			if ocrMarkdown != "" {
+				fallback = llm.Fallback{}
+			}
 			if ocrOut.ParseSource != "" {
 				parseSource = ocrOut.ParseSource
 			}
@@ -172,7 +180,10 @@ func (s *Server) handleUploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeRepoError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, snap)
+	writeJSON(w, http.StatusCreated, struct {
+		repo.Snapshot
+		llm.Fallback
+	}{snap, fallback})
 }
 
 func (s *Server) handleListSnapshots(w http.ResponseWriter, r *http.Request) {

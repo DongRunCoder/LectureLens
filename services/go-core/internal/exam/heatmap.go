@@ -41,6 +41,7 @@ func (t HeatmapTopic) SkipsTargetedPractice() bool {
 }
 
 type ProfessorProfile struct {
+	llm.Fallback
 	StyleSummaryZh string         `json:"style_summary_zh"`
 	TypeBreakdown  map[string]int `json:"type_breakdown"`
 	TopFocusTopics []string       `json:"top_focus_topics"`
@@ -49,6 +50,7 @@ type ProfessorProfile struct {
 }
 
 type HeatmapReport struct {
+	llm.Fallback
 	Topics           []HeatmapTopic   `json:"topics"`
 	ProfessorProfile ProfessorProfile `json:"professor_profile"`
 	MasteredCount    int              `json:"mastered_count"`
@@ -310,6 +312,9 @@ func (e *Engine) AnalyzeAndSave(ctx context.Context, courseID, deepseekKey strin
 	if err != nil {
 		return HeatmapReport{}, err
 	}
+	if len(report.Topics) > 0 {
+		report.Fallback = llm.LocalResult(true)
+	}
 	if strings.TrimSpace(deepseekKey) != "" && e.deepseek != nil && len(report.Topics) > 0 {
 		payload, _ := json.Marshal(map[string]any{
 			"topics":         report.Topics[:min(15, len(report.Topics))],
@@ -327,6 +332,7 @@ Return strict JSON: {"style_summary_zh":"2-3 sentences on professor style & heav
 				{Role: "user", Content: string(payload)},
 			},
 		})
+		report.Fallback = llm.Failed(err)
 		if err == nil {
 			var parsed struct {
 				StyleSummaryZh string `json:"style_summary_zh"`
@@ -338,13 +344,15 @@ Return strict JSON: {"style_summary_zh":"2-3 sentences on professor style & heav
 					report.ProfessorProfile.AdviceZh = strings.TrimSpace(parsed.AdviceZh)
 				}
 				report.ProfessorProfile.GeneratedAI = true
+				report.Fallback = llm.Fallback{}
 			}
 		}
 	}
+	report.ProfessorProfile.Fallback = report.Fallback
 	hmBytes, _ := json.Marshal(report.Topics)
 	profBytes, _ := json.Marshal(report.ProfessorProfile)
-	_, _ = e.repo.SaveExamAnalysis(ctx, courseID, string(hmBytes), string(profBytes))
-	return report, nil
+	_, err = e.repo.SaveExamAnalysis(ctx, courseID, string(hmBytes), string(profBytes))
+	return report, err
 }
 
 func buildLocalProfileSummary(items []repo.ExamItem, typeCounts map[string]int, mastered, weak int) string {

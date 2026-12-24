@@ -10,6 +10,7 @@ export interface CatchupResult {
   terms: Array<{ term_en: string; term_zh: string }>;
   suggested_question_en: string;
   degraded: boolean;
+  degraded_reason?: string;
   notice?: string;
 }
 
@@ -34,6 +35,8 @@ export interface LiveIntelResult {
   radar: RadarItem[];
   segment_count: number;
   generated_with_ai: boolean;
+  degraded?: boolean;
+  degraded_reason?: string;
 }
 
 async function intelReq<T>(ep: CoreEndpoint, path: string, init: RequestInit = {}): Promise<T> {

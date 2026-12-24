@@ -24,8 +24,8 @@ type CatchupResult struct {
 	KeyPoints           []string      `json:"key_points"`
 	Terms               []CatchupTerm `json:"terms"`
 	SuggestedQuestionEn string        `json:"suggested_question_en"`
-	Degraded            bool          `json:"degraded"`
-	Notice              string        `json:"notice,omitempty"`
+	Fallback
+	Notice string `json:"notice,omitempty"`
 }
 
 type OutlineBucket struct {
@@ -45,6 +45,7 @@ type RadarItem struct {
 }
 
 type LiveIntelResult struct {
+	Fallback
 	Outline         []OutlineBucket `json:"outline"`
 	Radar           []RadarItem     `json:"radar"`
 	SegmentCount    int             `json:"segment_count"`
@@ -96,7 +97,7 @@ func (c *DeepSeekClient) Catchup(
 			SummaryZh:     "当前课时还没有转写字幕，开始录制或导入字幕后即可随时按 Alt+M 一键回溯。",
 			KeyPoints:     []string{},
 			Terms:         []CatchupTerm{},
-			Degraded:      true,
+			Fallback:      Fallback{Degraded: true, DegradedReason: "no_evidence"},
 		}
 	}
 
@@ -119,6 +120,7 @@ func (c *DeepSeekClient) Catchup(
 	startMS := windowSegs[0].StartMS
 	endMS := windowSegs[len(windowSegs)-1].EndMS
 
+	fallback := LocalResult(true)
 	if strings.TrimSpace(apiKey) != "" && c != nil {
 		items := make([]map[string]any, 0, len(windowSegs))
 		for _, s := range windowSegs {
@@ -139,6 +141,7 @@ func (c *DeepSeekClient) Catchup(
 				{Role: "user", Content: string(payload)},
 			},
 		})
+		fallback = Failed(err)
 		if err == nil {
 			var parsed struct {
 				SummaryZh           string        `json:"summary_zh"`
@@ -162,7 +165,6 @@ func (c *DeepSeekClient) Catchup(
 					KeyPoints:           parsed.KeyPoints,
 					Terms:               parsed.Terms,
 					SuggestedQuestionEn: strings.TrimSpace(parsed.SuggestedQuestionEn),
-					Degraded:            false,
 				}
 			}
 		}
@@ -185,11 +187,11 @@ func (c *DeepSeekClient) Catchup(
 		WindowMinutes:       windowMinutes,
 		StartMS:             startMS,
 		EndMS:               endMS,
-		SummaryZh:           fmt.Sprintf("已提取最近 %d 分钟（共 %d 条字幕）的原始课堂记录；配置 DeepSeek Key 后可自动生成精炼中文讲解与追问句式。", windowMinutes, len(windowSegs)),
+		SummaryZh:           fmt.Sprintf("已提取最近 %d 分钟（共 %d 条字幕）的原始课堂记录。", windowMinutes, len(windowSegs)),
 		KeyPoints:           points,
 		Terms:               []CatchupTerm{},
 		SuggestedQuestionEn: "Could you please briefly clarify the connection between the last two steps?",
-		Degraded:            true,
+		Fallback:            fallback,
 		Notice:              "当前处于离线/本地降级模式，已返回原文要点。",
 	}
 }
@@ -287,7 +289,7 @@ func (c *DeepSeekClient) BuildOutlineAndRadar(
 			Outline:         fallbackOutline,
 			Radar:           localRadar,
 			SegmentCount:    len(segments),
-			GeneratedWithAI: false,
+			GeneratedWithAI: false, Fallback: LocalResult(useAI),
 		}
 	}
 
@@ -307,7 +309,7 @@ func (c *DeepSeekClient) BuildOutlineAndRadar(
 		},
 	})
 	if err != nil {
-		return LiveIntelResult{Outline: fallbackOutline, Radar: localRadar, SegmentCount: len(segments), GeneratedWithAI: false}
+		return LiveIntelResult{Outline: fallbackOutline, Radar: localRadar, SegmentCount: len(segments), Fallback: Failed(err)}
 	}
 
 	var parsed struct {
@@ -315,11 +317,11 @@ func (c *DeepSeekClient) BuildOutlineAndRadar(
 		Radar   []RadarItem     `json:"radar"`
 	}
 	if err := json.Unmarshal([]byte(extractJSONBlock(resp.Content)), &parsed); err != nil {
-		return LiveIntelResult{Outline: fallbackOutline, Radar: localRadar, SegmentCount: len(segments), GeneratedWithAI: false}
+		return LiveIntelResult{Outline: fallbackOutline, Radar: localRadar, SegmentCount: len(segments), Fallback: Failed(err)}
 	}
 	outline := parsed.Outline
 	if len(outline) == 0 {
-		outline = fallbackOutline
+		return LiveIntelResult{Outline: fallbackOutline, Radar: mergeRadarItems(parsed.Radar, localRadar), SegmentCount: len(segments), Fallback: Failed(nil)}
 	}
 	radar := mergeRadarItems(parsed.Radar, localRadar)
 	return LiveIntelResult{Outline: outline, Radar: radar, SegmentCount: len(segments), GeneratedWithAI: true}

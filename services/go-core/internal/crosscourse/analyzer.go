@@ -68,6 +68,7 @@ type AnalyzeOptions struct {
 }
 
 type AnalyzeReport struct {
+	llm.Fallback
 	Clusters            []SharedCluster `json:"clusters"`
 	TransferShortcuts   []SharedCluster `json:"transfer_shortcuts"`
 	Persisted           bool            `json:"persisted"`
@@ -284,6 +285,7 @@ func (a *Analyzer) analyze(ctx context.Context, opts AnalyzeOptions, explicitSca
 	}
 
 	// Tier 2: Optional Cloud Embedding semantic clustering for non-exact cross-course pairs.
+	var fallback llm.Fallback
 	usedVectors := false
 	if strings.TrimSpace(opts.EmbeddingKey) != "" && len(unmatched) >= 2 && len(unmatched) <= 60 {
 		vecSpan := ar.StartSpan("retrieval", "cloud_embedding_concept_clustering", "", map[string]int{"candidates": len(unmatched)})
@@ -310,6 +312,7 @@ func (a *Analyzer) analyze(ctx context.Context, opts AnalyzeOptions, explicitSca
 			}
 			vecSpan.End(ctx, "ok", map[string]any{"embedded": len(unmatched), "tokens": embRes.PromptTokens}, embRes.PromptTokens)
 		} else {
+			fallback = llm.Failed(err)
 			vecSpan.End(ctx, "skipped", map[string]string{"reason": "embedding_unavailable"}, 0)
 		}
 	}
@@ -465,7 +468,11 @@ func (a *Analyzer) analyze(ctx context.Context, opts AnalyzeOptions, explicitSca
 
 	// Tier 3: Optional DeepSeek semantic enrichment for top 5 clusters.
 	if strings.TrimSpace(opts.DeepSeekKey) != "" && a.deepseek != nil && len(rawClusters) > 0 {
-		a.enrichTopClustersWithLLM(ctx, ar, rawClusters[:min(5, len(rawClusters))], opts.DeepSeekKey)
+		if result := a.enrichTopClustersWithLLM(ctx, ar, rawClusters[:min(5, len(rawClusters))], opts.DeepSeekKey); result.Degraded {
+			fallback = result
+		}
+	} else if len(rawClusters) > 0 && !fallback.Degraded {
+		fallback = llm.LocalResult(true)
 	}
 	hints, err := readTransferHints(ctx, a.store.DB(), "")
 	if err != nil {
@@ -499,7 +506,7 @@ func (a *Analyzer) analyze(ctx context.Context, opts AnalyzeOptions, explicitSca
 		runID = ar.ID()
 	}
 	return AnalyzeReport{
-		Clusters:            rawClusters,
+		Fallback: fallback, Clusters: rawClusters,
 		TransferShortcuts:   shortcuts,
 		Persisted:           persisted,
 		ScannedCourses:      len(courses),
@@ -606,7 +613,7 @@ func (a *Analyzer) harvestConcepts(ctx context.Context, courses []repo.Course) (
 	return out, nil
 }
 
-func (a *Analyzer) enrichTopClustersWithLLM(ctx context.Context, ar *trace.ActiveRun, clusters []SharedCluster, apiKey string) {
+func (a *Analyzer) enrichTopClustersWithLLM(ctx context.Context, ar *trace.ActiveRun, clusters []SharedCluster, apiKey string) llm.Fallback {
 	sp := ar.StartSpan("llm", "cross_course_notation_bridge", "", map[string]int{"clusters": len(clusters)})
 	summaryIn := make([]map[string]any, 0, len(clusters))
 	for _, cl := range clusters {
@@ -631,8 +638,9 @@ Return strict JSON: {"bridges":[{"id":"...","bridge_type":"exact_same|applicatio
 		},
 	})
 	if err != nil {
-		sp.End(ctx, "error", map[string]string{"error": err.Error()}, 0)
-		return
+		failure := llm.Failed(err)
+		sp.End(ctx, "error", map[string]string{"error": failure.DegradedReason}, 0)
+		return failure
 	}
 	ar.AddUsage(resp.PromptTokens+resp.CompletionTokens, resp.CacheHitTokens, resp.EstimatedCost)
 	var parsed struct {
@@ -644,6 +652,7 @@ Return strict JSON: {"bridges":[{"id":"...","bridge_type":"exact_same|applicatio
 		} `json:"bridges"`
 	}
 	clean := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(resp.Content), "```json"), "```"), "```"))
+	enriched := 0
 	if json.Unmarshal([]byte(clean), &parsed) == nil {
 		byID := map[string]int{}
 		for i := range clusters {
@@ -651,6 +660,9 @@ Return strict JSON: {"bridges":[{"id":"...","bridge_type":"exact_same|applicatio
 		}
 		for _, b := range parsed.Bridges {
 			if idx, ok := byID[b.ID]; ok {
+				if strings.TrimSpace(b.EssenceZh) != "" || strings.TrimSpace(b.TransferTipZh) != "" {
+					enriched++
+				}
 				if b.BridgeType != "" {
 					clusters[idx].BridgeType = b.BridgeType
 				}
@@ -663,7 +675,12 @@ Return strict JSON: {"bridges":[{"id":"...","bridge_type":"exact_same|applicatio
 			}
 		}
 	}
-	sp.End(ctx, "ok", map[string]int{"enriched": len(parsed.Bridges)}, resp.PromptTokens+resp.CompletionTokens)
+	if enriched == 0 {
+		sp.End(ctx, "error", map[string]string{"error": "invalid_response"}, resp.PromptTokens+resp.CompletionTokens)
+		return llm.Failed(nil)
+	}
+	sp.End(ctx, "ok", map[string]int{"enriched": enriched}, resp.PromptTokens+resp.CompletionTokens)
+	return llm.Fallback{}
 }
 
 func (a *Analyzer) saveClusters(ctx context.Context, clusters []SharedCluster) error {

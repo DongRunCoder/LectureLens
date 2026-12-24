@@ -218,21 +218,17 @@ func classifyHTTPStatus(providerLabel string, code int, detail string) *Provider
 	if providerLabel == "" {
 		providerLabel = "DeepSeek"
 	}
-	suffix := ""
-	if strings.TrimSpace(detail) != "" {
-		suffix = "（上游返回：" + strings.TrimSpace(detail) + "）"
-	}
 	switch {
 	case code == http.StatusUnauthorized || code == http.StatusForbidden:
-		return &ProviderError{Code: "invalid_api_key", Message: providerLabel + " API Key 无效或权限不足" + suffix, Status: code}
+		return &ProviderError{Code: "invalid_api_key", Message: providerLabel + " API Key 无效或权限不足", Status: code}
 	case code == http.StatusPaymentRequired || code == http.StatusBadRequest && strings.HasPrefix(detail, "[Arrearage] "):
-		return &ProviderError{Code: "insufficient_balance", Message: providerLabel + " 账户余额不足，请检查账户账单" + suffix, Status: http.StatusPaymentRequired}
+		return &ProviderError{Code: "insufficient_balance", Message: providerLabel + " 账户余额不足，请检查账户账单", Status: http.StatusPaymentRequired}
 	case code == http.StatusTooManyRequests:
-		return &ProviderError{Code: "rate_limited", Message: providerLabel + " 请求过于频繁（429）" + suffix, Status: code}
+		return &ProviderError{Code: "rate_limited", Message: providerLabel + " 请求过于频繁（429）", Status: code}
 	case code >= 500:
-		return &ProviderError{Code: "upstream_unavailable", Message: providerLabel + " 服务暂时繁忙" + suffix, Status: code}
+		return &ProviderError{Code: "upstream_unavailable", Message: providerLabel + " 服务暂时繁忙", Status: code}
 	default:
-		return &ProviderError{Code: "upstream_error", Message: fmt.Sprintf("%s 请求失败（HTTP %d）%s", providerLabel, code, suffix), Status: code}
+		return &ProviderError{Code: "upstream_error", Message: fmt.Sprintf("%s 请求失败（HTTP %d）", providerLabel, code), Status: code}
 	}
 }
 
@@ -378,7 +374,7 @@ func (c *DeepSeekClient) chat(ctx context.Context, apiKey string, in ChatRequest
 			return ChatResponse{}, err
 		}
 		lastErr = err
-		failoverLog = append(failoverLog, fmt.Sprintf("%s(%s): %s", target.Label, target.Model, err.Error()))
+		failoverLog = append(failoverLog, fmt.Sprintf("%s(%s): %s", target.Label, target.Model, Failed(err).DegradedReason))
 		if emitted || in.SingleAttempt || ctx.Err() != nil {
 			break
 		}

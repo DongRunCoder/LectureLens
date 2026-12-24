@@ -88,7 +88,7 @@ func TestCatchupRollingOutlineAndExamDDLRadar(t *testing.T) {
 	var outOff llm.CatchupResult
 	_ = json.NewDecoder(respOff.Body).Decode(&outOff)
 	respOff.Body.Close()
-	if respOff.StatusCode != http.StatusOK || !outOff.Degraded || len(outOff.KeyPoints) == 0 {
+	if respOff.StatusCode != http.StatusOK || !outOff.Degraded || outOff.DegradedReason != "unconfigured" || len(outOff.KeyPoints) == 0 {
 		t.Fatalf("unexpected offline catchup: status=%d out=%+v", respOff.StatusCode, outOff)
 	}
 
@@ -100,7 +100,7 @@ func TestCatchupRollingOutlineAndExamDDLRadar(t *testing.T) {
 	var outAI llm.CatchupResult
 	_ = json.NewDecoder(respAI.Body).Decode(&outAI)
 	respAI.Body.Close()
-	if respAI.StatusCode != http.StatusOK || outAI.Degraded || !strings.Contains(outAI.SummaryZh, "SVD") {
+	if respAI.StatusCode != http.StatusOK || outAI.Degraded || outAI.DegradedReason != "" || !strings.Contains(outAI.SummaryZh, "SVD") {
 		t.Fatalf("unexpected AI catchup: status=%d out=%+v", respAI.StatusCode, outAI)
 	}
 

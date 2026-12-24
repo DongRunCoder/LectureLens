@@ -9,6 +9,8 @@ export interface SnapshotItem {
   image_path: string;
   ocr_markdown: string;
   parse_source: string;
+  degraded?: boolean;
+  degraded_reason?: string;
   created_at: string;
 }
 
@@ -19,6 +21,8 @@ export interface PreclassPrepResult {
   watch_questions: string[];
   injected_terms: GlossaryTerm[];
   generated_ai: boolean;
+  degraded?: boolean;
+  degraded_reason?: string;
 }
 
 export interface KnowledgeHit {
@@ -39,6 +43,8 @@ export interface GroundedQAResult {
   answer_zh: string;
   citations: KnowledgeHit[];
   generated_ai: boolean;
+  degraded?: boolean;
+  degraded_reason?: string;
 }
 
 export interface EmailDraftResult {
@@ -48,6 +54,8 @@ export interface EmailDraftResult {
   notes_zh: string;
   source_count: number;
   generated_ai: boolean;
+  degraded?: boolean;
+  degraded_reason?: string;
 }
 
 async function studyReq<T>(ep: CoreEndpoint, path: string, init: RequestInit = {}): Promise<T> {

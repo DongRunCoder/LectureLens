@@ -54,6 +54,7 @@ type MockRubric struct {
 }
 
 type MockExamView struct {
+	llm.Fallback
 	ID                    string                 `json:"id"`
 	CourseID              string                 `json:"course_id"`
 	Title                 string                 `json:"title"`
@@ -69,6 +70,7 @@ type MockExamView struct {
 }
 
 type mockEnvelope struct {
+	llm.Fallback
 	Mode                  string         `json:"mode"`
 	GeneratedAI           bool           `json:"generated_ai"`
 	SkippedMasteredTopics []string       `json:"skipped_mastered_topics"`
@@ -336,7 +338,10 @@ func (e *Engine) GenerateAdaptiveMockExamWithOptions(
 	var rubric []MockRubric
 	generatedAI := false
 
-	if strings.TrimSpace(deepseekKey) != "" && e.deepseek != nil && len(selected) > 0 {
+	fallback := llm.LocalResult(true)
+	if len(selected) == 0 {
+		fallback = llm.Fallback{Degraded: true, DegradedReason: "no_evidence"}
+	} else if strings.TrimSpace(deepseekKey) != "" && e.deepseek != nil {
 		sampleItems := make([]map[string]any, 0, min(12, len(items)))
 		for _, it := range items[:min(12, len(items))] {
 			sampleItems = append(sampleItems, map[string]any{
@@ -375,8 +380,10 @@ func (e *Engine) GenerateAdaptiveMockExamWithOptions(
 					{Role: "system", Content: mockSystemPrompt},
 					{Role: "user", Content: string(payload)},
 				},
-			}); chatErr == nil {
-				parseMockResp(chatResp.Content)
+			}); chatErr != nil {
+				fallback = llm.Failed(chatErr)
+			} else if !parseMockResp(chatResp.Content) {
+				fallback = llm.Failed(nil)
 			}
 		}
 	}
@@ -395,7 +402,10 @@ func (e *Engine) GenerateAdaptiveMockExamWithOptions(
 		}
 	}
 
-	env := mockEnvelope{
+	if generatedAI {
+		fallback = llm.Fallback{}
+	}
+	env := mockEnvelope{Fallback: fallback,
 		Mode:                  mode,
 		GeneratedAI:           generatedAI,
 		SkippedMasteredTopics: skippedNames,
@@ -525,7 +535,7 @@ func DecodeMockExamView(m repo.MockExam, attempts []repo.PracticeAttempt) MockEx
 		attempts = []repo.PracticeAttempt{}
 	}
 	return MockExamView{
-		ID: m.ID, CourseID: m.CourseID, Title: m.Title, Mode: env.Mode, GeneratedAI: env.GeneratedAI,
+		Fallback: env.Fallback, ID: m.ID, CourseID: m.CourseID, Title: m.Title, Mode: env.Mode, GeneratedAI: env.GeneratedAI,
 		SkippedMasteredTopics: env.SkippedMasteredTopics,
 		TargetedWeakTopics:    env.TargetedWeakTopics,
 		Questions:             env.Questions, Rubric: rubric, Attempts: attempts, CreatedAt: m.CreatedAt,
