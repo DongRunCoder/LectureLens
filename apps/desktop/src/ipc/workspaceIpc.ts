@@ -2,6 +2,7 @@ import { app, type BrowserWindow, desktopCapturer, dialog, ipcMain, session, she
 import { join, resolve } from 'node:path';
 import { registerProxyIpc, withSystemProxy } from './proxyIpc';
 import { holdWorkspace, runDataBackup, type DataBackupReport } from '../dataBackup';
+import { CaptureGate, type CapturePhase } from '../shortcuts';
 import { RecordingSpool, type RecordingChunk } from '../recordingSpool';
 import { SecretStore } from '../secretStore';
 import { SidecarManager, type SecretPayload } from '../sidecar';
@@ -14,6 +15,7 @@ let acquiringLease: Promise<void> | undefined;
 let preferredCaptureSourceId: string | null = null;
 export let recordingActive = false;
 let recordingLectureId: string | undefined;
+let captureGate: CaptureGate | undefined;
 let captureRevision = 0;
 let captureRecovery = Promise.resolve();
 export let dataMaintenance = false;
@@ -33,10 +35,11 @@ function resolveWorkerDir(): string {
   return process.env.LECTURE_LENS_WORKER_DIR ?? join(resolveRepoRoot(), 'services', 'py-worker');
 }
 
-function setCaptureIntent(active: boolean, lectureId?: string): void {
+function setCaptureIntent(active: boolean, lectureId?: string, phase?: CapturePhase): void {
   recordingActive = active;
   recordingLectureId = active ? lectureId : undefined;
   captureRevision++;
+  captureGate?.intent(recordingLectureId, phase);
 }
 
 export function abandonCapture(): Promise<void> {
@@ -92,6 +95,7 @@ export async function startWorkspaceIpc(
   mainWindow: () => BrowserWindow | null,
   overlayWindow: () => BrowserWindow | null,
   preparingQuit: () => boolean,
+  captureChanged: (active: boolean) => void,
 ): Promise<void> {
   registerProxyIpc(mainWindow);
   const dataDir = join(app.getPath('userData'), 'data');
@@ -134,6 +138,15 @@ export async function startWorkspaceIpc(
     },
   });
   const core = sidecar;
+  captureGate = new CaptureGate(async lectureId => {
+    const ep = core.getEndpoint();
+    const res = await fetch(`${ep.baseUrl}/api/v1/live/session`, {
+      headers: { Authorization: `Bearer ${ep.token}` }, signal: AbortSignal.timeout(900), redirect: 'error',
+    });
+    if (!res.ok) return false;
+    const state = await res.json() as { active: boolean; paused?: boolean; lecture_id?: string };
+    return state.active === true && !state.paused && state.lecture_id === lectureId;
+  }, captureChanged);
   const ensureWorkspaceLease = async () => {
     if (workspaceLease?.held()) return;
     acquiringLease ??= holdWorkspace(resolveCoreBinary(), dataDir).then(lease => { workspaceLease = lease; })
@@ -157,6 +170,7 @@ export async function startWorkspaceIpc(
       if (event.sender !== mainWindow()?.webContents || event.sender.isCrashed()) throw new Error('录音请求必须来自课程窗口。');
       if (!workspaceLease?.held() && !dataMaintenance) await ensureWorkspaceLease();
       if (dataMaintenance || !recordingSpool || !workspaceLease?.held()) throw new Error('录音队列暂不可用，请等待数据维护完成或重新打开应用。');
+      if (method === 'checkpoint' && chunk) void captureGate?.checkpoint(chunk.lectureId);
       return recordingSpool[method](chunk);
     });
   }
@@ -170,14 +184,17 @@ export async function startWorkspaceIpc(
     if (!recordingSpool) throw new Error('录音队列暂不可用。');
     return recordingSpool.getRecordingIssues(lectureId);
   });
-  ipcMain.handle('recording:set-active', async (event, active: boolean, lectureId?: string) => {
+  ipcMain.handle('recording:set-active', async (event, active: boolean, lectureId?: string, phase?: CapturePhase) => {
     if (event.sender !== mainWindow()?.webContents) throw new Error('录音请求必须来自课程窗口。');
     if (active) {
       await captureRecovery;
       if (!dataMaintenance && !workspaceLease?.held()) await ensureWorkspaceLease();
       if (event.sender.isCrashed() || dataMaintenance || !workspaceLease?.held()) throw new Error('请等待工作区就绪后再开始录音。');
     }
-    setCaptureIntent(active === true, typeof lectureId === 'string' && /^[\w-]{1,128}$/.test(lectureId) ? lectureId : undefined);
+    if (phase !== undefined && !['starting', 'capturing', 'paused', 'saving'].includes(phase)) {
+      throw new Error('未知的采集阶段。');
+    }
+    setCaptureIntent(active === true, typeof lectureId === 'string' && /^[\w-]{1,128}$/.test(lectureId) ? lectureId : undefined, phase);
   });
 
   let secretWrites = Promise.resolve();

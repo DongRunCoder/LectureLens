@@ -21,7 +21,14 @@ contextBridge.exposeInMainWorld('lectureLens', {
   saveRecordingCheckpoint: (chunk: unknown) => ipcRenderer.invoke('recording:checkpoint', chunk),
   getPendingRecordingPosition: (lectureId: string) => ipcRenderer.invoke('recording:pending-position', lectureId),
   getRecordingSpoolIssues: (lectureId: string) => ipcRenderer.invoke('recording:spool-issues', lectureId),
-  setRecordingActive: (active: boolean, lectureId?: string) => ipcRenderer.invoke('recording:set-active', active, lectureId),
+  setRecordingActive: (active: boolean, lectureId?: string, phase?: string) =>
+    ipcRenderer.invoke('recording:set-active', active, lectureId, phase),
+  getShortcutStatus: () => ipcRenderer.invoke('shortcut:status'),
+  onShortcutStatus: (handler: (status: unknown) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, status: unknown) => handler(status);
+    ipcRenderer.on('shortcut:status', listener);
+    return () => ipcRenderer.removeListener('shortcut:status', listener);
+  },
   onRecordingClose: (handler: () => Promise<boolean>) => {
     const listener = (_event: Electron.IpcRendererEvent, requestId: string) => {
       void handler().then(ready => ipcRenderer.send('recording:close-result', requestId, ready),

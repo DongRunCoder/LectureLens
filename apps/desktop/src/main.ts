@@ -1,4 +1,5 @@
 import { app, type BrowserWindow, dialog, globalShortcut, ipcMain } from 'electron';
+import { RecordingShortcuts } from './shortcuts';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -82,22 +83,19 @@ function finishRecordingBeforeQuit(): Promise<boolean> {
   });
 }
 
-function registerShortcuts(): void {
-  globalShortcut.register('CommandOrControl+Shift+L', () => {
-    toggleOverlay();
-  });
-  globalShortcut.register('CommandOrControl+Shift+U', () => {
-    updateOverlayPreferences(windowAccessors, { clickThrough: false });
-  });
-  const actions: Array<[string, string]> = [
-    ['Alt+1', 'bookmark:confused'],
-    ['Alt+2', 'bookmark:important'],
-    ['Alt+3', 'bookmark:ddl'],
-    ['Alt+M', 'live:catchup'],
-    ['Alt+S', 'snapshot:capture'],
-  ];
-  for (const [accelerator, action] of actions) {
-    globalShortcut.register(accelerator, () => broadcastShortcut(action));
+const shortcuts = new RecordingShortcuts(globalShortcut, action => {
+  if (action === 'overlay:toggle') toggleOverlay();
+  else if (action === 'overlay:unlock') updateOverlayPreferences(windowAccessors, { clickThrough: false });
+  else broadcastShortcut(action);
+});
+
+function captureChanged(active: boolean) {
+  shortcuts.setActive(active);
+  const status = shortcuts.status();
+  for (const win of [mainWindow, overlayWindow]) {
+    if (win && !win.isDestroyed() && !win.webContents.isCrashed()) {
+      win.webContents.send('shortcut:status', status);
+    }
   }
 }
 
@@ -112,7 +110,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(async () => {
-    await startWorkspaceIpc(windowAccessors.mainWindow, windowAccessors.overlayWindow, () => preparingQuit);
+    await startWorkspaceIpc(windowAccessors.mainWindow, windowAccessors.overlayWindow, () => preparingQuit, captureChanged);
     ipcMain.handle('overlay:toggle', () => toggleOverlay());
     registerWindowIpc(windowAccessors);
     mainWindow = createMainWindow({
@@ -122,11 +120,12 @@ if (!app.requestSingleInstanceLock()) {
       isQuitting: () => allowQuit || preparingQuit,
       onAbandonCapture: abandonCapture,
       onClosed: () => {
+        shortcuts.setActive(false);
         mainWindow = null;
         if (overlayWindow && !overlayWindow.isDestroyed()) overlayWindow.close();
       },
     });
-    registerShortcuts();
+    ipcMain.handle('shortcut:status', () => shortcuts.status());
   }).catch(err => {
     console.error('LectureLens desktop boot failed:', err);
     if (app.isPackaged) {
@@ -142,7 +141,7 @@ if (!app.requestSingleInstanceLock()) {
     preparingQuit = true;
     void finishRecordingBeforeQuit().then(async ready => {
       if (!ready) return;
-      globalShortcut.unregisterAll();
+      shortcuts.setActive(false);
       try {
         await stopWorkspace();
       } finally {

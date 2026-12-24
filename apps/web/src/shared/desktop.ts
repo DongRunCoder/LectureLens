@@ -54,6 +54,12 @@ export interface AudioSourceItem {
   kind: 'screen' | 'window';
 }
 
+export interface ShortcutStatus {
+  active: boolean;
+  registered: string[];
+  conflicts: string[];
+}
+
 export interface RecordingChunkPayload {
   lectureId: string;
   seqIndex: number;
@@ -87,7 +93,9 @@ export interface DesktopBridge {
   saveRecordingCheckpoint?(chunk: RecordingChunkPayload): Promise<void>;
   getPendingRecordingPosition?(lectureId: string): Promise<{ nextSeqIndex: number; endMs: number; count: number }>;
   getRecordingSpoolIssues?(lectureId: string): Promise<{ lectureChunks: number; unassignedChunks: number }>;
-  setRecordingActive?(active: boolean, lectureId?: string): Promise<void>;
+  setRecordingActive?(active: boolean, lectureId?: string, phase?: 'starting' | 'capturing' | 'paused' | 'saving'): Promise<void>;
+  getShortcutStatus?(): Promise<ShortcutStatus>;
+  onShortcutStatus?(handler: (status: ShortcutStatus) => void): () => void;
   onRecordingClose?(handler: () => Promise<boolean>): () => void;
   onShortcutAction(handler: (action: string) => void): () => void;
   // Frameless window chrome & Overlay v2 preferences

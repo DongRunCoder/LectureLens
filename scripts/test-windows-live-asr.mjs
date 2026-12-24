@@ -277,6 +277,9 @@ async function startRecording(ui, mockURL, hotwords, correction) {
     const arm = await fetch(mockURL + '/arm', { method: 'POST' });
     assert.equal(arm.status, 204);
   }
+  const idle = await ui.evaluate('window.lectureLens.getShortcutStatus()');
+  assert.equal(idle.active, false);
+  assert.deepEqual(idle.registered, []);
   await click(ui, '开始上课录制');
   const track = await until(() => ui.evaluate('window.liveASRTrack'), `real Windows ${input} track`);
   assert.equal(track.state, 'live');
@@ -292,6 +295,10 @@ async function startRecording(ui, mockURL, hotwords, correction) {
     const sockets = await ui.evaluate('window.liveASRSockets');
     throw new Error(JSON.stringify({ state, active: live.active, configured: live.bailian_asr_configured, tasks, sockets }));
   }, 'ready ASR and expected provider hotword configuration');
+  await until(async () => {
+    const shortcuts = await ui.evaluate('window.lectureLens.getShortcutStatus()');
+    return shortcuts.active && shortcuts.conflicts.length + shortcuts.registered.length === 7;
+  }, 'shortcuts or reported conflicts during confirmed capture');
   return track;
 }
 
@@ -305,6 +312,10 @@ async function runSession(ui, mockURL, lecture, path, hotwords, correction, ordi
   assert.equal(playExit, 0, 'Windows played the mixed Mandarin and English fixture');
   await click(ui, '结束录制');
   await until(async () => !(await rendererRequest(ui, '/api/v1/live/session')).active, 'normal recording shutdown');
+  await until(async () => {
+    const shortcuts = await ui.evaluate('window.lectureLens.getShortcutStatus()');
+    return !shortcuts.active && shortcuts.registered.length === 0;
+  }, 'release shortcuts after capture');
   const frames = await ui.evaluate('window.liveASRFrames');
   const speechFrames = frames.filter(frame => frame.at >= beginPlayback && frame.rms >= 90);
   assert.ok(speechFrames.length >= 4, 'Speech playback did not reach this audio input at a measurable level');
