@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/db"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -138,7 +141,15 @@ func TestBailianVocabularyReusesAndUpdatesCourse(t *testing.T) {
 	var updates int
 	var pendingQuery bool
 	var pendingQueries int
+	store, err := db.Open(filepath.Join(t.TempDir(), "vocab.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	meter := Meter{Repo: repo.New(store), CourseID: "vocab"}
+	requests := 0
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
 		if r.URL.Path != "/api/v1/services/audio/asr/customization" || r.Header.Get("Authorization") != "Bearer fixture" {
 			t.Error("incorrect vocabulary route/authentication")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -198,12 +209,14 @@ func TestBailianVocabularyReusesAndUpdatesCourse(t *testing.T) {
 	defer api.Close()
 	first := []BailianHotword{{Text: "  eigenvalue  ", Lang: "en"}, {Text: "特征向量", Lang: "zh", Weight: 5}}
 	client := NewBailianClient("", api.URL)
+	client.Meter = meter
 	created, err := client.Vocabulary(t.Context(), "fixture", "stable-course-uuid", first)
 	if err != nil || created == "" {
 		t.Fatalf("create: %q %v", created, err)
 	}
 	// A fresh client represents Core restarting with the original course ID.
 	client = NewBailianClient("", api.URL+"/api/v1")
+	client.Meter = meter
 	reused, err := client.Vocabulary(t.Context(), "fixture", "stable-course-uuid", []BailianHotword{first[1], first[0]})
 	if err != nil || reused != created {
 		t.Fatalf("reuse: %q %v", reused, err)
@@ -214,6 +227,10 @@ func TestBailianVocabularyReusesAndUpdatesCourse(t *testing.T) {
 		t.Fatalf("update: %q %v", updated, err)
 	}
 	api.Close()
+	summary, err := meter.Repo.GetUsageSummary(t.Context(), "vocab")
+	if err != nil || summary.AllTime.Requests != int64(requests) || summary.AllTime.AudioSeconds != 0 {
+		t.Fatal(summary, requests, err)
+	}
 	if creates != 1 || updates != 1 || pendingQueries != 2 || !slices.Equal(stored, changed) {
 		t.Fatalf("unexpected vocabulary state: creates=%d updates=%d pending=%d stored=%v", creates, updates, pendingQueries, stored)
 	}

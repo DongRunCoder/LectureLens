@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 	"io"
 	"net/http"
 	"slices"
@@ -181,19 +182,25 @@ func (c *BailianClient) vocabularyRequest(ctx context.Context, apiKey string, in
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
 	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
+	row := repo.UsageLog{Provider: "bailian", Model: "speech-biasing", Capability: "vocabulary", FeatureTag: "asr_vocabulary", RequestKind: "realtime", UsageSource: "missing", Status: "network_error"}
+	defer func() { c.Meter.record(row, start) }()
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return empty, errors.New("Bailian vocabulary service unavailable")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		row.Status = fmt.Sprintf("http_%d", resp.StatusCode)
 		return empty, fmt.Errorf("Bailian vocabulary request refused (HTTP %d)", resp.StatusCode)
 	}
 	var result struct {
 		Output *bailianVocabulary `json:"output"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&result); err != nil || result.Output == nil {
+		row.Status = "invalid_response"
 		return empty, errors.New("invalid Bailian vocabulary response")
 	}
+	row.Status = "ok"
 	return *result.Output, nil
 }

@@ -136,6 +136,18 @@ func TestHybridRouterCloudFallbackAndOffline(t *testing.T) {
 		t.Fatalf("expected local_whisper fallback, got %+v", res2)
 	}
 
+	summary, _ = r.GetUsageSummary(t.Context(), "")
+	if summary.AllTime.Requests != 3 {
+		t.Fatal(summary)
+	}
+	for _, row := range summary.Recent {
+		if row.Status == "http_429" && row.AudioSeconds != 0 {
+			t.Fatal(row)
+		}
+		if row.Provider == "local_whisper" && (row.PriceStatus != "local" || row.AudioSeconds != 5) {
+			t.Fatal(row)
+		}
+	}
 	// 3. Both cloud and local unavailable -> safe offline_queued.
 	offlineRouter := NewHybridRouter(failSrv.URL, &fakeWorker{err: errors.New("asr_engine_not_installed")}, r)
 	res3 := offlineRouter.TranscribeChunk(context.Background(), TranscribeRequest{

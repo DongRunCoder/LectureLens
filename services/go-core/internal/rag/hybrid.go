@@ -43,6 +43,7 @@ func NewEngine(store *db.Store, r *repo.Repository, ds *llm.DeepSeekClient) *Eng
 }
 
 type SearchOptions struct {
+	courseID         string
 	TrialAlias       func(string) string
 	LocalOnly        bool
 	TeachingOnly     bool
@@ -246,6 +247,7 @@ func (e *Engine) HybridSearch(ctx context.Context, courseID, query string, limit
 		}
 		return out[i].SourceID < out[j].SourceID
 	})
+	opts.courseID = courseID
 	out, res.RetrievalMeta = e.rerank(ctx, q, out[:min(24, len(out))], opts)
 	if len(out) > limit {
 		out = out[:limit]

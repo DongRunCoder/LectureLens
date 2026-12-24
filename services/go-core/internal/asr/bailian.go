@@ -68,6 +68,7 @@ type bailianEvent struct {
 }
 
 type BailianClient struct {
+	Meter   Meter
 	wsURL   string
 	apiBase string
 	http    *http.Client
@@ -155,7 +156,7 @@ func (c *BailianClient) Open(ctx context.Context, cfg BailianConfig) (*BailianSe
 			if response.Body != nil {
 				_ = response.Body.Close()
 			}
-			return nil, fmt.Errorf("Bailian ASR connection refused (HTTP %d)", response.StatusCode)
+			return nil, &OpenError{response.StatusCode}
 		}
 		return nil, errors.New("Bailian ASR connection unavailable")
 	}
@@ -325,4 +326,10 @@ func (s *BailianSession) keepAlive() {
 func (s *BailianSession) Close() error {
 	s.close()
 	return nil
+}
+
+type OpenError struct{ Status int }
+
+func (e *OpenError) Error() string {
+	return fmt.Sprintf("Bailian ASR connection refused (HTTP %d)", e.Status)
 }

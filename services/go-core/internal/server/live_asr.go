@@ -133,7 +133,7 @@ func (s *Server) handleLiveASR(w http.ResponseWriter, r *http.Request) {
 		writeLiveASRStatus(local, "error", "暂时无法读取课程术语。", true, false)
 		return
 	}
-	upstream, retryable := s.selectLive(ctx, start, state.CourseID, glossary)
+	upstream, retryable := s.selectLive(ctx, start, state.CourseID, lectureID, glossary)
 	if upstream == nil {
 		if start.Provider == "local_vad" {
 			writeLiveASRStatus(local, "error", "本地语音模型暂不可用。录音已保存在本地，安装模型后可离线补转写。", retryable, false)

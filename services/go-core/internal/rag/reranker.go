@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/llm"
+	"github.com/dongruncoder/lecture-lens/go-core/internal/repo"
 	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 	"io"
 	"net/http"
@@ -64,7 +67,7 @@ func (e *Engine) rerank(ctx context.Context, query string, hits []HybridHit, opt
 			payload = map[string]any{"model": t.route.Model, "input": map[string]any{"query": query, "documents": docs}, "parameters": map[string]any{"top_n": n, "return_documents": false}}
 		}
 		data, _ := json.Marshal(payload)
-		ranked := e.callRank(ctx, t, data, n, hits)
+		ranked := e.callRank(ctx, opts.courseID, t, data, n, hits)
 		if len(ranked) == n {
 			meta.Reranked = true
 			meta.Provider = t.route.Provider
@@ -74,7 +77,7 @@ func (e *Engine) rerank(ctx context.Context, query string, hits []HybridHit, opt
 	}
 	return hits, meta
 }
-func (e *Engine) callRank(ctx context.Context, t rankRoute, data []byte, n int, hits []HybridHit) []HybridHit {
+func (e *Engine) callRank(ctx context.Context, courseID string, t rankRoute, data []byte, n int, hits []HybridHit) []HybridHit {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	if t.revoked != nil {
@@ -97,7 +100,19 @@ func (e *Engine) callRank(ctx context.Context, t rankRoute, data []byte, n int, 
 	}
 	req.Header.Set("Authorization", "Bearer "+t.key)
 	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
 	resp, err := e.embedder.breaker.Do(e.embedder.httpClient, req, t.route, t.key)
+	row := repo.UsageLog{Provider: t.route.Provider, Model: t.route.Model, CourseID: courseID, FeatureTag: "rag_rerank", Capability: "rerank", RequestKind: llm.UsageKind(ctx, "rag_rerank"), UsageSource: "missing", Status: "network_error"}
+	if e.repo != nil && !errors.Is(err, llm.ErrCircuitOpen) {
+		defer func() {
+			row.LatencyMS = time.Since(start).Milliseconds()
+			if ctx.Err() != nil && row.Status != "ok" {
+				row.Status = "cancelled"
+			}
+			llm.PriceAttempt(e.repo, &row)
+			_, _ = e.repo.RecordUsage(context.Background(), row)
+		}()
+	}
 	if err != nil {
 		return nil
 	}
@@ -106,12 +121,26 @@ func (e *Engine) callRank(ctx context.Context, t rankRoute, data []byte, n int, 
 		Index *int     `json:"index"`
 		Score *float64 `json:"relevance_score"`
 	}
+	row.Status = "invalid_response"
+	if resp.StatusCode != 200 {
+		row.Status = fmt.Sprintf("http_%d", resp.StatusCode)
+		return nil
+	}
 	var reply struct {
+		Usage struct {
+			Total  int64 `json:"total_tokens"`
+			Input  int64 `json:"input_tokens"`
+			Prompt int64 `json:"prompt_tokens"`
+		}
 		Results []result
 		Output  struct{ Results []result }
 	}
-	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply) != nil {
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply) != nil {
 		return nil
+	}
+	row.PromptTokens = max(reply.Usage.Total, reply.Usage.Input, reply.Usage.Prompt)
+	if row.PromptTokens > 0 {
+		row.UsageSource = "provider"
 	}
 	if len(reply.Results) == 0 {
 		reply.Results = reply.Output.Results
@@ -135,6 +164,7 @@ func (e *Engine) callRank(ctx context.Context, t rankRoute, data []byte, n int, 
 		return nil
 	default:
 	}
+	row.Status = "ok"
 	return out
 }
 

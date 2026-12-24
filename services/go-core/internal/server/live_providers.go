@@ -52,7 +52,7 @@ func (s *Server) liveRoutes(requested string) []liveRoute {
 	return enabled
 }
 
-func (s *Server) openLive(ctx context.Context, route liveRoute, courseID string, terms []asr.BailianHotword) *liveLink {
+func (s *Server) openLive(ctx context.Context, route liveRoute, courseID, lectureID string, terms []asr.BailianHotword) *liveLink {
 	finish := s.liveBreaker.Begin(route.route, route.key)
 	if finish == nil {
 		return nil
@@ -66,6 +66,8 @@ func (s *Server) openLive(ctx context.Context, route liveRoute, courseID string,
 		}
 	}()
 	link := &liveLink{route: route, cancel: cancel}
+	meter := asr.Meter{Repo: s.deps.Repo, CourseID: courseID, LectureID: lectureID, Region: route.bailian.Region}
+	started := time.Now()
 	status := 502
 	if route.route.Provider == "deepgram" {
 		endpoint := asr.DeepgramEndpoint
@@ -79,8 +81,10 @@ func (s *Server) openLive(ctx context.Context, route liveRoute, courseID string,
 			}
 		}
 		link.hotwords = len(keys) > 0
+		meter.Keyterms = link.hotwords
 		link.LiveSession, status, _ = asr.OpenDeepgram(attempt, endpoint, route.key, keys, s.deps.Vault.Proxy)
 	} else if provider, err := bailianClient(route.bailian); err == nil {
+		provider.Meter = meter
 		provider.SetTransport(s.deps.Vault.Transport())
 		cfg := asr.BailianConfig{APIKey: route.key, SentenceSilenceMS: 700}
 		if len(terms) > 0 {
@@ -92,9 +96,12 @@ func (s *Server) openLive(ctx context.Context, route liveRoute, courseID string,
 			}
 		}
 		link.hotwords = cfg.VocabularyID != ""
+		started = time.Now()
 		if up, err := provider.Open(attempt, cfg); err == nil {
 			link.LiveSession = up
 			status = 200
+		} else if refused, ok := err.(*asr.OpenError); ok {
+			status = refused.Status
 		}
 	}
 	if attempt.Err() != nil {
@@ -105,13 +112,15 @@ func (s *Server) openLive(ctx context.Context, route liveRoute, courseID string,
 		if link.LiveSession != nil {
 			link.Close()
 		}
+		meter.OpenFailed(route.route.Provider, route.route.Model, status, started)
 		cancel()
 		return nil
 	}
+	link.LiveSession = meter.Live(link.LiveSession, route.route.Provider, route.route.Model, started)
 	return link
 }
 
-func (s *Server) selectLive(ctx context.Context, start liveASRStart, courseID string, glossary []repo.GlossaryTerm) (*liveLink, bool) {
+func (s *Server) selectLive(ctx context.Context, start liveASRStart, courseID, lectureID string, glossary []repo.GlossaryTerm) (*liveLink, bool) {
 	// v19 only opened this socket after explicitly enabling Bailian.
 	if start.Provider == "" {
 		start.Provider = "bailian"
@@ -128,7 +137,7 @@ func (s *Server) selectLive(ctx context.Context, start liveASRStart, courseID st
 	}
 	routes := s.liveRoutes(start.Provider)
 	for _, r := range routes {
-		if link := s.openLive(ctx, r, courseID, terms); link != nil {
+		if link := s.openLive(ctx, r, courseID, lectureID, terms); link != nil {
 			return link, true
 		}
 		if ctx.Err() != nil {
@@ -145,7 +154,8 @@ func (s *Server) selectLive(ctx context.Context, start liveASRStart, courseID st
 			for _, term := range terms {
 				keys = append(keys, term.Text)
 			}
-			session := asr.OpenLocalVAD(ctx, s.deps.Worker, keys)
+			meter := asr.Meter{Repo: s.deps.Repo, CourseID: courseID, LectureID: lectureID}
+			session := meter.Live(asr.OpenLocalVAD(ctx, s.deps.Worker, keys), "local_vad", item.ID, time.Now())
 			return &liveLink{LiveSession: session, route: liveRoute{route: llm.Route{Provider: "local_vad", Model: item.ID, Capability: "live_asr"}}, hotwords: len(keys) > 0, notice: "本地 Whisper 正在离线识别。", cancel: func() { session.Close() }}, true
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -22,10 +23,11 @@ type LiveSession interface {
 }
 
 type deepgramSession struct {
-	conn   *websocket.Conn
-	stop   func() bool
-	stable BailianSentence
-	ended  bool
+	conn    *websocket.Conn
+	stop    func() bool
+	stable  BailianSentence
+	ended   bool
+	seconds atomic.Uint64
 }
 
 const DeepgramEndpoint = "wss://api.deepgram.com/v1/listen"
@@ -59,7 +61,8 @@ func OpenDeepgram(ctx context.Context, endpoint, key string, terms []string, pro
 	return &deepgramSession{conn: conn, stop: context.AfterFunc(ctx, func() { conn.Close() })}, 200, nil
 }
 
-func (d *deepgramSession) Close() error { d.stop(); return d.conn.Close() }
+func (d *deepgramSession) reportedSeconds() float64 { return math.Float64frombits(d.seconds.Load()) }
+func (d *deepgramSession) Close() error             { d.stop(); return d.conn.Close() }
 func (d *deepgramSession) SendPCM(pcm []byte) error {
 	d.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	return d.conn.WriteMessage(websocket.BinaryMessage, pcm)
@@ -89,6 +92,9 @@ func (d *deepgramSession) Next() (BailianSentence, error) {
 			return BailianSentence{}, errors.New("Deepgram stream interrupted")
 		}
 		if err != nil || msg.Type == "Metadata" {
+			if msg.Type == "Metadata" && msg.Duration > 0 {
+				d.seconds.Store(math.Float64bits(msg.Duration))
+			}
 			d.ended = true
 			if d.stable.Text != "" {
 				return d.flush(), nil

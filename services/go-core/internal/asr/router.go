@@ -118,7 +118,15 @@ func (h *HybridRouter) TranscribeChunk(ctx context.Context, req TranscribeReques
 	}
 
 	if h.worker != nil && ctx.Err() == nil {
+		start := time.Now()
 		utterances, err := h.transcribeLocalWhisper(ctx, req)
+		row := repo.UsageLog{Provider: "local_whisper", Model: "faster-whisper", FeatureTag: "batch_asr", Capability: "batch_asr", RequestKind: "batch", UsageSource: "local", Status: "ok"}
+		if err != nil {
+			row.Status = "local_error"
+		} else {
+			row.AudioSeconds = float64(max(0, req.EndMS-req.StartMS)) / 1000
+		}
+		Meter{Repo: h.repo, CourseID: req.CourseID, LectureID: req.LectureID}.record(row, start)
 		if err == nil {
 			notice := ""
 			if cloudErr != nil {
@@ -202,21 +210,19 @@ func (h *HybridRouter) transcribeCloudDeepgram(ctx context.Context, req Transcri
 
 	start := time.Now()
 	resp, err := h.breaker.Do(h.httpClient, httpReq, h.cloudRoute(), req.CloudAPIKey)
+	row := repo.UsageLog{Provider: "cloud_asr", Model: "deepgram-nova-2", FeatureTag: "live_asr", Capability: "batch_asr", RequestKind: "batch", UsageSource: "missing", Status: "network_error"}
+	if !errors.Is(err, llm.ErrCircuitOpen) {
+		defer func() { Meter{Repo: h.repo, CourseID: req.CourseID, LectureID: req.LectureID}.record(row, start) }()
+	}
 	if err != nil {
 		return nil, &providerError{message: "cloud asr network unreachable", retryable: true}
 	}
 	defer resp.Body.Close()
-	latency := time.Since(start).Milliseconds()
+	row.Status = "invalid_response"
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		if h.repo != nil {
-			_, _ = h.repo.RecordUsage(context.Background(), repo.UsageLog{
-				Provider: "cloud_asr", Model: "deepgram-nova-2", FeatureTag: "live_asr",
-				CourseID: req.CourseID, LectureID: req.LectureID,
-				LatencyMS: latency, Status: fmt.Sprintf("http_%d", resp.StatusCode),
-			})
-		}
+		row.Status = fmt.Sprintf("http_%d", resp.StatusCode)
 		return nil, &providerError{message: fmt.Sprintf("cloud asr status %d", resp.StatusCode), retryable: retryableStatus(resp.StatusCode)}
 	}
 
@@ -242,21 +248,14 @@ func (h *HybridRouter) transcribeCloudDeepgram(ctx context.Context, req Transcri
 		return nil, &providerError{message: "cloud asr response is incomplete", retryable: true}
 	}
 
-	audioSec := dg.Metadata.Duration
-	if audioSec <= 0 && req.EndMS > req.StartMS {
-		audioSec = float64(req.EndMS-req.StartMS) / 1000.0
+	row.Status = "ok"
+	if dg.Metadata.Duration > 0 {
+		row.AudioSeconds = dg.Metadata.Duration
+		row.UsageSource = "provider"
+	} else if req.EndMS > req.StartMS {
+		row.AudioSeconds = float64(req.EndMS-req.StartMS) / 1000
+		row.UsageSource = "estimated"
 	}
-	if h.repo != nil && audioSec > 0 {
-		// Deepgram Nova-2 reference rate: $0.0043 per minute.
-		estCost := (audioSec / 60.0) * 0.0043
-		_, _ = h.repo.RecordUsage(context.Background(), repo.UsageLog{
-			Provider: "cloud_asr", Model: "deepgram-nova-2", FeatureTag: "live_asr",
-			CourseID: req.CourseID, LectureID: req.LectureID,
-			AudioSeconds: audioSec, EstimatedCost: estCost, Currency: "USD",
-			LatencyMS: latency, Status: "ok",
-		})
-	}
-
 	out := make([]Utterance, 0)
 	for _, u := range dg.Results.Utterances {
 		txt := strings.TrimSpace(u.Transcript)
