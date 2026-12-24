@@ -194,3 +194,17 @@ export const upsertGlossary = (
   courseId: string,
   body: { term_en: string; term_zh: string; explanation?: string; phonetic_hint?: string },
 ) => liveJson<GlossaryTerm>(ep, `/api/v1/courses/${courseId}/glossary`, { method: 'POST', body: JSON.stringify(body) });
+
+export interface ASRPreference {
+  language: 'en' | 'zh' | 'auto';
+  model_id: '' | 'whisper-small.en-int8' | 'whisper-large-v3-turbo-int8';
+}
+export interface LocalASRStatus extends ASRPreference {
+  package_ready: boolean;
+  model_ready: boolean;
+  live_ready: boolean;
+  effective_model: string;
+}
+export const getLocalASR = (ep: CoreEndpoint) => liveJson<LocalASRStatus>(ep, '/api/v1/models/asr', { method: 'GET' });
+export const setLocalASR = (ep: CoreEndpoint, preference: ASRPreference) =>
+  liveJson<LocalASRStatus>(ep, '/api/v1/models/asr', { method: 'PUT', body: JSON.stringify(preference) });

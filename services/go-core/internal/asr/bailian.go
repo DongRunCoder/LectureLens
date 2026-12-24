@@ -55,6 +55,7 @@ type BailianSentence struct {
 
 type bailianEvent struct {
 	Header struct {
+		Code   string `json:"error_code"`
 		TaskID string `json:"task_id"`
 		Event  string `json:"event"`
 	} `json:"header"`
@@ -182,6 +183,9 @@ func (c *BailianClient) Open(ctx context.Context, cfg BailianConfig) (*BailianSe
 	event, err := session.readEvent()
 	if err != nil || event.Header.Event != "task-started" {
 		session.close()
+		if err == nil && event.Header.Event == "task-failed" {
+			return nil, event.failure()
+		}
 		return nil, errors.New("Bailian ASR did not start the recognition task")
 	}
 	conn.SetPongHandler(func(string) error {
@@ -282,7 +286,7 @@ func (s *BailianSession) Next() (BailianSentence, error) {
 		case "task-finished":
 			return BailianSentence{}, io.EOF
 		case "task-failed":
-			return BailianSentence{}, errors.New("Bailian ASR recognition task failed")
+			return BailianSentence{}, event.failure()
 		case "result-generated":
 			sentence := event.Payload.Output.Sentence
 			if !sentence.Heartbeat && sentence.ID > 0 {
@@ -293,6 +297,21 @@ func (s *BailianSession) Next() (BailianSentence, error) {
 			}
 		}
 	}
+}
+
+func (event bailianEvent) failure() error {
+	status := 502
+	switch strings.ToLower(event.Header.Code) {
+	case "invalidapikey", "invalid_api_key", "unauthorized", "authenticationfailed", "authfailed", "invalidkey":
+		status = 401
+	case "accessdenied", "forbidden", "permissiondenied":
+		status = 403
+	case "invalidparameter", "invalidparam", "invalidrequest":
+		status = 400
+	case "throttling", "throttling.ratequota":
+		status = 429
+	}
+	return &OpenError{Status: status}
 }
 
 func (s *BailianSession) readEvent() (bailianEvent, error) {

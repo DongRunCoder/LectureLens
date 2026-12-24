@@ -160,6 +160,7 @@ func (s *Server) handleLiveASR(w http.ResponseWriter, r *http.Request) {
 	notice := upstream.notice
 	s.liveASR.mu.Lock()
 	take.provider = upstream.route.route.Provider
+	take.route = upstream.route
 	take.done = upstream.route.done
 	take.guard = func(commit func() error) error { return s.deps.Vault.GuardLive(take.done, nil, commit) }
 	s.liveASR.mu.Unlock()
@@ -171,7 +172,7 @@ func (s *Server) handleLiveASR(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	local.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	if err := local.WriteJSON(map[string]any{"type": "ready", "provider": take.provider, "message": notice, "retryable": false, "hotwords": upstream.hotwords}); err != nil {
+	if err := local.WriteJSON(map[string]any{"type": "ready", "provider": take.provider, "model": take.route.route.Model, "message": notice, "retryable": false, "hotwords": upstream.hotwords}); err != nil {
 		return
 	}
 	s.deps.Hub.UpdateSession(func(st *LiveSessionState) {
@@ -238,7 +239,21 @@ func (s *Server) forwardLiveASR(ctx context.Context, local *websocket.Conn, take
 		case <-ctx.Done():
 			return ctx.Err()
 		case err := <-upstreamDone:
-			_ = writeLiveASRStatus(local, "error", "流式识别中断，录音仍在本地保存。", true, false)
+			retry := true
+			var refused *asr.OpenError
+			if errors.As(err, &refused) {
+				retry = refused.Status >= 500 || refused.Status == 429 || refused.Status == 408
+				if ctx.Err() == nil && !retry && take.route.key != "" {
+					select {
+					case <-take.route.done:
+					default:
+						if finish := s.liveBreaker.Begin(take.route.route, take.route.key); finish != nil {
+							finish(refused.Status)
+						}
+					}
+				}
+			}
+			_ = writeLiveASRStatus(local, "error", "流式识别中断，录音仍在本地保存。", retry, false)
 			return err
 		case frame, ok := <-frames:
 			state := s.deps.Hub.Session()

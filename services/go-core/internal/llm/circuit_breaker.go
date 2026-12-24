@@ -105,6 +105,11 @@ func (b *Breaker) Begin(k Route, credential string) func(int) {
 			s.reason = "unsupported_ocr_route"
 			s.failures = max(1, s.failures)
 			cooldown = 5 * time.Minute
+		case (k.Capability == "live_asr" || k.Capability == "batch_asr") && (status == 401 || status == 403):
+			s.reason = "asr_auth"
+			s.failures++
+			s.until = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+			return
 		case status == 401 || status == 402 || status == 403:
 			cooldown = 5 * time.Minute
 			s.reason = "credentials_or_balance"
@@ -151,6 +156,10 @@ func (b *Breaker) Health(k Route) RouteHealth {
 	if s := b.states[k]; s != nil && s.failures > 0 {
 		h.State = "degraded"
 		h.LastError = s.reason
+		if s.reason == "asr_auth" {
+			h.State = "open"
+			return h
+		}
 		if b.clock().Before(s.until) {
 			h.State = "open"
 			until := s.until

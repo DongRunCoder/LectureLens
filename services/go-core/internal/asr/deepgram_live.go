@@ -32,12 +32,22 @@ type deepgramSession struct {
 
 const DeepgramEndpoint = "wss://api.deepgram.com/v1/listen"
 
-func OpenDeepgram(ctx context.Context, endpoint, key string, terms []string, proxy func(*http.Request) (*url.URL, error)) (LiveSession, int, error) {
+func OpenDeepgram(ctx context.Context, endpoint, key string, terms []string, proxy func(*http.Request) (*url.URL, error), language ...string) (LiveSession, int, error) {
 	if (endpoint != DeepgramEndpoint && (!strings.HasPrefix(endpoint, "ws://127.0.0.1:") || !validBailianEndpoint(endpoint, "wss", "ws"))) || key == "" {
 		return nil, 400, errors.New("invalid Deepgram endpoint or key")
 	}
 	u, _ := url.Parse(endpoint)
 	q := url.Values{"model": {"nova-3"}, "encoding": {"linear16"}, "sample_rate": {"16000"}, "channels": {"1"}, "interim_results": {"true"}, "endpointing": {"500"}, "punctuate": {"true"}}
+	if len(language) > 0 {
+		switch language[0] {
+		case "zh", "en":
+			q.Set("language", language[0])
+		case "auto":
+			q.Set("language", "multi")
+			q.Add("language_hint", "en")
+			q.Add("language_hint", "zh")
+		}
+	}
 	budget := 0
 	for _, term := range terms {
 		budget += len(strings.Fields(term))

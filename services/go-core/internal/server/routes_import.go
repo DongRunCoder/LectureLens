@@ -175,7 +175,7 @@ func (s *Server) handleImportAudio(w http.ResponseWriter, r *http.Request) {
 	// when the requester navigates away or the worker needs to restart.
 	notifyAudioWorker(s.audioAvailable)
 	mode, notice := "queued", "音频已保存，将在后台转写。"
-	if cloudKey, _ := s.deps.Vault.Get(secrets.ProviderCloudASR); !s.deps.ASR.HasRoute(cloudKey) {
+	if cloudKey, _ := s.deps.Vault.Get(secrets.ProviderCloudASR); !s.deps.ASR.HasRoute(cloudKey) || cloudKey == "" && s.deps.Worker != nil && !s.localASRStatus().Ready {
 		mode, notice = "offline_queued", "音频已保存，配置转写服务后可继续处理。"
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{

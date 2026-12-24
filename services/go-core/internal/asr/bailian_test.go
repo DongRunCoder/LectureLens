@@ -321,3 +321,13 @@ func TestBailianCancelUnblocksReader(t *testing.T) {
 		t.Fatal("cancelled stream read was left blocked")
 	}
 }
+
+func TestTaskFailureKeepsASRStatus(t *testing.T) {
+	for code, status := range map[string]int{"InvalidApiKey": 401, "Forbidden": 403, "Throttling": 429, "other": 502} {
+		var ev bailianEvent
+		ev.Header.Code = code
+		if ev.failure().(*OpenError).Status != status {
+			t.Fatal(code)
+		}
+	}
+}

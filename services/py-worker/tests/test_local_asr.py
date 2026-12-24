@@ -39,3 +39,10 @@ def test_whisper_retries_lazy_cuda_failure_on_cpu_once(monkeypatch, tmp_path):
     for _ in range(2):
         assert engine._recognize("fixture", "en", "")[0]["text"] == "Local"
     assert loaded == ["cuda", "cpu"]
+
+def test_model_selection_rejects_path_and_english_only_for_mixed():
+    import pytest
+    for requested, language in [("../model", "en"), ("whisper-small.en-int8", "auto")]:
+        with pytest.raises(ValueError):
+            asr.WhisperEngine.selected_model(requested, language)
+    assert asr.WhisperEngine.selected_model("whisper-large-v3-turbo-int8", "auto") == "whisper-large-v3-turbo-int8"

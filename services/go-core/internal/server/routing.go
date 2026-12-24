@@ -61,6 +61,9 @@ func (s *Server) applyRoutes(p secrets.Patch) bool {
 	if _, now := v.DeepgramCredentials(); now != dg {
 		s.liveBreaker.Reset("deepgram")
 		s.deps.ASR.ResetCloudCircuit()
+		if key, _ := v.DeepgramCredentials(); key != "" {
+			notifyAudioWorker(s.audioRecover)
+		}
 	}
 	if now, _ := v.CaptureBailianASRCredentials(); now.Done != b.Done {
 		s.liveBreaker.Reset("bailian")

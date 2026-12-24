@@ -24,12 +24,13 @@ from app.vision import VisionEnhancer
 class TranscribePayload(BaseModel):
     audio_path: str = Field(min_length=1, max_length=1024)
     language: str = Field(default="en", max_length=16)
+    model_id: str = Field(default="", max_length=64)
     initial_prompt: str = Field(default="", max_length=2000)
 
 
 class VadPayload(TranscribePayload):
     audio_path: str = Field(default="", max_length=4096)
-    pcm: str = Field(default="", max_length=128000)
+    pcm: str = Field(default="", max_length=341336)
 
 
 class AudioProbePayload(BaseModel):
@@ -144,6 +145,7 @@ def create_app(
                 audio_path=payload.audio_path,
                 language=payload.language,
                 initial_prompt=payload.initial_prompt,
+                **({"model_id": payload.model_id} if payload.model_id else {}),
             )
             return {"segments": segments}
         except FileNotFoundError:
@@ -174,7 +176,7 @@ def create_app(
         if not payload.pcm or payload.audio_path:
             raise HTTPException(status_code=400, detail="invalid_audio")
         try:
-            return {"segments": engine.transcribe_pcm(payload.pcm, payload.language, payload.initial_prompt)}
+            return {"segments": engine.transcribe_pcm(payload.pcm, payload.language, payload.initial_prompt, payload.model_id)}
         except ValueError:
             raise HTTPException(status_code=400, detail="invalid_audio") from None
         except ASREngineNotInstalledError:

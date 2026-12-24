@@ -12,20 +12,24 @@ import (
 // SendPCM has one writer. Next owns the worker calls and the sentence clock.
 // Keep a bounded queue so slow inference falls back to the durable WAV queue.
 type localVAD struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	worker     WorkerCaller
-	prompt     string
-	pcm        []byte
-	frames     chan []byte
-	offset, id int64
-	pending    []BailianSentence
+	ctx             context.Context
+	cancel          context.CancelFunc
+	worker          WorkerCaller
+	prompt          string
+	language, model string
+	pcm             []byte
+	frames          chan []byte
+	offset, id      int64
+	pending         []BailianSentence
 }
 
 func OpenLocalVAD(ctx context.Context, w WorkerCaller, terms []string) LiveSession {
+	return OpenLocalModel(ctx, w, terms, "en", "")
+}
+func OpenLocalModel(ctx context.Context, w WorkerCaller, terms []string, language, model string) LiveSession {
 	ctx, cancel := context.WithCancel(ctx)
 	prompt := []rune(strings.Join(terms, ", "))
-	return &localVAD{ctx: ctx, cancel: cancel, worker: w, prompt: string(prompt[:min(1800, len(prompt))]), frames: make(chan []byte, 4)}
+	return &localVAD{language: language, model: model, ctx: ctx, cancel: cancel, worker: w, prompt: string(prompt[:min(1800, len(prompt))]), frames: make(chan []byte, 4)}
 }
 func (s *localVAD) Close() error  { s.cancel(); return nil }
 func (s *localVAD) Finish() error { defer close(s.frames); return s.flush() }
@@ -46,7 +50,7 @@ func (s *localVAD) flush() error {
 func (s *localVAD) SendPCM(data []byte) error {
 	const perMS = 32
 	for len(data) > 0 {
-		n := min(len(data), 3000*perMS-len(s.pcm))
+		n := min(len(data), 8000*perMS-len(s.pcm))
 		s.pcm = append(s.pcm, data[:n]...)
 		data = data[n:]
 		if len(s.pcm) < 1500*perMS {
@@ -59,7 +63,7 @@ func (s *localVAD) SendPCM(data []byte) error {
 			v := int64(int16(binary.LittleEndian.Uint16(tail[i:])))
 			power += v * v
 		}
-		if len(s.pcm) >= 3000*perMS || power <= int64(len(tail)/2)*180*180 {
+		if len(s.pcm) >= 8000*perMS || power <= int64(len(tail)/2)*180*180 {
 			if err := s.flush(); err != nil {
 				return err
 			}
@@ -77,8 +81,8 @@ func (s *localVAD) Next() (BailianSentence, error) {
 				return BailianSentence{}, io.EOF
 			}
 			var out struct{ Segments []Utterance }
-			ctx, cancel := context.WithTimeout(s.ctx, 25*time.Second)
-			err := s.worker.PostJSON(ctx, "/v1/asr/vad-transcribe", map[string]any{"pcm": pcm, "initial_prompt": s.prompt}, &out)
+			ctx, cancel := context.WithTimeout(s.ctx, 50*time.Second)
+			err := s.worker.PostJSON(ctx, "/v1/asr/vad-transcribe", map[string]any{"pcm": pcm, "initial_prompt": s.prompt, "language": s.language, "model_id": s.model}, &out)
 			cancel()
 			if err != nil {
 				return BailianSentence{}, err

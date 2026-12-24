@@ -323,10 +323,9 @@ func (r *Repository) CorrectLegacyAudioBounds(ctx context.Context, lectureID str
 
 func (r *Repository) QueueOfflineAudioChunks(ctx context.Context) error {
 	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		// A timed retry keeps its checkpoint across Core/Worker restarts. An
-		// exhausted retry stays parked until the user explicitly requeues it.
+		// Keep timed retries. A model or credential recovery also wakes exhausted chunks.
 		_, err := tx.ExecContext(ctx, `UPDATE audio_chunks SET asr_status = 'saved'
-			WHERE asr_status = 'pending_offline' AND asr_attempts = 0 AND asr_retry_at_ms = 0`)
+			WHERE asr_status = 'pending_offline' AND asr_retry_at_ms = 0`)
 		return err
 	})
 }

@@ -2,6 +2,7 @@ package asr
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,21 +27,23 @@ type WorkerCaller interface {
 }
 
 type TranscribeRequest struct {
-	LectureID   string
-	CourseID    string
-	AudioPath   string
-	MimeType    string
-	StartMS     int64
-	EndMS       int64
-	Keyterms    []string
-	CloudAPIKey string
+	Language, ModelID string
+	SkipLocal         bool
+	LectureID         string
+	CourseID          string
+	AudioPath         string
+	MimeType          string
+	StartMS           int64
+	EndMS             int64
+	Keyterms          []string
+	CloudAPIKey       string
 }
 
 type TranscribeResult struct {
 	Mode           string      `json:"mode"` // cloud | local_whisper | offline_queued
 	Utterances     []Utterance `json:"utterances"`
 	FallbackNotice string      `json:"fallback_notice,omitempty"`
-	Retryable      bool        `json:"-"`
+	Retryable      bool        `json:"retryable"`
 }
 
 type HybridRouter struct {
@@ -119,10 +122,10 @@ func (h *HybridRouter) TranscribeChunk(ctx context.Context, req TranscribeReques
 		retryable = retryableASRError(err)
 	}
 
-	if h.worker != nil && ctx.Err() == nil {
+	if h.worker != nil && !req.SkipLocal && ctx.Err() == nil {
 		start := time.Now()
 		utterances, err := h.transcribeLocalWhisper(ctx, req)
-		row := repo.UsageLog{Provider: "local_whisper", Model: "faster-whisper", FeatureTag: "batch_asr", Capability: "batch_asr", RequestKind: "batch", UsageSource: "local", Status: "ok"}
+		row := repo.UsageLog{Provider: "local_whisper", Model: cmp.Or(req.ModelID, "faster-whisper"), FeatureTag: "batch_asr", Capability: "batch_asr", RequestKind: "batch", UsageSource: "local", Status: "ok"}
 		if err != nil {
 			row.Status = "local_error"
 		} else {
@@ -184,7 +187,14 @@ func (h *HybridRouter) transcribeCloudDeepgram(ctx context.Context, req Transcri
 	}
 	q := url.Values{}
 	q.Set("model", h.cloudRoute().Model)
-	q.Set("language", "en")
+	switch req.Language {
+	case "auto":
+		q.Set("detect_language", "true")
+	case "zh":
+		q.Set("language", "zh")
+	default:
+		q.Set("language", "en")
+	}
 	q.Set("smart_format", "true")
 	q.Set("punctuate", "true")
 	q.Set("utterances", "true")
@@ -211,7 +221,7 @@ func (h *HybridRouter) transcribeCloudDeepgram(ctx context.Context, req Transcri
 	httpReq.Header.Set("Content-Type", mime)
 
 	if h.breaker.CoolingDown(h.cloudRoute(), req.CloudAPIKey) {
-		return nil, &providerError{message: "ASR cooling down", retryable: true}
+		return nil, &providerError{message: "ASR cooling down", retryable: h.CloudHealth().LastError != "asr_auth"}
 	}
 	permit, err := h.quota.Acquire(ctx, h.cloudRoute(), req.CloudAPIKey, "batch")
 	if err != nil {
@@ -289,8 +299,8 @@ func (h *HybridRouter) transcribeCloudDeepgram(ctx context.Context, req Transcri
 func (h *HybridRouter) transcribeLocalWhisper(ctx context.Context, req TranscribeRequest) ([]Utterance, error) {
 	prompt := []rune(strings.Join(req.Keyterms, ", "))
 	payload := map[string]any{
-		"audio_path":     req.AudioPath,
-		"language":       "en",
+		"audio_path": req.AudioPath,
+		"language":   cmp.Or(req.Language, "en"), "model_id": req.ModelID,
 		"initial_prompt": string(prompt[:min(1800, len(prompt))]),
 	}
 	var resp struct {

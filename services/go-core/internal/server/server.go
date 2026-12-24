@@ -79,6 +79,8 @@ type Server struct {
 	audioRecover                  chan struct{}
 	translationAvailable          chan struct{}
 	liveASR                       liveASRRegistry
+	asrSettingMu                  sync.Mutex
+	asrSetting                    asrPreference
 	liveBreaker                   llm.Breaker
 	ocrBreaker                    llm.Breaker
 }

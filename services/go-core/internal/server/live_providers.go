@@ -52,9 +52,12 @@ func (s *Server) liveRoutes(requested string) []liveRoute {
 	return enabled
 }
 
-func (s *Server) openLive(ctx context.Context, route liveRoute, courseID, lectureID string, terms []asr.BailianHotword) *liveLink {
+func (s *Server) openLive(ctx context.Context, route liveRoute, courseID, lectureID string, terms []asr.BailianHotword, language string, retryable *bool) *liveLink {
 	finish := s.liveBreaker.Begin(route.route, route.key)
 	if finish == nil {
+		if s.liveBreaker.Health(route.route).LastError != "asr_auth" {
+			*retryable = true
+		}
 		return nil
 	}
 	attempt, cancel := context.WithCancel(ctx)
@@ -74,6 +77,7 @@ func (s *Server) openLive(ctx context.Context, route liveRoute, courseID, lectur
 		permit, err = s.quota.Acquire(limited, route.route, route.key, "realtime")
 		if err != nil {
 			finish(0)
+			*retryable = true
 			cancel()
 			return false
 		}
@@ -101,7 +105,7 @@ func (s *Server) openLive(ctx context.Context, route liveRoute, courseID, lectur
 		}
 		started = time.Now()
 		var err error
-		link.LiveSession, status, err = asr.OpenDeepgram(attempt, endpoint, route.key, keys, s.deps.Vault.Proxy)
+		link.LiveSession, status, err = asr.OpenDeepgram(attempt, endpoint, route.key, keys, s.deps.Vault.Proxy, language)
 		if refused, ok := err.(*asr.OpenError); ok {
 			retryAfter = refused.RetryAfter
 		}
@@ -110,6 +114,9 @@ func (s *Server) openLive(ctx context.Context, route liveRoute, courseID, lectur
 		provider.Quota = s.quota
 		provider.SetTransport(s.deps.Vault.Transport())
 		cfg := asr.BailianConfig{APIKey: route.key, SentenceSilenceMS: 700}
+		if language == "zh" || language == "en" {
+			cfg.LanguageHint = language
+		}
 		if len(terms) > 0 {
 			vocabCtx, stop := context.WithTimeout(attempt, 5*time.Second)
 			cfg.VocabularyID, err = provider.Vocabulary(vocabCtx, route.key, courseID, terms)
@@ -135,6 +142,9 @@ func (s *Server) openLive(ctx context.Context, route liveRoute, courseID, lectur
 		status = 0
 	}
 	finish(status)
+	if status >= 500 || status == 429 || status == 408 {
+		*retryable = true
+	}
 	if link.LiveSession == nil || attempt.Err() != nil {
 		if link.LiveSession != nil {
 			link.Close()
@@ -163,29 +173,25 @@ func (s *Server) selectLive(ctx context.Context, start liveASRStart, courseID, l
 			}
 		}
 	}
+	local := s.localASRStatus()
+	retryable := false
 	routes := s.liveRoutes(start.Provider)
 	for _, r := range routes {
-		if link := s.openLive(ctx, r, courseID, lectureID, terms); link != nil {
+		if link := s.openLive(ctx, r, courseID, lectureID, terms, local.languageHint, &retryable); link != nil {
 			return link, true
 		}
 		if ctx.Err() != nil {
 			break
 		}
 	}
-	if (start.Provider == "auto" || start.Provider == "local_vad") && s.deps.Worker != nil && s.deps.Worker.Status().Capabilities["local_vad"] && s.models != nil {
-		items, _ := s.models.Catalog()
-		for _, item := range items {
-			if !item.Installed {
-				continue
-			}
-			var keys []string
-			for _, term := range terms {
-				keys = append(keys, term.Text)
-			}
-			meter := asr.Meter{Repo: s.deps.Repo, CourseID: courseID, LectureID: lectureID}
-			session := meter.Live(asr.OpenLocalVAD(ctx, s.deps.Worker, keys), "local_vad", item.ID, time.Now())
-			return &liveLink{LiveSession: session, route: liveRoute{route: llm.Route{Provider: "local_vad", Model: item.ID, Capability: "live_asr"}}, hotwords: len(keys) > 0, notice: "本地 Whisper 正在离线识别。", cancel: func() { session.Close() }}, true
+	if (start.Provider == "auto" || start.Provider == "local_vad") && local.VAD {
+		var keys []string
+		for _, term := range terms {
+			keys = append(keys, term.Text)
 		}
+		meter := asr.Meter{Repo: s.deps.Repo, CourseID: courseID, LectureID: lectureID}
+		session := meter.Live(asr.OpenLocalModel(ctx, s.deps.Worker, keys, local.Language, local.Effective), "local_vad", local.Effective, time.Now())
+		return &liveLink{LiveSession: session, route: liveRoute{route: llm.Route{Provider: "local_vad", Model: local.Effective, Capability: "live_asr"}}, hotwords: len(keys) > 0, notice: "本地 Whisper 正在离线识别。", cancel: func() { session.Close() }}, true
 	}
-	return nil, len(routes) > 0
+	return nil, retryable
 }

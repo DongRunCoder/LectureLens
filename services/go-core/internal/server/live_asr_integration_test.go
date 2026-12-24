@@ -458,3 +458,56 @@ func TestCapturePauseDisconnectsProviderAndResumeUsesFreshSocket(t *testing.T) {
 	}
 	_ = fresh.Close()
 }
+
+func TestLiveAuthFailureWaitsForCredentialChange(t *testing.T) {
+	api, _, lec := isolatedRecording(t)
+	var mu sync.Mutex
+	calls := 0
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.WriteHeader(401)
+	}))
+	defer provider.Close()
+	t.Setenv("BAILIAN_ASR_WS_URL", "ws"+strings.TrimPrefix(provider.URL, "http")+"/api-ws/v1/inference")
+	t.Setenv("BAILIAN_ASR_API_BASE_URL", provider.URL)
+	srv := httptest.NewServer(api.Handler())
+	defer srv.Close()
+	resumeFixtureRecording(t, api, lec.ID)
+	for _, k := range []string{"sk-fixture-wrong", "sk-fixture-changed"} {
+		setLiveBailianFixtureKey(t, api, k)
+		for range 2 {
+			ws, msg := liveBailianSocket(t, srv.URL, lec.ID, false)
+			_ = ws.Close()
+			if msg["type"] != "error" || msg["retryable"] != false {
+				t.Fatal(msg)
+			}
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 2 {
+		t.Fatal(calls)
+	}
+	if api.localASRStatus().Ready {
+		t.Fatal("no local model")
+	}
+}
+
+func TestModelSelectionRequiresCompatibleLanguageAndInstalledPackage(t *testing.T) {
+	api, _, _ := isolatedRecording(t)
+	if (asrPreference{Language: "zh", Model: "whisper-small.en-int8"}).valid() {
+		t.Fatal("accepted English-only")
+	}
+	if err := api.saveASRPreference(t.TempDir()+"/asr.json", asrPreference{Language: "auto", Model: "whisper-large-v3-turbo-int8"}); err != nil {
+		t.Fatal(err)
+	}
+	if st := api.localASRStatus(); st.languageHint != "auto" || st.Ready || st.VAD {
+		t.Fatal(st)
+	}
+	api.RetryOfflineAudio()
+	if len(api.audioRecover) > 0 {
+		t.Fatal("woke parked queue without model")
+	}
+}

@@ -81,7 +81,7 @@ func notifyAudioWorker(ch chan struct{}) {
 
 // RetryOfflineAudio wakes persisted audio when the local ASR worker returns.
 func (s *Server) RetryOfflineAudio() {
-	if s.deps.Worker != nil && s.deps.Worker.Status().Capabilities["faster_whisper"] {
+	if s.localASRStatus().Ready {
 		notifyAudioWorker(s.audioRecover)
 	}
 }
@@ -170,7 +170,9 @@ func (s *Server) processAudioChunk(ctx context.Context, candidate repo.AudioChun
 		if !private && !chunk.AudioLocalOnly {
 			cloudKey, cloudGuard = s.deps.Vault.CaptureCloudASRCredential()
 		}
+		st := s.localASRStatus()
 		res = s.deps.ASR.TranscribeChunk(ctx, asr.TranscribeRequest{
+			Language: st.Language, ModelID: st.Effective, SkipLocal: s.deps.Worker != nil && !st.Ready,
 			LectureID: lec.ID, CourseID: lec.CourseID, AudioPath: path,
 			MimeType: mime, StartMS: max(chunk.StartMS, through), EndMS: chunk.EndMS,
 			Keyterms: keyterms, CloudAPIKey: cloudKey,
@@ -245,7 +247,7 @@ func (s *Server) updateAudioSession(ctx context.Context, chunk repo.AudioChunk, 
 	pending, err := s.deps.Repo.CountOfflineAudioChunks(ctx, chunk.LectureID)
 	if err == nil {
 		s.deps.Hub.Publish("audio_processing", map[string]any{
-			"lecture_id": chunk.LectureID, "pending_offline": pending, "asr_mode": res.Mode, "notice": res.FallbackNotice,
+			"lecture_id": chunk.LectureID, "pending_offline": pending, "asr_mode": res.Mode, "notice": res.FallbackNotice, "retryable": res.Retryable,
 		})
 	}
 	s.deps.Hub.UpdateSession(func(st *LiveSessionState) {

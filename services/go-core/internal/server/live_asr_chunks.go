@@ -25,6 +25,7 @@ type liveASRRegistry struct {
 }
 
 type liveASRTake struct {
+	route            liveRoute
 	captureID        string
 	cancel           context.CancelFunc
 	sendMu           sync.Mutex
@@ -164,6 +165,7 @@ func (a *liveASRRegistry) end(take *liveASRTake) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	take.active = false
+	take.route = liveRoute{}
 	take.lastActive = time.Now()
 }
 

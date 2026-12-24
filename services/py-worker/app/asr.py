@@ -70,7 +70,15 @@ class WhisperEngine:
         self._using_cuda = False
         self._explicit = model_name or os.environ.get("LECTURE_LENS_WHISPER_MODEL")
 
-    def _ensure_model(self) -> Any:
+    @staticmethod
+    def selected_model(requested: str, language: str) -> str:
+        if requested not in ("", "whisper-small.en-int8", "whisper-large-v3-turbo-int8"):
+            raise ValueError("invalid_model")
+        if language not in ("en", "zh", "auto") or (requested == "whisper-small.en-int8" and language != "en"):
+            raise ValueError("unsupported_language")
+        return requested
+
+    def _ensure_model(self, selected: str = "") -> Any:
         if importlib.util.find_spec("faster_whisper") is None:
             raise ASREngineNotInstalledError(
                 "本地 faster-whisper 离线引擎未安装，可运行 uv sync --extra asr 启用离线转写。"
@@ -78,8 +86,10 @@ class WhisperEngine:
         with self._lock:
             root = Path(os.environ.get("LECTURE_LENS_DATA_DIR") or Path.home() / ".lecture-lens") / "models"
             name = self._model_name
-            if not self._explicit:
+            if selected or not self._explicit:
                 for model_id in ("whisper-small.en-int8", "whisper-large-v3-turbo-int8"):
+                    if selected and selected != model_id:
+                        continue
                     folder = root / model_id
                     if not folder.is_symlink() and not folder.is_junction() and all(
                         (folder / f).is_file() and not (folder / f).is_symlink()
@@ -113,6 +123,7 @@ class WhisperEngine:
         audio_path: str,
         language: str = "en",
         initial_prompt: str = "",
+        model_id: str = "",
     ) -> list[dict[str, int | str]]:
         path = Path(audio_path)
         if not path.is_file():
@@ -120,17 +131,20 @@ class WhisperEngine:
         if path.stat().st_size > MAX_AUDIO_BYTES:
             raise ValueError("audio_file_too_large")
 
-        return self._recognize(str(path), language, initial_prompt)
+        return self._recognize(str(path), language, initial_prompt, model_id)
 
-    def transcribe_pcm(self, encoded: str, language: str, initial_prompt: str):
+    def transcribe_pcm(self, encoded: str, language: str, initial_prompt: str, model_id: str = ""):
         pcm = base64.b64decode(encoded, validate=True)
-        if not pcm or len(pcm) > 96000 or len(pcm) % 2:
+        if not pcm or len(pcm) > 256000 or len(pcm) % 2:
             raise ValueError("invalid PCM")
         samples = np.frombuffer(pcm, dtype="<i2").astype("float32") / 32768
-        return self._recognize(samples, language, initial_prompt)
+        return self._recognize(samples, language, initial_prompt, model_id)
 
-    def _recognize(self, audio, language: str, initial_prompt: str):
-        model = self._ensure_model()
+    def _recognize(self, audio, language: str, initial_prompt: str, model_id: str = ""):
+        selected = self.selected_model(model_id, language)
+        def load():
+            return self._ensure_model(selected) if selected else self._ensure_model()
+        model = load()
         try:
             return self._decode(model, audio, language, initial_prompt)
         except (RuntimeError, OSError):
@@ -142,21 +156,29 @@ class WhisperEngine:
                         raise
                     self._cuda_disabled = True
                     self._model = None
-            return self._decode(self._ensure_model(), audio, language, initial_prompt)
+            return self._decode(load(), audio, language, initial_prompt)
 
     @staticmethod
     def _decode(model, audio, language: str, initial_prompt: str):
         segments, _info = model.transcribe(
             audio,
-            language=language or "en",
+            language=None if language == "auto" else language,
+            condition_on_previous_text=False,
             vad_filter=True,
-            vad_parameters={"max_speech_duration_s": 3, "min_silence_duration_ms": 350, "speech_pad_ms": 120},
+            vad_parameters={"max_speech_duration_s": 8, "min_silence_duration_ms": 350, "speech_pad_ms": 120},
             beam_size=1,
             initial_prompt=initial_prompt.strip() or None,
         )
         out: list[dict[str, int | str]] = []
         for seg in segments:
             text = (seg.text or "").strip()
+            silence = getattr(seg, "no_speech_prob", 0.0)
+            low_confidence = getattr(seg, "avg_logprob", 0.0) < -0.8
+            boilerplate = text.lower().rstrip("。.!！") in {
+                "thank you for watching", "thanks for watching", "谢谢观看", "感谢收看", "字幕由amara.org社区提供"
+            }
+            if silence >= 0.85 and low_confidence or silence >= 0.6 and boilerplate:
+                continue
             if not text:
                 continue
             start_ms = max(0, int(round(float(seg.start) * 1000)))
