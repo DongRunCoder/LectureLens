@@ -222,7 +222,7 @@ func (s *Server) probeProvider(ctx context.Context, name string, tr http.RoundTr
 		if p.BaseURL == secrets.DefaultDashScopeBaseURL {
 			p.BaseURL = "https://dashscope.aliyuncs.com/api/v1"
 		}
-		public = true
+		public = !llm.IsBuiltinEmbeddingURL(p.BaseURL)
 	default:
 		p.Supported = false
 		p.ErrorCode = "unsupported_provider"

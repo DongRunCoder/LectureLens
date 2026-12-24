@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/dongruncoder/lecture-lens/go-core/internal/secrets"
 )
@@ -79,3 +81,41 @@ func (t PublicTransport) RoundTrip(original *http.Request) (*http.Response, erro
 	return tr.RoundTrip(req)
 }
 func (t ChatRouteTarget) local() bool { return t.Provider == "ollama" || t.Provider == "lmstudio" }
+
+// IsBuiltinEmbeddingHost reports whether u targets a built-in official
+// embedding/reranker provider over standard HTTPS without embedded credentials.
+func IsBuiltinEmbeddingHost(u *url.URL) bool {
+	if u == nil || u.Scheme != "https" || u.User != nil {
+		return false
+	}
+	port := u.Port()
+	if port != "" && port != "443" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	return host == "dashscope.aliyuncs.com" || host == "api.siliconflow.cn"
+}
+
+// IsBuiltinEmbeddingURL reports whether raw parses to a built-in official
+// embedding/reranker host.
+func IsBuiltinEmbeddingURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && IsBuiltinEmbeddingHost(u)
+}
+
+// EmbeddingTransport bypasses local DNS IP pinning only for hardcoded built-in
+// official embedding/reranker hosts (matching DeepSeekClient's non-custom route
+// policy so TUN/Fake-IP proxies work), while keeping strict PublicTransport
+// SSRF protection for all user-supplied custom endpoints.
+type EmbeddingTransport struct{ Base *http.Transport }
+
+func (t EmbeddingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if IsBuiltinEmbeddingHost(req.URL) {
+		base := t.Base
+		if base == nil {
+			base = http.DefaultTransport.(*http.Transport)
+		}
+		return base.RoundTrip(req)
+	}
+	return PublicTransport{Base: t.Base}.RoundTrip(req)
+}

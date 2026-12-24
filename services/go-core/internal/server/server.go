@@ -151,7 +151,7 @@ func New(deps Dependencies) *Server {
 			}
 			return out
 		})
-		deps.RAG.Embedder().SetTransport(llm.PublicTransport{Base: vault.Transport()})
+		deps.RAG.Embedder().SetTransport(llm.EmbeddingTransport{Base: vault.Transport()})
 		deps.RAG.Embedder().SetCredentialCheck(func(key, endpoint, model string) bool {
 			for _, target := range vault.ResolveEmbeddingChain() {
 				base := strings.TrimRight(target.BaseURL, "/")
