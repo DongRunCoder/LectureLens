@@ -1,7 +1,8 @@
 import { captureImages, captureSize, chooseSource } from '../display';
 import { app, type BrowserWindow, desktopCapturer, dialog, ipcMain, session, shell, screen } from 'electron';
 import { join, resolve } from 'node:path';
-import { registerProxyIpc, withSystemProxy } from './proxyIpc';
+import { ProxyRefresh } from './proxy';
+import { registerProxyIpc, withSystemProxy, monitorProxies } from './proxyIpc';
 import { holdWorkspace, runDataBackup, type DataBackupReport } from '../dataBackup';
 import { CaptureGate, type CapturePhase } from '../shortcuts';
 import { RecordingSpool, validSelection, type CaptureSelection, type RecordingChunk } from '../recordingSpool';
@@ -9,6 +10,7 @@ import { Profiles } from '../profiles';
 import { SecretStore } from '../secretStore';
 import { SidecarManager, type SecretPayload } from '../sidecar';
 
+let stopProxies: (() => void) | undefined;
 let sidecar: SidecarManager | null = null;
 let secretStore: SecretStore | null = null;
 let recordingSpool: RecordingSpool | null = null;
@@ -146,6 +148,7 @@ export async function startWorkspaceIpc(
   captureChanged: (active: boolean) => void,
 ): Promise<void> {
   registerProxyIpc(mainWindow);
+  const proxies = new ProxyRefresh();
   const dataDir = join(app.getPath('userData'), 'data');
   secretStore = new SecretStore(dataDir);
   const profiles = new Profiles(app.getPath('userData'), secretStore);
@@ -159,7 +162,9 @@ export async function startWorkspaceIpc(
     autoRestart: true,
     onReady: async (endpoint, signal) => {
       const cachedSecrets = secretStore!.load();
-      await core.syncSecrets(await withSystemProxy(cachedSecrets), endpoint, signal);
+      const snapshot = await withSystemProxy(cachedSecrets);
+      await core.syncSecrets(snapshot, endpoint, signal);
+      proxies.remember(snapshot);
       let restored: string | undefined;
       for (;;) {
         const revision = captureRevision;
@@ -264,6 +269,11 @@ export async function startWorkspaceIpc(
   });
 
   let secretWrites = Promise.resolve();
+  stopProxies = monitorProxies(mainWindow, proxies, operation => {
+    secretWrites = secretWrites.then(async () => {
+      if (!dataMaintenance && !preparingQuit()) await operation();
+    }).catch(() => { /* Recheck after Core reconnects. */ });
+  }, patch => core.syncSecrets(patch, core.getEndpoint()));
   for (const operation of ['backup', 'restore', 'restore-previous'] as const) {
     ipcMain.handle(`data:${operation}`, async (event): Promise<DataBackupReport | null> => {
       const win = mainWindow();
@@ -325,7 +335,11 @@ export async function startWorkspaceIpc(
     secretWrites = write.then(() => undefined, () => undefined);
     return write;
   }
-  const syncProfile = async (snapshot: SecretPayload) => core.syncSecrets(await withSystemProxy(snapshot));
+  const syncProfile = async (snapshot: SecretPayload) => {
+    const next = await withSystemProxy(snapshot);
+    await core.syncSecrets(next);
+    proxies.remember(next);
+  };
   ipcMain.handle('secrets:profiles-list', event => queueSecrets(event, () => profiles.list()));
   ipcMain.handle('secrets:save-profile', (event, name: string) =>
     queueSecrets(event, () => profiles.save(name)));
@@ -365,6 +379,7 @@ export async function startWorkspaceIpc(
           // Each Core startup reloads the current encrypted or in-memory snapshot.
         }
       }
+      if (synced) proxies.remember(snapshot);
       return { saved: true, encryptedWithOS: saved.encryptedWithOS, synced, backup: saved.backup };
     });
   }
@@ -424,6 +439,7 @@ export async function startWorkspaceIpc(
 }
 
 export async function stopWorkspace(): Promise<void> {
+  stopProxies?.();
   try {
     await captureRecovery;
     await acquiringLease?.catch(() => undefined);

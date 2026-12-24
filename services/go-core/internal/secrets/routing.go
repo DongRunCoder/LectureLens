@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -177,7 +178,7 @@ func (p Patch) Validate() error {
 
 func (v *Vault) applyRouting(p Patch) {
 	if p.SystemProxies != nil {
-		v.systemProxies = p.SystemProxies
+		v.systemProxies = maps.Clone(p.SystemProxies)
 	}
 	before := v.settings
 	s := &v.settings
@@ -248,6 +249,11 @@ func (v *Vault) Proxy(r *http.Request) (*url.URL, error) {
 	v.mu.RLock()
 	cfg := v.settings
 	resolved, ok := v.systemProxies[host]
+	if r.URL.Scheme == "wss" || strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		if route, found := v.systemProxies["wss://"+r.URL.Host]; found {
+			resolved, ok = route, true
+		}
+	}
 	v.mu.RUnlock()
 	if cfg.ProxyMode == "follow_system" && ok {
 		if resolved == "" {

@@ -96,6 +96,7 @@ export interface DataBackupReport {
 }
 
 export interface DesktopBridge {
+  onNetworkState?(handler: (status: { state: 'online' | 'offline' | 'proxy_updated' }) => void): () => void;
   resolveSystemProxy?(targetUrl: string): Promise<{ proxyUrl: string }>;
   getCoreEndpoint(): Promise<CoreEndpoint>;
   onCoreConnection?(handler: (endpoint: CoreEndpoint | null) => void): () => void;

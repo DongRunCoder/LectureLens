@@ -1,6 +1,13 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
+window.addEventListener('online', () => ipcRenderer.send('network:changed', true));
+window.addEventListener('offline', () => ipcRenderer.send('network:changed', false));
 contextBridge.exposeInMainWorld('lectureLens', {
+  onNetworkState: (handler: (state: unknown) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, state: unknown) => handler(state);
+    ipcRenderer.on('network:state', listener);
+    return () => ipcRenderer.removeListener('network:state', listener);
+  },
   resolveSystemProxy: (targetUrl: string): Promise<{ proxyUrl: string }> => ipcRenderer.invoke('network:resolve-system-proxy', targetUrl),
   getCoreEndpoint: () => ipcRenderer.invoke('core:get-endpoint'),
   onCoreConnection: (handler: (endpoint: { baseUrl: string; token: string } | null) => void) => {

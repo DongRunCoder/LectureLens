@@ -93,6 +93,8 @@ func supportedProbe(name string) bool {
 func (p *probeResult) classify(status int, err error, auth bool) {
 	p.Reachable = status != 0
 	switch {
+	case status == 511 || status >= 300 && status < 400:
+		p.ErrorCode, p.ErrorMessage = "network_login_required", "网络可能需要登录，请先检查校园网或代理。"
 	case status == 401 || status == 403:
 		denied := false
 		p.Authenticated = &denied
@@ -251,6 +253,10 @@ func (s *Server) probeProvider(ctx context.Context, name string, tr http.RoundTr
 		return p
 	}
 	defer resp.Body.Close()
+	if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") && (resp.StatusCode == 200 || resp.StatusCode == 401 || resp.StatusCode == 403) {
+		p.classify(511, nil, false)
+		return p
+	}
 	if resp.StatusCode == 200 {
 		var catalog struct {
 			Data     []json.RawMessage

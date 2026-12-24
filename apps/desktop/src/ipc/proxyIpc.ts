@@ -1,6 +1,7 @@
-import { ipcMain, session, type BrowserWindow } from 'electron';
+import { ipcMain, session, powerMonitor, type BrowserWindow } from 'electron';
 import type { SecretPayload } from '../sidecar';
-import { parseProxy } from './proxy';
+import { networkInterfaces } from 'node:os';
+import { parseProxy, proxyTargets, ProxyRefresh } from './proxy';
 
 async function resolveSystemProxy(targetUrl: string): Promise<{ proxyUrl: string }> {
   const target = new URL(targetUrl);
@@ -20,18 +21,12 @@ export function registerProxyIpc(main: () => BrowserWindow | null) {
 
 // PAC rules are per destination. Keep the resolved addresses out of secrets.enc.
 export async function withSystemProxy(settings: SecretPayload): Promise<SecretPayload> {
-  if (settings.proxy_mode && settings.proxy_mode !== 'follow_system') return settings;
-  const urls = ['https://api.deepseek.com', 'https://api.siliconflow.cn', 'https://dashscope.aliyuncs.com', 'https://dashscope-intl.aliyuncs.com',
-    'wss://api.deepgram.com', 'https://huggingface.co', 'https://hf-mirror.com', 'https://us.aws.cdn.hf.co', 'https://cas-bridge.xethub.hf.co',
-    'https://cdn-lfs.hf.co', 'https://cdn-lfs-us-1.hf.co', 'https://cdn-lfs-eu-1.hf.co', 'https://cdn-lfs.huggingface.co',
-    settings.custom_llm_base_url, settings.embedding_base_url];
-  if (settings.bailian_asr_workspace) {
-    const region = settings.bailian_asr_region || 'cn-beijing';
-    const host = settings.bailian_asr_workspace === 'default'
-      ? (region === 'cn-beijing' ? 'dashscope.aliyuncs.com' : 'dashscope-intl.aliyuncs.com')
-      : `${settings.bailian_asr_workspace}.${region}.maas.aliyuncs.com`;
-    urls.push(`wss://${host}`);
-  }
+  const urls = proxyTargets(settings);
+  if (!urls.length) return settings;
+  return { ...settings, proxy_url: '', system_proxies: await resolveRoutes(urls) };
+}
+
+async function resolveRoutes(urls: string[]) {
   const routes: Record<string, string> = {};
   await Promise.all(urls.map(async url => {
     if (!url) return;
@@ -40,8 +35,48 @@ export async function withSystemProxy(settings: SecretPayload): Promise<SecretPa
         resolveSystemProxy(url),
         new Promise<undefined>(resolve => setTimeout(resolve, 1500)),
       ]);
-      if (result) routes[new URL(url).hostname] = result.proxyUrl;
+      if (result) {
+        const target = new URL(url);
+        routes[target.protocol === 'wss:' ? target.origin : target.hostname] = result.proxyUrl;
+      }
     } catch { /* Go can still use the environment if PAC is unavailable. */ }
   }));
-  return { ...settings, proxy_url: '', system_proxies: routes };
+  return routes;
+}
+
+export function monitorProxies(main: () => BrowserWindow | null, refresh: ProxyRefresh,
+  schedule: (op: () => Promise<void>) => void, sync: (patch: SecretPayload) => Promise<void>) {
+  let timer: NodeJS.Timeout | undefined;
+  const trigger = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => schedule(async () => {
+      const changed = await refresh.run(resolveRoutes, sync);
+      const win = main();
+      if (changed && win && !win.isDestroyed() && !win.webContents.isCrashed()) win.webContents.send('network:state', { state: 'proxy_updated' });
+    }), 800);
+  };
+  const event = (e: Electron.IpcMainEvent, online: boolean) => {
+    if (e.sender !== main()?.webContents) return;
+    e.sender.send('network:state', { state: online ? 'online' : 'offline' });
+    if (online) trigger();
+  };
+  let last = '';
+  const interfaces = setInterval(() => {
+    try {
+      const current = JSON.stringify(networkInterfaces());
+      if (last && last !== current) trigger();
+      last = current;
+    } catch { /* The periodic PAC refresh also catches missed interface events. */ }
+  }, 15000);
+  const periodic = setInterval(trigger, 120000);
+  powerMonitor.on('resume', trigger);
+  ipcMain.on('network:changed', event);
+  return () => {
+    clearTimeout(timer);
+    clearInterval(periodic);
+    clearInterval(interfaces);
+    ipcMain.off('network:changed', event);
+    powerMonitor.off('resume', trigger);
+    refresh.remember({ proxy_mode: 'direct' });
+  };
 }

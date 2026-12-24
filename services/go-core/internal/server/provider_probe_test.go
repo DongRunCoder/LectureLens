@@ -90,3 +90,13 @@ func TestReadOnlyProviderProbes(t *testing.T) {
 		t.Fatal(services, err)
 	}
 }
+
+func TestPortalDoesNotImplyCredentialFailure(t *testing.T) {
+	for _, code := range []int{302, 307, 511} {
+		var p probeResult
+		p.classify(code, nil, true)
+		if p.OK || p.Authenticated != nil || p.ErrorCode != "network_login_required" {
+			t.Fatal(p)
+		}
+	}
+}

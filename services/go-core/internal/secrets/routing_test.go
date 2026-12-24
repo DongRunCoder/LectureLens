@@ -61,3 +61,24 @@ func TestRoutingDefaultModelSelection(t *testing.T) {
 		t.Fatal("patch lost explicit value")
 	}
 }
+
+func TestPACProtocolAndStableCredentialGeneration(t *testing.T) {
+	v := NewVault()
+	rev := v.ChatRevision()
+	_, done := v.DeepgramCredentials()
+	routes := map[string]string{"api.deepgram.com": "", "wss://api.deepgram.com": "http://127.0.0.1:8111"}
+	v.Apply(Patch{SystemProxies: routes})
+	routes["wss://api.deepgram.com"] = ""
+	req, _ := http.NewRequest("GET", "wss://api.deepgram.com/v1/listen", nil)
+	got, err := v.Proxy(req)
+	req.URL.Scheme = "https"
+	req.Header.Set("Upgrade", "websocket")
+	upgraded, _ := v.Proxy(req)
+	if upgraded == nil || upgraded.Port() != "8111" {
+		t.Fatal("missing websocket PAC", upgraded)
+	}
+	_, now := v.DeepgramCredentials()
+	if err != nil || got == nil || got.Port() != "8111" || rev != v.ChatRevision() || done != now {
+		t.Fatal(got, err)
+	}
+}
