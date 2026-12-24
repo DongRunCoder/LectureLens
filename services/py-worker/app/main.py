@@ -43,6 +43,7 @@ class ParseDocumentPayload(BaseModel):
     text_only: bool = False
     page_numbers: list[int] | None = Field(default=None, min_length=1, max_length=8)
     page_start: int | None = Field(default=None, ge=1, le=100000)
+    high_resolution: bool = False
     page_from: int = Field(default=1, ge=1, le=100000)
     page_to: int = Field(default=0, ge=0, le=100000)
     page_limit: int = Field(default=16, ge=1, le=16)
@@ -197,7 +198,7 @@ def create_app(
                 vision_model=x_dashscope_ocr_model or payload.vision_model,
                 deepseek_api_key=x_deepseek_api_key or "",
                 siliconflow_api_key=x_siliconflow_api_key or "",
-                text_only=payload.text_only,
+                text_only=payload.text_only, high_resolution=payload.high_resolution,
                 page_numbers=payload.page_numbers,
                 page_start=payload.page_start,
                 page_limit=payload.page_limit, page_from=payload.page_from, page_to=payload.page_to,

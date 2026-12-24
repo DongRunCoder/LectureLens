@@ -200,6 +200,19 @@ func (r *Repository) ControlJob(ctx context.Context, id, action string) (Job, er
 		default:
 			return ErrInvalidInput
 		}
+		if j.JobType == DocumentProcessingJob {
+			if _, err := tx.ExecContext(ctx, `UPDATE document_page_tasks SET state='queued',lease_until_ms=0,lease_token='',retry_at_ms=0 WHERE document_id=? AND state='running'`, j.TargetID); err != nil {
+				return err
+			}
+			if action == "cancel" {
+				if _, err := tx.ExecContext(ctx, `UPDATE document_page_tasks SET state='cancelled' WHERE document_id=? AND generation>0 AND state='queued'`, j.TargetID); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE documents SET parse_status='ready' WHERE id=? AND parse_status='partial' AND NOT EXISTS(SELECT 1 FROM document_page_tasks WHERE document_id=? AND state='queued')`, j.TargetID, j.TargetID); err != nil {
+					return err
+				}
+			}
+		}
 		_, err := tx.ExecContext(ctx, `UPDATE jobs SET state=?,generation=generation+1,pause_reason=?,error_code='',
  lease_until_ms=0,retry_at_ms=0,updated_at=? WHERE id=?`, state, reason, nowRFC3339(), id)
 		return err

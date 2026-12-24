@@ -47,10 +47,7 @@ func (r *Repository) ClaimOCRPage(ctx context.Context, job Job, ttl time.Duratio
 }
 
 func (r *Repository) ReleaseOCRPage(ctx context.Context, p DocumentPage) error {
-	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE document_page_tasks SET state='queued',lease_until_ms=0,lease_token='' WHERE document_id=? AND revision=? AND page_no=? AND generation=? AND state='running' AND lease_token=?`, p.DocumentID, p.Revision, p.PageNo, p.Generation, p.LeaseToken)
-		return err
-	})
+	return r.ReturnOCRPage(ctx, p, false)
 }
 
 func completeOCRPage(ctx context.Context, tx *sql.Tx, p DocumentPage) error {

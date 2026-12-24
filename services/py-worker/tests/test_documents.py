@@ -374,3 +374,22 @@ def test_only_matching_scans_can_share_a_representative(tmp_path):
     pages = parse_document(str(path), text_only=True)["pages"]
     assert [p["representative_page_no"] for p in pages] == [2, 2, 3]
     assert [p["needs_vision"] for p in pages] == [False, True, True]
+
+
+def test_page_rescan_uses_larger_bounded_raster(tmp_path):
+    path = tmp_path / "rescan.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page(width=600, height=800)
+        doc.save(path)
+    sizes = []
+    class Vision(_StubVision):
+        def enhance_image(self, image_bytes, **kwargs):
+            pix = pymupdf.Pixmap(image_bytes)
+            sizes.append(max(pix.width, pix.height))
+            return "captured", "vision_api", None
+    client = TestClient(create_app(token="fixture", vision_enhancer=Vision()))
+    for high in (False, True):
+        res = client.post("/v1/documents/parse", headers={"Authorization":"Bearer fixture"},
+                          json={"file_path":str(path),"page_numbers":[1],"high_resolution":high})
+        assert res.status_code == 200
+    assert 0 < sizes[0] < sizes[1] <= 2048

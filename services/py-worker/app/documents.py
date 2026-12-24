@@ -359,6 +359,7 @@ def parse_document(
     page_numbers: list[int] | None = None,
     page_start: int | None = None,
     page_limit: int = 16,
+    high_resolution: bool = False,
     page_from: int = 1,
     page_to: int = 0,
 ) -> dict[str, Any]:
@@ -379,7 +380,7 @@ def parse_document(
             path, vision, vision_api_key, vision_base_url, vision_model,
             deepseek_api_key=deepseek_api_key, siliconflow_api_key=siliconflow_api_key,
             text_only=text_only, page_numbers=page_numbers,
-            page_start=page_start, page_limit=page_limit,
+            page_start=page_start, page_limit=page_limit, high_resolution=high_resolution,
         )
     return _parse_pptx(
         path, vision, vision_api_key, vision_base_url, vision_model,
@@ -444,6 +445,7 @@ def _parse_pdf(
     page_start: int | None = None,
     page_limit: int = 16,
     selection_end: int = 0,
+    high_resolution: bool = False,
 ) -> dict[str, Any]:
     import pymupdf  # type: ignore[import-not-found]
 
@@ -485,7 +487,7 @@ def _parse_pdf(
         if not text_only:
             for entry in pages:
                 if entry["needs_vision"] and len(vision_jobs) < MAX_VISION_PAGES_PER_DOC:
-                    vision_jobs.append((entry, render_page(doc[entry["page_no"]-1])))
+                    vision_jobs.append((entry, render_page(doc[entry["page_no"]-1], 2048 if high_resolution else 1536)))
     for entry, data in vision_jobs:
         md, status, usage = _call_enhancer(vision, data, "image/png", vision_api_key,
                                            vision_base_url, vision_model, deepseek_api_key, siliconflow_api_key)

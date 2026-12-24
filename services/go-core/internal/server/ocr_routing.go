@@ -41,6 +41,7 @@ func ocrTargets(c secrets.OCRCredentials) []ocrTarget {
 }
 
 type ocrRequest struct {
+	current func() error
 	targets []ocrTarget
 	headers map[string]string
 	guard   func(func() error) error
@@ -138,6 +139,11 @@ func (s *Server) runOCR(ctx context.Context, req ocrRequest, path string, payloa
 	if err = ctx.Err(); err != nil {
 		return out, err
 	}
+	if req.current != nil {
+		if err = req.current(); err != nil {
+			return out, err
+		}
+	}
 	out = parsedDocumentBatch{}
 	err = s.documentWorker().PostJSONWithHeaders(ctx, path, payload, nil, &out)
 	return out, err
@@ -162,9 +168,9 @@ func (s *Server) ocrAttempt(ctx context.Context, req ocrRequest, t ocrTarget, pa
 		headers["X-Proxy-Url"] = proxy.String()
 	}
 	id := t.route.Provider + ":" + t.route.Model
-	row := repo.UsageLog{Provider: t.route.Provider, Model: t.route.Model, CourseID: doc.CourseID, LectureID: doc.LectureID, FeatureTag: "snapshot_ocr", Capability: "ocr", RequestKind: kind, UsageSource: "unknown"}
+	row := repo.UsageLog{Provider: t.route.Provider, Model: t.route.Model, CourseID: doc.CourseID, LectureID: doc.LectureID, FeatureTag: "snapshot_ocr", Capability: "ocr", RequestKind: kind, UsageSource: "missing"}
 	if job != "" {
-		pending, e := s.reserveOCR(ctx, ocrRequest{targets: []ocrTarget{t}}, doc, job)
+		pending, e := s.reserveOCR(context.WithoutCancel(ctx), ocrRequest{targets: []ocrTarget{t}}, doc, job)
 		if e != nil {
 			return out, u, e
 		}
@@ -173,6 +179,9 @@ func (s *Server) ocrAttempt(ctx context.Context, req ocrRequest, t ocrTarget, pa
 	err = ctx.Err()
 	if err == nil && req.guard != nil {
 		err = req.guard(ctx.Err)
+	}
+	if err == nil && req.current != nil {
+		err = req.current()
 	}
 	detached := context.WithoutCancel(ctx)
 	if err != nil {

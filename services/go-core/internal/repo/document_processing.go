@@ -15,7 +15,7 @@ const DocumentProcessingJob = "document_ocr"
 const documentOCRNeeded = "needs_vision = 1 AND TRIM(enhanced_markdown) = ''"
 
 func readDocumentProgress(ctx context.Context, tx *sql.Tx, documentID string) (current, total int, err error) {
-	err = tx.QueryRowContext(ctx, "SELECT COUNT(*) - COUNT(CASE WHEN "+documentOCRNeeded+" THEN 1 END), COUNT(*) FROM document_pages WHERE document_id = ?", documentID).Scan(&current, &total)
+	err = tx.QueryRowContext(ctx, `SELECT count(*)-(SELECT count(DISTINCT t.page_no) FROM document_page_tasks t JOIN documents d ON d.id=t.document_id AND t.revision=d.revision WHERE t.document_id=?1 AND t.state IN ('queued','running')),count(*) FROM document_pages WHERE document_id=?1`, documentID).Scan(&current, &total)
 	return
 }
 
@@ -176,8 +176,8 @@ func (r *Repository) SaveDocumentOCRPage(ctx context.Context, job Job, page Docu
 		}
 		keywords, _ := json.Marshal(page.Keywords)
 		res, err := tx.ExecContext(ctx, `UPDATE document_pages SET enhanced_markdown = ?, vision_status = ?, keywords_json = ?
-			WHERE id = ? AND document_id = ? AND page_no = ? AND `+documentOCRNeeded,
-			page.EnhancedMarkdown, page.VisionStatus, string(keywords), page.ID, job.TargetID, page.PageNo)
+			WHERE id = ? AND document_id = ? AND page_no = ? AND (? > 0 OR (`+documentOCRNeeded+`))`,
+			page.EnhancedMarkdown, page.VisionStatus, string(keywords), page.ID, job.TargetID, page.PageNo, page.Generation)
 		if err != nil {
 			return err
 		}

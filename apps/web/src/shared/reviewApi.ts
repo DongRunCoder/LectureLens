@@ -53,6 +53,12 @@ export interface LectureReviewData {
 }
 
 export interface DocumentProcessing {
+  pending_pages?: number;
+  pending_page_numbers?: number[] | null;
+  estimated_cost_cny?: number | null;
+  estimate_unknown?: boolean;
+  quote_id?: string;
+  ocr_concurrency?: number;
   job_id?: string;
   document: DocumentItem;
   job?: JobRecord | null;
@@ -153,3 +159,17 @@ export interface SlidePagePreview {
   smart_art?: string[] | null;
   missing_reasons?: string[] | null;
 }
+
+export type OcrApproval = { quote_id: string } & (
+  { mode: 'all' | 'local' } | { mode: 'selected'; page_numbers: number[] }
+);
+
+export const confirmDocumentOCR = (ep: CoreEndpoint, id: string, approval: OcrApproval) =>
+  revRequest<DocumentProcessing>(ep, '/api/v1/documents/' + encodeURIComponent(id) + '/confirm-ocr',
+    { method: 'POST', body: JSON.stringify(approval) });
+
+export const controlDocumentOCR = (ep: CoreEndpoint, id: string, action: 'pause' | 'cancel') =>
+  revRequest<DocumentProcessing>(ep, '/api/v1/documents/' + encodeURIComponent(id) + '/' + action, { method: 'POST' });
+
+export const rescanDocumentPage = (ep: CoreEndpoint, id: string, page: number) =>
+  revRequest<DocumentProcessing>(ep, '/api/v1/documents/' + encodeURIComponent(id) + '/pages/' + page + '/rescan', { method: 'POST' });

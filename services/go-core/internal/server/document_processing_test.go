@@ -152,6 +152,10 @@ func TestLegacyDocumentDuplicateResumesOCRPastPageTwentyFive(t *testing.T) {
 	api.Handler().ServeHTTP(response, req)
 	var upload struct {
 		Document     repo.Document `json:"document"`
+		Job          repo.Job      `json:"job"`
+		QuoteID      string        `json:"quote_id"`
+		Cost         float64       `json:"estimated_cost_cny"`
+		Pending      int           `json:"pending_pages"`
 		Deduplicated bool          `json:"deduplicated"`
 	}
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &upload) != nil ||
@@ -159,7 +163,18 @@ func TestLegacyDocumentDuplicateResumesOCRPastPageTwentyFive(t *testing.T) {
 		t.Fatalf("duplicate did not preserve the document: %d %s", response.Code, response.Body.String())
 	}
 
+	if upload.Job.State != "awaiting_confirmation" || upload.QuoteID == "" || upload.Pending != 27 || upload.Cost <= 0 {
+		t.Fatal("missing quote", response.Body)
+	}
 	stopFirst := runOCRWorkerForTest(t, api)
+	if firstWorker.count(2) != 0 {
+		t.Fatal("attempt before approval")
+	}
+	approved := ocrAction(api, document.ID, "confirm-ocr", `{"quote_id":"`+upload.QuoteID+`","mode":"all"}`)
+	if approved.Code != 202 {
+		stopFirst()
+		t.Fatal(approved.Code, approved.Body)
+	}
 	select {
 	case <-firstWorker.blocked:
 	case <-time.After(10 * time.Second):

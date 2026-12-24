@@ -28,6 +28,8 @@ func (s *Server) registerReviewRoutes() {
 	s.mux.HandleFunc("POST /api/v1/courses/{courseId}/documents", s.requireAuth(s.handleUploadDocument))
 	s.mux.HandleFunc("GET /api/v1/courses/{courseId}/documents", s.requireAuth(s.handleListDocuments))
 	s.registerPagePreviews()
+	s.mux.HandleFunc("POST /api/v1/documents/{docId}/{operation}", s.requireAuth(s.handleOCRControl))
+	s.mux.HandleFunc("POST /api/v1/documents/{docId}/pages/{pageNo}/rescan", s.requireAuth(s.handleOCRControl))
 	s.mux.HandleFunc("GET /api/v1/documents/{docId}/pages", s.requireAuth(s.handleListDocumentPages))
 	s.mux.HandleFunc("GET /api/v1/documents/{docId}/process", s.requireAuth(s.handleGetDocumentProcessing))
 	s.mux.HandleFunc("POST /api/v1/documents/{docId}/process", s.requireAuth(s.handleResumeDocumentProcessing))
@@ -134,7 +136,13 @@ func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 		job, _ := s.documentProcessingJob(r.Context(), doc.ID)
 		if job != nil && job.State != "done" {
 			s.WakeDocumentProcessing()
-			writeJSON(w, 202, map[string]any{"job_id": job.ID, "job": job, "document": doc, "pages": pages, "deduplicated": duplicate})
+			data, err := s.ocrInfo(r.Context(), doc, job)
+			if err != nil {
+				writeRepoError(w, err)
+				return
+			}
+			data["pages"], data["deduplicated"] = pages, duplicate
+			writeJSON(w, 202, data)
 			return
 		}
 	}
@@ -273,13 +281,13 @@ func (s *Server) writeUploadedDocument(w http.ResponseWriter, r *http.Request, d
 	if duplicate {
 		status = http.StatusOK
 	}
-	writeJSON(w, status, map[string]any{
-		"document":        doc,
-		"pages":           savedPages,
-		"deduplicated":    duplicate,
-		"extracted_items": extractedCount,
-		"job":             job,
-	})
+	data, err := s.ocrInfo(r.Context(), doc, job)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	data["pages"], data["deduplicated"], data["extracted_items"] = savedPages, duplicate, extractedCount
+	writeJSON(w, status, data)
 }
 
 func (s *Server) handleListDocuments(w http.ResponseWriter, r *http.Request) {

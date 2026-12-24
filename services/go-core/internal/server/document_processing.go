@@ -59,12 +59,23 @@ func (s *Server) handleGetDocumentProcessing(w http.ResponseWriter, r *http.Requ
 		writeRepoError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"document": doc, "job": job})
+	data, err := s.ocrInfo(r.Context(), doc, job)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, 200, data)
 }
 
 func (s *Server) handleResumeDocumentProcessing(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("docId")
-	if err := s.deps.Repo.QueueDocumentProcessing(ctx, id); err != nil {
+	old, err := s.documentProcessingJob(ctx, id)
+	if err == nil && old != nil && old.State == "paused" && old.PauseReason == "user" {
+		_, err = s.deps.Repo.ControlJob(ctx, old.ID, "resume")
+	} else if err == nil {
+		err = s.deps.Repo.QueueDocumentProcessing(ctx, id)
+	}
+	if err != nil {
 		writeRepoError(w, err)
 		return
 	}
@@ -83,13 +94,20 @@ func (s *Server) handleResumeDocumentProcessing(w http.ResponseWriter, r *http.R
 		status = http.StatusAccepted
 		s.WakeDocumentProcessing()
 	}
-	writeJSON(w, status, map[string]any{"document": doc, "job": job})
+	data, err := s.ocrInfo(ctx, doc, job)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, status, data)
 }
 
 func (s *Server) RunDocumentProcessing(ctx context.Context) {
 	if s.deps.Repo == nil {
 		return
 	}
+	// Check shutdown at work boundaries. Finish short SQLite operations
+	// before returning so cancellation cannot strand an open row cursor.
 	timer := time.NewTicker(3 * time.Second)
 	defer timer.Stop()
 	s.WakeDocumentProcessing()
@@ -103,14 +121,14 @@ func (s *Server) RunDocumentProcessing(ctx context.Context) {
 		}
 		hasLocalOCR := s.deps.Worker != nil && s.deps.Worker.Status().Capabilities["rapidocr"]
 		if hasLocalOCR && !localOCR {
-			_ = s.deps.Repo.ResumeDocumentOCRWithCredentials(ctx)
+			_ = s.deps.Repo.ResumeDocumentOCRWithCredentials(context.WithoutCancel(ctx))
 		}
 		localOCR = hasLocalOCR
-		jobs, err := s.deps.Repo.RunnableDocumentProcessingJobs(ctx)
+		jobs, err := s.deps.Repo.RunnableDocumentProcessingJobs(context.WithoutCancel(ctx))
 		if err != nil {
 			continue
 		}
-		// Each round does at most one base batch or OCR page per document.
+		// Each round does at most one base batch or bounded OCR round per document.
 		// This leaves another document a turn after a slow provider request.
 		for _, job := range jobs {
 			if ctx.Err() != nil {
@@ -120,7 +138,7 @@ func (s *Server) RunDocumentProcessing(ctx context.Context) {
 				continue
 			}
 			advanced := s.processDocumentJob(ctx, job)
-			if latest, err := s.deps.Repo.GetJob(ctx, job.ID); err == nil && (latest.UpdatedAt != job.UpdatedAt || advanced || latest.State != job.State) {
+			if latest, err := s.deps.Repo.GetJob(context.WithoutCancel(ctx), job.ID); err == nil && (latest.UpdatedAt != job.UpdatedAt || advanced || latest.State != job.State) {
 				s.publishJob(latest)
 			}
 			s.documentClaims.Delete(job.TargetID)
@@ -137,11 +155,11 @@ func (s *Server) claimDocument(id string) bool {
 }
 
 func (s *Server) processDocumentJob(ctx context.Context, queued repo.Job) bool {
-	doc, err := s.deps.Repo.GetDocument(ctx, queued.TargetID)
+	doc, err := s.deps.Repo.GetDocument(context.WithoutCancel(ctx), queued.TargetID)
 	if err != nil {
 		return false
 	}
-	job, err := s.documentProcessingJob(ctx, doc.ID)
+	job, err := s.documentProcessingJob(context.WithoutCancel(ctx), doc.ID)
 	if err != nil || job == nil || (job.State != "queued" && job.State != "running") {
 		return false
 	}
@@ -154,7 +172,7 @@ func (s *Server) processDocumentJob(ctx context.Context, queued repo.Job) bool {
 		return true
 	}
 	if doc.ParseStatus == "partial" {
-		advanced, err := s.processDocumentOCRPage(ctx, doc, *job)
+		advanced, err := s.processOCRRound(ctx, doc, *job)
 		if err != nil {
 			s.recordDocumentFailure(ctx, *job, err)
 		}
@@ -270,7 +288,7 @@ func (s *Server) parseDocumentBaseBatch(ctx context.Context, doc repo.Document, 
 	return s.deps.Repo.SaveDocumentBase(ctx, job, pages, last-doc.PageFrom+1, nil)
 }
 
-func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, job repo.Job) (bool, error) {
+func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, job repo.Job, local bool, profile string) (advanced bool, err error) {
 	caller := s.documentWorker()
 	if caller == nil {
 		return false, &worker.WorkerError{Status: 503, Code: "worker_unavailable"}
@@ -278,10 +296,10 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 	source := s.reusableDocumentFile(doc)
 	info, err := os.Lstat(source)
 	if err != nil || !info.Mode().IsRegular() {
-		return false, s.deps.Repo.FinishDocumentProcessing(ctx, job, "paused", "document_original_unavailable")
+		return false, s.deps.Repo.FinishDocumentProcessing(context.WithoutCancel(ctx), job, "paused", "document_original_unavailable")
 	}
 	var checkpoint documentOCRCheckpoint
-	page, found, err := s.deps.Repo.ClaimOCRPage(ctx, job, 3*time.Minute)
+	page, found, err := s.deps.Repo.ClaimOCRPage(context.WithoutCancel(ctx), job, 3*time.Minute)
 	if err != nil {
 		return false, err
 	}
@@ -291,10 +309,27 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 	committed := false
 	defer func() {
 		if !committed {
-			_ = s.deps.Repo.ReleaseOCRPage(context.WithoutCancel(ctx), page)
+			_ = s.deps.Repo.ReturnOCRPage(context.WithoutCancel(ctx), page, err != nil && ctx.Err() == nil)
 		}
 	}()
-	ocr := s.captureOCRRequest()
+	var ocr ocrRequest
+	if !local {
+		ocr = s.captureOCRRequest()
+		if profile != s.ocrPrice(doc.ID).Profile {
+			ocr.finish(nil, nil)
+			return false, repo.ErrResultInputsChanged
+		}
+	}
+	ocr.current = func() error {
+		latest, e := s.deps.Repo.GetJob(context.WithoutCancel(ctx), job.ID)
+		if e != nil {
+			return e
+		}
+		if latest.Generation != job.Generation || latest.State != "queued" && latest.State != "running" {
+			return repo.ErrResultInputsChanged
+		}
+		return ctx.Err()
+	}
 
 	if len(ocr.targets) == 0 && s.deps.DocWorker == nil && s.deps.Worker != nil {
 		workerStatus := s.deps.Worker.Status()
@@ -302,21 +337,21 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 			return false, &worker.WorkerError{Status: 503, Code: "worker_unavailable"}
 		}
 		if !workerStatus.Capabilities["rapidocr"] {
-			return false, s.deps.Repo.FinishDocumentProcessing(ctx, job, "paused", "ocr_unavailable")
+			return false, s.deps.Repo.FinishDocumentProcessing(context.WithoutCancel(ctx), job, "paused", "ocr_unavailable")
 		}
 	}
 	result, err := s.runOCR(ctx, ocr, "/v1/documents/parse", map[string]any{
-		"file_path": source, "page_numbers": []int{page.PageNo},
+		"file_path": source, "page_numbers": []int{page.PageNo}, "high_resolution": page.Generation > 0,
 		"vision_base_url": os.Getenv("LECTURE_LENS_VISION_BASE_URL"),
 	}, doc, job.ID)
 	if reason := repo.SpendPause(err); reason != "" {
-		return false, s.deps.Repo.FinishDocumentProcessing(ctx, job, "paused", reason)
+		return false, s.deps.Repo.FinishDocumentProcessing(context.WithoutCancel(ctx), job, "paused", reason)
 	}
 	if err != nil {
 		return false, err
 	}
 	if len(result.Pages) != 1 || result.Pages[0].PageNo != page.PageNo {
-		return false, s.deps.Repo.FinishDocumentProcessing(ctx, job, "paused", "ocr_incomplete")
+		return false, s.deps.Repo.FinishDocumentProcessing(context.WithoutCancel(ctx), job, "paused", "ocr_incomplete")
 	}
 	recognized := result.Pages[0]
 	page.EnhancedMarkdown = strings.TrimSpace(recognized.EnhancedMarkdown)
@@ -329,7 +364,10 @@ func (s *Server) processDocumentOCRPage(ctx context.Context, doc repo.Document, 
 	}
 	checkpoint.After = page.PageNo
 	nextCheckpoint, _ := json.Marshal(checkpoint)
-	if err := s.deps.Repo.SaveDocumentOCRPage(ctx, job, page, string(nextCheckpoint), ocr.guard); err != nil {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := s.deps.Repo.SaveDocumentOCRPage(context.WithoutCancel(ctx), job, page, string(nextCheckpoint), ocr.guard); err != nil {
 		return false, err
 	}
 	committed = true
@@ -347,14 +385,14 @@ func (s *Server) recordDocumentFailure(ctx context.Context, job repo.Job, err er
 	}
 	if errors.As(err, &we) {
 		if we.Status >= 400 && we.Status < 500 && we.Status != 408 && we.Status != 429 {
-			_ = s.deps.Repo.FinishDocumentProcessing(ctx, job, "failed", "document_parse_failed")
+			_ = s.deps.Repo.FinishDocumentProcessing(context.WithoutCancel(ctx), job, "failed", "document_parse_failed")
 			return
 		}
 		if we.Code == "worker_unavailable" {
 			code = "worker_unavailable"
 		}
 	}
-	_ = s.deps.Repo.RetryDocument(ctx, job, code)
+	_ = s.deps.Repo.RetryDocument(context.WithoutCancel(ctx), job, code)
 }
 
 func documentHasExamItems(doc repo.Document) bool {
@@ -371,11 +409,11 @@ func (s *Server) extractProcessedDocumentItems(ctx context.Context, doc repo.Doc
 }
 
 func (s *Server) extractFinishedDocumentLocally(ctx context.Context, id string) {
-	doc, err := s.deps.Repo.GetDocument(ctx, id)
+	doc, err := s.deps.Repo.GetDocument(context.WithoutCancel(ctx), id)
 	if err != nil || doc.ParseStatus != "ready" || !documentHasExamItems(doc) {
 		return
 	}
-	pages, err := s.deps.Repo.ListDocumentPages(ctx, doc.ID)
+	pages, err := s.deps.Repo.ListDocumentPages(context.WithoutCancel(ctx), doc.ID)
 	if err == nil {
 		_, _ = s.examEngine().ExtractDocumentItems(ctx, doc.CourseID, doc, pages, "")
 	}
