@@ -208,14 +208,8 @@ func (r *Repository) SetLectureAutoDelete(ctx context.Context, lectureID string,
 }
 
 func (r *Repository) FindLatestJob(ctx context.Context, jobType, targetID string) (Job, bool, error) {
-	var j Job
-	err := r.store.DB().QueryRowContext(ctx, `
-		SELECT id, job_type, target_id, state, progress_current, progress_total, checkpoint_json, error_code, created_at, updated_at
-		FROM jobs WHERE job_type = ? AND target_id = ?
-		ORDER BY updated_at DESC LIMIT 1`, jobType, targetID).Scan(
-		&j.ID, &j.JobType, &j.TargetID, &j.State, &j.ProgressCurrent, &j.ProgressTotal, &j.CheckpointJSON, &j.ErrorCode, &j.CreatedAt, &j.UpdatedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
+	j, err := scanJob(r.store.DB().QueryRowContext(ctx, "SELECT "+jobFields+` FROM jobs WHERE job_type=? AND target_id=? ORDER BY updated_at DESC,id DESC LIMIT 1`, jobType, targetID))
+	if errors.Is(err, ErrNotFound) {
 		return Job{}, false, nil
 	}
 	if err != nil {

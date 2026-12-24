@@ -20,6 +20,9 @@ import (
 //go:embed workflow_v22.sql
 var workflowSchema string
 
+//go:embed jobs_v24.sql
+var jobsSchema string
+
 //go:embed golden_v23.sql
 var goldenSchema string
 
@@ -77,7 +80,7 @@ var ragAccentSchema string
 //go:embed context_v21.sql
 var contextSchema string
 
-const currentSchemaVersion = 23
+const currentSchemaVersion = 24
 
 // CurrentSchemaVersion is the newest schema this build can open and migrate.
 const CurrentSchemaVersion = currentSchemaVersion
@@ -171,6 +174,15 @@ func applyAdditiveMigrations(ctx context.Context, conn *sql.Conn) error {
 		column string
 		ddl    string
 	}{
+		{"jobs", "generation", `ALTER TABLE jobs ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`},
+		{"jobs", "lease_until_ms", `ALTER TABLE jobs ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0`},
+		{"jobs", "retry_at_ms", `ALTER TABLE jobs ADD COLUMN retry_at_ms INTEGER NOT NULL DEFAULT 0`},
+		{"jobs", "attempts", `ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`},
+		{"jobs", "input_revision", `ALTER TABLE jobs ADD COLUMN input_revision TEXT NOT NULL DEFAULT ''`},
+		{"jobs", "dedupe_key", `ALTER TABLE jobs ADD COLUMN dedupe_key TEXT`},
+		{"jobs", "parameters_json", `ALTER TABLE jobs ADD COLUMN parameters_json TEXT NOT NULL DEFAULT '{}'`},
+		{"jobs", "result_ref", `ALTER TABLE jobs ADD COLUMN result_ref TEXT NOT NULL DEFAULT ''`},
+		{"jobs", "pause_reason", `ALTER TABLE jobs ADD COLUMN pause_reason TEXT NOT NULL DEFAULT ''`},
 		{"courses", "skill_id", `ALTER TABLE courses ADD COLUMN skill_id TEXT NOT NULL DEFAULT 'general-academic'`},
 		{"courses", "canvas_course_id", `ALTER TABLE courses ADD COLUMN canvas_course_id TEXT NOT NULL DEFAULT ''`},
 		{"courses", "canvas_origin", `ALTER TABLE courses ADD COLUMN canvas_origin TEXT NOT NULL DEFAULT ''`},

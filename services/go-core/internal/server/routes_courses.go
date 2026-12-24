@@ -25,10 +25,14 @@ func (s *Server) registerCourseRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/bookmarks/{id}", s.requireAuth(s.handleDeleteBookmark))
 
 	s.mux.HandleFunc("GET /api/v1/jobs/incomplete", s.requireAuth(s.handleListIncompleteJobs))
+	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.requireAuth(s.handleJob))
+	s.mux.HandleFunc("POST /api/v1/jobs/{id}/{action}", s.requireAuth(s.handleJob))
 }
 
 func writeRepoError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, repo.ErrJobConflict):
+		writeError(w, http.StatusConflict, "job_conflict", "任务状态已改变，请刷新后重试。")
 	case errors.Is(err, repo.ErrInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_input", "输入参数不合法或超过长度限制。")
 	case errors.Is(err, repo.ErrNotFound):
@@ -212,4 +216,22 @@ func (s *Server) handleListIncompleteJobs(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": items})
+}
+
+func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
+	var job repo.Job
+	var err error
+	if r.Method == http.MethodGet {
+		job, err = s.deps.Repo.GetJob(r.Context(), r.PathValue("id"))
+	} else {
+		job, err = s.deps.Repo.ControlJob(r.Context(), r.PathValue("id"), r.PathValue("action"))
+		if err == nil && job.State == "queued" && job.JobType == repo.DocumentProcessingJob {
+			s.WakeDocumentProcessing()
+		}
+	}
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"job": job})
 }

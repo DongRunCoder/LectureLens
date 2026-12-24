@@ -7,6 +7,15 @@ import (
 )
 
 type Job struct {
+	Generation      int64  `json:"generation"`
+	LeaseUntilMS    int64  `json:"lease_until_ms,omitempty"`
+	RetryAtMS       int64  `json:"retry_at_ms,omitempty"`
+	Attempts        int    `json:"attempts"`
+	InputRevision   string `json:"input_revision,omitempty"`
+	Parameters      string `json:"-"`
+	ResultRef       string `json:"result_ref,omitempty"`
+	PauseReason     string `json:"pause_reason,omitempty"`
+	managed         bool
 	ID              string `json:"id"`
 	JobType         string `json:"job_type"`
 	TargetID        string `json:"target_id"`
@@ -159,7 +168,7 @@ func (r *Repository) UpdateJob(ctx context.Context, id, state string, current, t
 	return r.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs SET state = ?, progress_current = ?, progress_total = ?, checkpoint_json = ?, error_code = ?, updated_at = ?
-			WHERE id = ?`, state, current, total, checkpointJSON, errorCode, nowRFC3339(), id)
+			WHERE id = ? AND dedupe_key IS NULL`, state, current, total, checkpointJSON, errorCode, nowRFC3339(), id)
 		if err != nil {
 			return err
 		}
@@ -171,22 +180,5 @@ func (r *Repository) UpdateJob(ctx context.Context, id, state string, current, t
 }
 
 func (r *Repository) ListIncompleteJobs(ctx context.Context) ([]Job, error) {
-	rows, err := r.store.DB().QueryContext(ctx, `
-		SELECT id, job_type, target_id, state, progress_current, progress_total, checkpoint_json, error_code, created_at, updated_at
-		FROM jobs
-		WHERE state IN ('queued', 'running', 'paused')
-		ORDER BY updated_at DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]Job, 0)
-	for rows.Next() {
-		var j Job
-		if err := rows.Scan(&j.ID, &j.JobType, &j.TargetID, &j.State, &j.ProgressCurrent, &j.ProgressTotal, &j.CheckpointJSON, &j.ErrorCode, &j.CreatedAt, &j.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, j)
-	}
-	return out, rows.Err()
+	return r.queryJobs(ctx, `WHERE state IN ('queued','running','paused','awaiting_confirmation') ORDER BY updated_at DESC,id`)
 }

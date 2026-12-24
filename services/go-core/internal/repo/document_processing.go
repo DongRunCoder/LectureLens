@@ -39,9 +39,9 @@ func queueDocumentProcessing(ctx context.Context, tx *sql.Tx, doc Document) erro
 		(id, job_type, target_id, state, progress_current, progress_total, checkpoint_json, error_code, created_at, updated_at)
 		VALUES (?, 'document_ocr', ?, 'queued', ?, ?, '{}', '', ?, ?)
 		ON CONFLICT(target_id) WHERE job_type = 'document_ocr' DO UPDATE SET
-			state = 'queued', progress_current = excluded.progress_current, progress_total = excluded.progress_total,
+			state = 'queued', generation=jobs.generation+1, pause_reason='', progress_current = excluded.progress_current, progress_total = excluded.progress_total,
 			checkpoint_json = '{}', error_code = '', updated_at = excluded.updated_at
-		WHERE jobs.state IN ('paused', 'failed', 'done')`, id, doc.ID, current, total, now, now)
+		WHERE jobs.state IN ('paused', 'failed', 'done') AND jobs.pause_reason=''`, id, doc.ID, current, total, now, now)
 	if err == nil {
 		state := "pending"
 		if total > 0 && total >= doc.PageCount && (doc.ParseStatus == "partial" || doc.ParseStatus == "ready") {
@@ -69,24 +69,7 @@ func (r *Repository) QueueDocumentProcessing(ctx context.Context, documentID str
 }
 
 func (r *Repository) RunnableDocumentProcessingJobs(ctx context.Context) ([]Job, error) {
-	rows, err := r.store.DB().QueryContext(ctx, `SELECT id, job_type, target_id, state, progress_current,
-		progress_total, checkpoint_json, error_code, created_at, updated_at FROM jobs
-		WHERE job_type = 'document_ocr' AND state IN ('queued', 'running')
-		ORDER BY updated_at, id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var jobs []Job
-	for rows.Next() {
-		var job Job
-		if err := rows.Scan(&job.ID, &job.JobType, &job.TargetID, &job.State, &job.ProgressCurrent, &job.ProgressTotal,
-			&job.CheckpointJSON, &job.ErrorCode, &job.CreatedAt, &job.UpdatedAt); err != nil {
-			return nil, err
-		}
-		jobs = append(jobs, job)
-	}
-	return jobs, rows.Err()
+	return r.queryJobs(ctx, `WHERE job_type = 'document_ocr' AND state IN ('queued','running') ORDER BY updated_at,id`)
 }
 
 func (r *Repository) ResumeDocumentOCRWithCredentials(ctx context.Context) error {
@@ -100,7 +83,7 @@ func (r *Repository) ResumeDocumentOCRWithCredentials(ctx context.Context) error
 func requireDocumentJob(ctx context.Context, tx *sql.Tx, job Job) error {
 	var state, checkpoint string
 	err := tx.QueryRowContext(ctx, `SELECT j.state, j.checkpoint_json FROM jobs j JOIN documents d ON d.id = j.target_id
-		WHERE j.id = ? AND j.target_id = ? AND j.job_type = 'document_ocr'`, job.ID, job.TargetID).Scan(&state, &checkpoint)
+		WHERE j.id = ? AND j.target_id = ? AND j.job_type = 'document_ocr' AND j.generation=?`, job.ID, job.TargetID, job.Generation).Scan(&state, &checkpoint)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}

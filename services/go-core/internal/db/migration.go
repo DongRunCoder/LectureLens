@@ -163,6 +163,7 @@ func applySchema(ctx context.Context, conn *sql.Conn) error {
 		{version: 21, ddl: contextSchema},
 		{version: 22, ddl: workflowSchema},
 		{version: 23, ddl: goldenSchema, table: "eval_runs", column: "trajectory_scores_json"},
+		{version: 24, ddl: jobsSchema},
 	}
 	appliedAt := time.Now().UTC().Format(time.RFC3339)
 	for _, step := range steps {

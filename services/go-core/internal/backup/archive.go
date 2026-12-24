@@ -48,6 +48,9 @@ func Create(ctx context.Context, dataDir, destination string) (Report, error) {
 // CreateUpgradeSnapshot publishes an independently restorable copy of the exact
 // workspace about to be migrated. The caller holds the exclusive directory lock.
 func CreateUpgradeSnapshot(ctx context.Context, dataDir string, version int) (Report, error) {
+	if err := checkUpgradeSpace(ctx, dataDir, diskAvailable); err != nil {
+		return Report{}, err
+	}
 	destination := uniqueDataSibling(dataDir, fmt.Sprintf("before-upgrade-v%d", version)) + ".zip"
 	return create(ctx, dataDir, destination, &version)
 }

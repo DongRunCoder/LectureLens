@@ -127,7 +127,19 @@ export interface Bookmark {
   created_at: string;
 }
 
+export interface AsyncJobAccepted {
+  job_id: string;
+  job?: JobRecord;
+}
+
 export interface JobRecord {
+  generation?: number;
+  lease_until_ms?: number;
+  retry_at_ms?: number;
+  attempts?: number;
+  input_revision?: string;
+  result_ref?: string;
+  pause_reason?: string;
   id: string;
   job_type: string;
   target_id: string;
@@ -246,6 +258,13 @@ export const createBookmark = (
 export const setBookmarkResolved = (ep: CoreEndpoint, id: string, resolved: boolean) =>
   request(ep, `/api/v1/bookmarks/${id}`, { method: 'PATCH', body: JSON.stringify({ resolved }) });
 export const deleteBookmark = (ep: CoreEndpoint, id: string) => request(ep, `/api/v1/bookmarks/${id}`, { method: 'DELETE' });
+
+export const getJob = (ep: CoreEndpoint, id: string) =>
+  request<{ job: JobRecord }>(ep, '/api/v1/jobs/' + encodeURIComponent(id)).then(r => r.job);
+
+export const controlJob = (ep: CoreEndpoint, id: string, action: 'pause' | 'resume' | 'cancel') =>
+  request<{ job: JobRecord }>(ep, '/api/v1/jobs/' + encodeURIComponent(id) + '/' + action,
+    { method: 'POST' }).then(r => r.job);
 
 export const listIncompleteJobs = (ep: CoreEndpoint) =>
   request<{ jobs: JobRecord[] }>(ep, '/api/v1/jobs/incomplete').then(r => r.jobs);
