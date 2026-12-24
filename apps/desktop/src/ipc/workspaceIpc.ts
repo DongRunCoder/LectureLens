@@ -1,4 +1,5 @@
-import { app, type BrowserWindow, desktopCapturer, dialog, ipcMain, session, shell } from 'electron';
+import { captureImages, captureSize, chooseSource } from '../display';
+import { app, type BrowserWindow, desktopCapturer, dialog, ipcMain, session, shell, screen } from 'electron';
 import { join, resolve } from 'node:path';
 import { registerProxyIpc, withSystemProxy } from './proxyIpc';
 import { holdWorkspace, runDataBackup, type DataBackupReport } from '../dataBackup';
@@ -386,6 +387,7 @@ export async function startWorkspaceIpc(
     return sources.slice(0, 24).map(src => ({
       id: src.id,
       name: src.name,
+      displayId: src.display_id || undefined,
       kind: src.id.startsWith('screen:') ? 'screen' : 'window',
     }));
   });
@@ -393,14 +395,15 @@ export async function startWorkspaceIpc(
     preferredCaptureSourceId = typeof sourceId === 'string' && sourceId.trim() ? sourceId.trim() : null;
     return { selected: preferredCaptureSourceId };
   });
-  ipcMain.handle('screen:capture-png', async () => {
-    const sources = await desktopCapturer.getSources({
-      types: ['screen'],
-      thumbnailSize: { width: 1600, height: 1000 },
-    });
-    const primary = sources[0];
-    if (!primary) return { ok: false, pngBase64: '' };
-    return { ok: true, pngBase64: primary.thumbnail.toPNG().toString('base64') };
+  ipcMain.handle('screen:capture-png', async (event, displayId?: string | number) => {
+    if (event.sender !== mainWindow()?.webContents && event.sender !== overlayWindow()?.webContents) throw new Error('截图请求无效。');
+    const display = displayId === undefined ? screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
+      : screen.getAllDisplays().find(item => String(item.id) === String(displayId));
+    if (!display) return { ok: false, pngBase64: '', warning: '所选显示器已断开。' };
+    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: captureSize(display) });
+    const source = chooseSource(sources, display.id);
+    if (!source || source.thumbnail.isEmpty()) return { ok: false, pngBase64: '', warning: '无法获取所选屏幕。' };
+    return { ...captureImages(source.thumbnail), displayId: String(display.id) };
   });
 
   session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {

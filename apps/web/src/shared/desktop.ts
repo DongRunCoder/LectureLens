@@ -51,6 +51,7 @@ export interface PlatformInfo {
 }
 
 export interface AudioSourceItem {
+  displayId?: string;
   id: string;
   name: string;
   kind: 'screen' | 'window';
@@ -117,7 +118,11 @@ export interface DesktopBridge {
   openExternal?(url: string): Promise<{ opened: boolean }>;
   listAudioSources?(): Promise<AudioSourceItem[]>;
   selectAudioSource?(sourceId: string | null): Promise<{ selected: string | null }>;
-  captureScreenPng?(): Promise<{ ok: boolean; pngBase64: string }>;
+  captureScreenPng?(displayId?: string | number): Promise<{
+    ok: boolean; pngBase64: string; ocrPngBase64?: string; displayId?: string; width?: number; height?: number;
+    compressed?: boolean; warning?: string;
+  }>;
+  setOverlayContentHeight?(height: number): Promise<void>;
   saveRecordingChunk?(chunk: RecordingChunkPayload): Promise<void>;
   saveRecordingCheckpoint?(chunk: RecordingChunkPayload): Promise<void>;
   getPendingRecordingPosition?(lectureId: string): Promise<{ nextSeqIndex: number; endMs: number; count: number }>;

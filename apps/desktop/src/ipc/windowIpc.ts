@@ -1,7 +1,7 @@
 import { type BrowserWindow, ipcMain, nativeTheme } from 'electron';
 import {
   applyOverlayClickThrough,
-  getOverlayPreferences,
+  getOverlayPreferences, fitOverlayWindow, loadOverlayPreferences, saveOverlayPreferences,
   normalizeOverlayPatch,
   type OverlayPreferences,
 } from '../windows/overlayWindow';
@@ -25,6 +25,7 @@ export function updateOverlayPreferences(
 ): OverlayPreferences {
   const prefs = normalizeOverlayPatch(patch);
   applyOverlayClickThrough(accessors.overlayWindow(), prefs.clickThrough);
+  saveOverlayPreferences(accessors.overlayWindow());
   broadcastOverlayPreferences(accessors, prefs);
   return prefs;
 }
@@ -62,6 +63,12 @@ export function registerWindowIpc(accessors: WindowIpcAccessors): void {
     };
   });
 
+  loadOverlayPreferences();
+  ipcMain.handle('overlay:content-height', (event, height: number) => {
+    const overlay = accessors.overlayWindow();
+    if (!overlay || overlay.isDestroyed() || event.sender !== overlay.webContents || !Number.isFinite(height) || height <= 0) return;
+    fitOverlayWindow(overlay, height);
+  });
   ipcMain.handle('overlay:get-preferences', () => getOverlayPreferences());
 
   ipcMain.handle('overlay:set-preferences', (event, patch: Partial<OverlayPreferences>) => {

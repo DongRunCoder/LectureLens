@@ -1,4 +1,7 @@
-import { BrowserWindow, screen } from 'electron';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fitOverlay, readOverlay } from '../display';
+import { app, BrowserWindow, screen, type Rectangle } from 'electron';
 import { secureWindow } from './mainWindow';
 
 export interface OverlayPreferences {
@@ -21,6 +24,36 @@ const DEFAULT_PREFS: OverlayPreferences = {
 };
 
 let currentPrefs: OverlayPreferences = { ...DEFAULT_PREFS };
+
+let savedBounds: Rectangle | undefined;
+const prefsFile = () => join(app.getPath('userData'), 'overlay.json');
+
+export function loadOverlayPreferences() {
+  try {
+    const loaded = readOverlay(readFileSync(prefsFile(), 'utf8'));
+    savedBounds = loaded.bounds;
+    normalizeOverlayPatch(loaded.prefs ?? {});
+  } catch { /* First start uses defaults. */ }
+}
+
+export function saveOverlayPreferences(win: BrowserWindow | null) {
+  if (win && !win.isDestroyed()) savedBounds = win.getBounds();
+  const file = prefsFile();
+  try {
+    writeFileSync(file + '.tmp', JSON.stringify({ prefs: currentPrefs, bounds: savedBounds }), { flush: true });
+    renameSync(file + '.tmp', file);
+  } catch { console.warn('无法保存悬浮条位置。'); }
+}
+
+export function fitOverlayWindow(win: BrowserWindow, height?: number) {
+  if (win.isDestroyed()) return;
+  const current = win.getBounds();
+  const area = screen.getDisplayMatching(current).workArea;
+  const next = fitOverlay(area, current, height);
+  if (current.x !== next.x || current.y !== next.y || current.width !== next.width || current.height !== next.height) {
+    win.setBounds(next);
+  }
+}
 
 export function getOverlayPreferences(): OverlayPreferences {
   return { ...currentPrefs };
@@ -51,11 +84,8 @@ export function applyOverlayClickThrough(win: BrowserWindow | null, ignore: bool
 }
 
 export function createOverlayWindow(options: OverlayWindowOptions): BrowserWindow {
-  const { workArea } = screen.getPrimaryDisplay();
-  const width = Math.min(800, Math.max(480, Math.round(workArea.width * 0.54)));
-  const height = 184;
-  const x = Math.round(workArea.x + (workArea.width - width) / 2);
-  const y = Math.round(workArea.y + workArea.height - height - 24);
+  const { workArea } = savedBounds ? screen.getDisplayMatching(savedBounds) : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const { x, y, width, height } = fitOverlay(workArea, savedBounds);
 
   const win = new BrowserWindow({
     width,
@@ -80,7 +110,22 @@ export function createOverlayWindow(options: OverlayWindowOptions): BrowserWindo
   });
 
   secureWindow(win, options.devServerUrl);
-  win.setAlwaysOnTop(true, 'floating');
+  win.setAlwaysOnTop(true, process.platform === 'linux' ? 'floating' : 'screen-saver');
+  if (process.platform === 'darwin') {
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+    win.setFullScreenable(false);
+  }
+  let timer: NodeJS.Timeout | undefined;
+  const save = () => {
+    savedBounds = win.getBounds();
+    clearTimeout(timer);
+    timer = setTimeout(() => saveOverlayPreferences(win), 350);
+  };
+  const refit = () => fitOverlayWindow(win);
+  screen.on('display-removed', refit);
+  screen.on('display-metrics-changed', refit);
+  win.on('move', save);
+  win.on('resize', save);
   applyOverlayClickThrough(win, currentPrefs.clickThrough);
 
   if (options.devServerUrl) {
@@ -90,6 +135,10 @@ export function createOverlayWindow(options: OverlayWindowOptions): BrowserWindo
   }
 
   win.on('closed', () => {
+    screen.off('display-removed', refit);
+    screen.off('display-metrics-changed', refit);
+    clearTimeout(timer);
+    saveOverlayPreferences(null);
     options.onClosed();
   });
 
